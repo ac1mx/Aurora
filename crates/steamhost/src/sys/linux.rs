@@ -424,3 +424,21 @@ mod tests {
         assert_eq!(class_name_with(obj_ptr, &maps_overlong, false), None);
     }
 }
+
+/// FreeBSD's Linuxulator `linux_pipe2` returns `EINVAL` when `O_DIRECT`
+/// (`0x4000`) is set, which causes Valve's `linux64/steamclient.so`
+/// (`controllerxinput_linux.cpp`) to fatal-assert on startup.
+///
+/// On real Linux this passes straight through unchanged; if `SYS_pipe2` fails
+/// with `EINVAL` while `O_DIRECT` is set, retry without `O_DIRECT`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pipe2(fds: *mut libc::c_int, flags: libc::c_int) -> libc::c_int {
+    let rc = unsafe { libc::syscall(libc::SYS_pipe2, fds, flags) as libc::c_int };
+    if rc == -1 && (flags & libc::O_DIRECT) != 0 {
+        let err = std::io::Error::last_os_error().raw_os_error();
+        if err == Some(libc::EINVAL) {
+            return unsafe { libc::syscall(libc::SYS_pipe2, fds, flags & !libc::O_DIRECT) as libc::c_int };
+        }
+    }
+    rc
+}

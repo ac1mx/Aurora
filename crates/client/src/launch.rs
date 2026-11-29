@@ -1558,6 +1558,8 @@ pub(crate) fn run_through_host_cancellable(
     let mut cmd = Command::new(&bin);
     // Valve's switches for no assert minidumps, crash dialog or monitor.
     cmd.arg("serve").arg(&root).args(["-noassert", "-nocrashdialog", "-nocrashmonitor"]);
+    #[cfg(target_os = "freebsd")]
+    apply_freebsd_steamhost_env(&mut cmd);
     cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     #[cfg(windows)]
     {
@@ -2033,6 +2035,46 @@ fn freebsd_native_linux_command(exe: &Path, args: &[String], cwd: &Path, install
         apply_freebsd_runtime_env(&mut c, install_dir);
     }
     c
+}
+
+#[cfg(target_os = "freebsd")]
+fn apply_freebsd_steamhost_env(cmd: &mut Command) {
+    let emul_root = std::process::Command::new("/sbin/sysctl")
+        .args(["-nq", "compat.linux.emul_path"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from("/compat/linux"));
+    let lsu_root = std::env::var_os("LSU_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from("/usr/local/steam-utils"));
+
+    let lib_dirs = [
+        lsu_root.join("lib64/fakepulse"),
+        lsu_root.join("lib64/fakeudev"),
+        lsu_root.join("lib64"),
+        emul_root.join("usr/lib64/nss"),
+        emul_root.join("lib64"),
+        emul_root.join("usr/lib64"),
+    ];
+    let existing_libs: Vec<PathBuf> = lib_dirs.into_iter().filter(|d| d.is_dir()).collect();
+    apply_freebsd_runtime_env_with(cmd, &existing_libs);
+
+    let shims: Vec<PathBuf> = ["noepollexcl.so", "shmfix.so", "pathfix.so"]
+        .into_iter()
+        .map(|name| lsu_root.join("lib64").join(name))
+        .filter(|p| p.is_file())
+        .collect();
+    if !shims.is_empty() {
+        let refs: Vec<&Path> = shims.iter().map(PathBuf::as_path).collect();
+        let preload = append_colon_paths(existing_cmd_env(cmd, "LD_PRELOAD").as_deref(), &refs);
+        if !preload.is_empty() {
+            cmd.env("LD_PRELOAD", preload);
+        }
+    }
 }
 
 #[cfg(target_os = "freebsd")]
