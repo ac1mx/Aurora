@@ -2862,15 +2862,23 @@ mod linux {
     }
 
     /// The Linux and the Windows launch options, if the game has them.
-    fn builds(app: &OwnedApp) -> (Option<&LaunchOption>, Option<&LaunchOption>) {
+    /// When multiple options match an OS (e.g. Unity games listing an older
+    /// 32-bit `.x86` binary before `.x86_64`), prefer the first one whose
+    /// executable actually exists on disk.
+    fn builds<'a>(app: &'a OwnedApp, install_dir: &Path) -> (Option<&'a LaunchOption>, Option<&'a LaunchOption>) {
         let usable = |o: &&LaunchOption| !o.executable.is_empty();
-        let native = app.launch.iter().filter(usable).find(|o| o.os_list.split(',').any(|x| x.trim() == "linux") || (o.os_list.is_empty() && !is_windows_exe(o)));
-        let windows = app
-            .launch
-            .iter()
-            .filter(usable)
-            .find(|o| o.os_list.split(',').any(|x| x.trim() == "windows") || (o.os_list.is_empty() && is_windows_exe(o)))
-            .or_else(|| app.launch.iter().filter(usable).find(|o| o.os_list.is_empty()));
+        let installed = |o: &&LaunchOption| install_dir.join(normalize(&o.executable)).is_file();
+        let pick = |pred: &dyn Fn(&&LaunchOption) -> bool| {
+            app.launch
+                .iter()
+                .filter(usable)
+                .filter(|o| pred(o))
+                .find(installed)
+                .or_else(|| app.launch.iter().filter(usable).find(|o| pred(o)))
+        };
+        let native = pick(&|o| o.os_list.split(',').any(|x| x.trim() == "linux") || (o.os_list.is_empty() && !is_windows_exe(o)));
+        let windows = pick(&|o| o.os_list.split(',').any(|x| x.trim() == "windows") || (o.os_list.is_empty() && is_windows_exe(o)))
+            .or_else(|| pick(&|o| o.os_list.is_empty()));
         (native, windows)
     }
 
@@ -2883,7 +2891,7 @@ mod linux {
     /// build is installed too).
     pub fn native_build(app: &OwnedApp, install_dir: &Path) -> Option<(bool, bool)> {
         let installed = |o: &LaunchOption| install_dir.join(normalize(&o.executable)).is_file();
-        let (native, windows) = builds(app);
+        let (native, windows) = builds(app, install_dir);
         let native = native.is_some_and(installed);
         let windows = windows.is_some_and(installed);
         if !native {
@@ -2909,7 +2917,7 @@ mod linux {
                 || own.is_some()
                 || root.as_deref().is_some_and(|r| compat::forced_tool(r, app.app_id)));
         // A Linux build, unless the player forced a compatibility tool.
-        let (native, windows) = builds(app);
+        let (native, windows) = builds(app, install_dir);
         let installed = |o: &LaunchOption| install_dir.join(normalize(&o.executable)).is_file();
         if let Some(o) = native {
             if use_native(forced, installed(o), windows.is_some_and(installed)) {
@@ -4455,5 +4463,29 @@ mod dry_run {
         for (k, v) in cmd.get_envs() {
             println!("env {}={}", k.to_string_lossy(), v.map(|v| v.to_string_lossy().into_owned()).unwrap_or_default());
         }
+    }
+    #[cfg(not(windows))]
+    #[test]
+    fn picks_installed_64bit_linux_launch_option_over_missing_32bit() {
+        let dir = tempfile::tempdir().unwrap();
+        let x64 = dir.path().join("SlimeRancher.x86_64");
+        std::fs::write(&x64, b"\x7fELF").unwrap();
+        let opt = |exe: &str, os: &str| model::LaunchOption {
+            executable: exe.into(),
+            arguments: String::new(),
+            working_dir: String::new(),
+            description: String::new(),
+            os_list: os.into(),
+        };
+        let mut app = model::OwnedApp::default();
+        app.app_id = 433340;
+        app.name = "Slime Rancher".into();
+        app.launch = vec![
+            opt("SlimeRancher.exe", "windows"),
+            opt("SlimeRancher.x86", "linux"),
+            opt("SlimeRancher.x86_64", "linux"),
+        ];
+        let plan = super::linux::plan(&app, dir.path()).expect("should pick installed SlimeRancher.x86_64");
+        assert_eq!(plan.exe(dir.path()), x64);
     }
 }

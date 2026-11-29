@@ -62,7 +62,7 @@ pub fn find_steam_root() -> Option<PathBuf> {
 
     candidates
         .into_iter()
-        .find(|p| p.join("steamapps").is_dir())
+        .find(|p| p.join("steamapps").is_dir() || p.join("linux64/steamclient.so").is_file())
 }
 
 #[cfg(windows)]
