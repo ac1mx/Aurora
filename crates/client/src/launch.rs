@@ -1418,6 +1418,14 @@ pub fn apply_steam_prefs() {
             Err(e) => tracing::warn!("couldn't set Steam's {s:?}: {e}"),
         }
     }
+    let extra = local::extra_libraries();
+    if !extra.is_empty() {
+        match local::sync_steam_library_folders(&root, &extra) {
+            Ok(true) => tracing::info!("synced Aurora library folders into Steam's libraryfolders.vdf"),
+            Ok(false) => {}
+            Err(e) => tracing::warn!("couldn't sync Steam's libraryfolders.vdf: {e}"),
+        }
+    }
     *SETTINGS_CACHE.lock().unwrap() = None;
 }
 
@@ -1556,6 +1564,22 @@ pub(crate) fn run_through_host_cancellable(
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
     let counted = HostCount::acquire()?;
+    // Make sure Steam's libraryfolders.vdf points to the active mount point for
+    // Aurora's libraries and this game's library before steamhost starts, so
+    // Valve's engine loads app manifests and Workshop content (appworkshop_*.acf).
+    if !official_steam_open() {
+        let mut libs = local::extra_libraries();
+        if let Some(lib) = local::library_of_install_dir(install_dir) {
+            libs.push(lib);
+        }
+        if !libs.is_empty() {
+            match local::sync_steam_library_folders(&root, &libs) {
+                Ok(true) => tracing::info!("synced library folders into Steam's libraryfolders.vdf before steamhost start"),
+                Ok(false) => {}
+                Err(e) => tracing::warn!("couldn't sync Steam's libraryfolders.vdf: {e}"),
+            }
+        }
+    }
     let mut host = cmd.spawn().map_err(|e| format!("couldn't start the headless Steam host: {e}"))?;
 
     // Its diagnostics go to our log; the last line explains a failure.

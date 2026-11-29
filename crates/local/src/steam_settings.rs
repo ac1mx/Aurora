@@ -70,7 +70,7 @@ pub fn set(root: &Path, s: Setting, on: bool) -> Result<bool, String> {
     Ok(true)
 }
 
-fn write_vdf_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_vdf_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::hash::{BuildHasher, Hasher};
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
