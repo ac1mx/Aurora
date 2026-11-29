@@ -464,6 +464,7 @@ mod tests {
         assert!(!report.all_commands().is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn detects_freebsd_wine_wrapper_missing_i386_companion() {
         let root = std::env::temp_dir().join(format!("aurora-freebsd-env-test-{}", std::process::id()));
