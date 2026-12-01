@@ -210,6 +210,9 @@ pub struct DepotInfo {
     pub arch: String,
     /// Empty = all languages.
     pub language: String,
+    /// Steam content realm (e.g. "steamglobal", "steamchina"), or empty for all.
+    #[serde(default)]
+    pub realm: String,
     pub low_violence: bool,
     pub dlc_app: Option<AppId>,
     /// Shared depot owned by another app (e.g. redistributables).
@@ -219,6 +222,12 @@ pub struct DepotInfo {
 }
 
 impl DepotInfo {
+    /// Whether this depot applies to the global Steam realm (not e.g. Steam China).
+    pub fn is_global_realm(&self) -> bool {
+        let realm = self.realm.trim();
+        realm.is_empty() || realm.eq_ignore_ascii_case("steamglobal")
+    }
+
     pub fn manifest(&self, branch: &str) -> Option<(u64, u64)> {
         self.manifests.iter().find(|m| m.0 == branch).or_else(|| self.manifests.iter().find(|m| m.0 == "public")).map(|m| (m.1, m.2))
     }

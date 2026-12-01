@@ -41,7 +41,7 @@ pub fn platform_for<'a>(app: &OwnedApp, req: &'a InstallRequest, installed: &Has
 
 /// Does the game have its own depots for `os` (a build for that system)?
 pub fn has_build(app: &OwnedApp, os: &str) -> bool {
-    app.depots.iter().any(|d| d.dlc_app.is_none() && !d.manifests.is_empty() && d.os.split(',').any(|o| o.trim() == os))
+    app.depots.iter().any(|d| d.dlc_app.is_none() && d.is_global_realm() && !d.manifests.is_empty() && d.os.split(',').any(|o| o.trim() == os))
 }
 
 /// Choose the depots a 64-bit install of the chosen build needs (see `platform_for`). `installed` = the
@@ -56,15 +56,17 @@ pub fn pick_depots<'a>(app: &'a OwnedApp, owned: &HashSet<AppId>, req: &InstallR
     // An update keeps every depot already installed (its language, 32 or
     // 64-bit), like Steam; the OS/language/arch choice is for new content.
     let was = |d: &&model::DepotInfo| installed.contains(&d.id);
+    let base_ok = |d: &&model::DepotInfo| !d.low_violence && !d.shared_install && d.is_global_realm() && !d.manifests.is_empty();
+    let dlc_ok = |d: &&model::DepotInfo| match d.dlc_app {
+        Some(dlc) => owned.contains(&dlc) && !req.skip_dlc.contains(&dlc) && (installed.is_empty() || was(d) || req.add_dlc.contains(&dlc)),
+        None => true,
+    };
     let mut out: Vec<&model::DepotInfo> = app
         .depots
         .iter()
         .filter(|d| was(d) || (os_ok(d) && lang_ok(d)))
-        .filter(|d| !d.low_violence && !d.shared_install && !d.manifests.is_empty())
-        .filter(|d| match d.dlc_app {
-            Some(dlc) => owned.contains(&dlc) && !req.skip_dlc.contains(&dlc) && (installed.is_empty() || was(d) || req.add_dlc.contains(&dlc)),
-            None => true,
-        })
+        .filter(base_ok)
+        .filter(dlc_ok)
         .collect();
     // Prefer 64-bit depots when both exist (but never drop an installed one).
     let has64 = out.iter().any(|d| d.arch == "64");
@@ -73,12 +75,33 @@ pub fn pick_depots<'a>(app: &'a OwnedApp, owned: &HashSet<AppId>, req: &InstallR
     }
     // Fall back to English content if the chosen language has none.
     if out.iter().all(|d| d.language.is_empty()) && req.language != "english" {
-        let mut en = req.clone();
-        en.language = "english".into();
-        let extra: Vec<&model::DepotInfo> = app.depots.iter().filter(os_ok).filter(|d| d.language == "english").collect();
+        let extra: Vec<&model::DepotInfo> = app
+            .depots
+            .iter()
+            .filter(os_ok)
+            .filter(base_ok)
+            .filter(dlc_ok)
+            .filter(|d| d.language == "english")
+            .collect();
         out.extend(extra);
     }
     out
+}
+
+/// Depots installed before that should be removed on this update: DLC the user
+/// turned off / no longer owns, or depots restricted to another Steam realm
+/// (such as Steam China depots installed by an older version). Anything else
+/// not picked (e.g. unknown to Steam's current app info) is left alone.
+fn dropped_depots(app: &OwnedApp, owned: &HashSet<AppId>, req: &InstallRequest, old: &[(u32, u64)], picked: &HashSet<u32>) -> Vec<(u32, u64)> {
+    old.iter()
+        .filter(|(d, _)| !picked.contains(d))
+        .filter(|(d, _)| {
+            app.depots.iter().find(|x| x.id == *d).is_some_and(|x| {
+                !x.is_global_realm() || x.dlc_app.is_some_and(|dlc| req.skip_dlc.contains(&dlc) || !owned.contains(&dlc))
+            })
+        })
+        .copied()
+        .collect()
 }
 
 pub async fn content_servers(conn: &Connection, cell_id: u32) -> Result<Vec<depot::Server>, String> {
@@ -286,15 +309,7 @@ pub async fn run(
     }
 
     let manifests: Vec<depot::Manifest> = jobs.iter().map(|j| j.manifest.clone()).collect();
-    // Depots installed before but not wanted now: only DLC the user turned
-    // off. Anything else not picked (unknown to Steam's app info now, say)
-    // is left alone rather than deleted.
-    let dropped: Vec<(u32, u64)> = old
-        .iter()
-        .filter(|(d, _)| !picked.contains(d))
-        .filter(|(d, _)| app.depots.iter().find(|x| x.id == *d).and_then(|x| x.dlc_app).is_some_and(|dlc| req.skip_dlc.contains(&dlc) || !owned.contains(&dlc)))
-        .copied()
-        .collect();
+    let dropped = dropped_depots(&app, &owned, &req, &old, &picked);
     // Installed depots neither updated nor removed keep their record.
     for (d, m) in &old {
         if !picked.contains(d) && !dropped.iter().any(|(x, _)| x == d) {
@@ -583,6 +598,53 @@ mod tests {
         assert_eq!(ids, vec![13]);
         assert_eq!(platform_for(&app, &req, &installed), "windows");
         assert!(has_build(&app, "linux") && has_build(&app, "windows") && !has_build(&app, "macos"));
+    }
+
+    #[test]
+    fn excludes_and_drops_steam_china_depots() {
+        let d = |id, os: &str, lang: &str, realm: &str| model::DepotInfo {
+            id,
+            os: os.into(),
+            language: lang.into(),
+            realm: realm.into(),
+            manifests: vec![("public".into(), 100 + id as u64, 1)],
+            ..Default::default()
+        };
+        let app = OwnedApp {
+            app_id: 431960,
+            depots: vec![
+                d(431961, "windows", "", ""),
+                d(431966, "", "", "steamchina"),
+                d(431967, "windows", "english", "steamchina"),
+                d(431968, "windows", "", "steamglobal"),
+                d(431969, "linux", "", "steamchina"),
+            ],
+            ..Default::default()
+        };
+        let req = InstallRequest {
+            app_id: 431960,
+            library: ".".into(),
+            steam_root: ".".into(),
+            branch: "public".into(),
+            language: "spanish".into(),
+            skip_dlc: vec![],
+            add_dlc: vec![],
+            platform: String::new(),
+        };
+        // Fresh install picks only global/unrestricted depots, never Steam China
+        // (even through the English language fallback).
+        let fresh = HashSet::new();
+        let ids: Vec<u32> = pick_depots(&app, &HashSet::new(), &req, &fresh).iter().map(|d| d.id).collect();
+        assert_eq!(ids, vec![431961, 431968]);
+        assert!(!has_build(&app, "linux"));
+        assert!(has_build(&app, "windows"));
+
+        // Updating an install that previously downloaded 431966 drops it so its files (e.g. sc.flag) are cleaned up.
+        let old = vec![(431961, 100), (431966, 200)];
+        let on_disk: HashSet<u32> = old.iter().map(|(id, _)| *id).collect();
+        let picked: HashSet<u32> = pick_depots(&app, &HashSet::new(), &req, &on_disk).iter().map(|d| d.id).collect();
+        assert!(!picked.contains(&431966));
+        assert_eq!(dropped_depots(&app, &HashSet::new(), &req, &old, &picked), vec![(431966, 200)]);
     }
 }
 

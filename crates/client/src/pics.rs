@@ -20,7 +20,7 @@ const LIBRARY_TYPES: &[&str] = &["game", "demo", "application", "tool", "music",
 
 /// Bump when [`parse_app`] reads something new, so saved libraries are
 /// fetched again in full instead of missing the new field.
-const PARSE_VERSION: u32 = 1;
+const PARSE_VERSION: u32 = 2;
 /// A full refresh at least this often, whatever the change numbers say.
 const FULL_EVERY: u64 = 7 * 24 * 60 * 60;
 
@@ -521,6 +521,7 @@ fn parse_depots(info: &vdf::Obj) -> Vec<model::DepotInfo> {
                 os: c("oslist"),
                 arch: c("osarch"),
                 language: c("language"),
+                realm: c("realm"),
                 low_violence: c("lowviolence") == "1",
                 dlc_app: o.u64("dlcappid").map(|d| d as AppId),
                 shared_install: o.str("sharedinstall") == Some("1") || o.u64("depotfromapp").is_some(),
@@ -577,6 +578,24 @@ mod tests {
         assert_eq!(app.name, "Team Fortress 2");
         assert_eq!(app.kind, "game");
         assert_eq!(app.launch[0].executable, "tf_win64.exe");
+    }
+
+    #[test]
+    fn parses_depot_realm() {
+        let text = r#""appinfo" { "appid" "431960" "common" { "name" "Wallpaper Engine" "type" "Application" }
+            "depots" {
+                "431961" { "config" { "oslist" "windows" } "manifests" { "public" { "gid" "5060075082323178717" "size" "826555680" } } }
+                "431966" { "config" { "realm" "steamchina" } "manifests" { "public" { "gid" "5369633619945201395" "size" "8190813" } } }
+                "431967" { "config" { "realm" "steamglobal" } "manifests" { "public" { "gid" "12345" "size" "100" } } }
+            } }"#;
+        let app = super::parse_app(431960, text).unwrap();
+        let d = |id: u32| app.depots.iter().find(|d| d.id == id).unwrap();
+        assert_eq!(d(431961).realm, "");
+        assert!(d(431961).is_global_realm());
+        assert_eq!(d(431966).realm, "steamchina");
+        assert!(!d(431966).is_global_realm());
+        assert_eq!(d(431967).realm, "steamglobal");
+        assert!(d(431967).is_global_realm());
     }
 }
 
