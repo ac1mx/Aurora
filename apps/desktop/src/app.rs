@@ -1127,6 +1127,44 @@ impl SteamApp {
                     }
                     ui.add_space(4.0);
                 }
+
+                egui::CollapsingHeader::new(w::text_semibold(
+                    t!("Optional: Linux games outside LSU (/etc/fstab)"),
+                    13.5,
+                    theme.text_dim,
+                ))
+                .id_salt("freebsd-optional-fstab")
+                .default_open(false)
+                .show(ui, |ui| {
+                    w::card(theme).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(
+                            egui::Label::new(w::text(
+                                t!("sysrc linux_mounts_enable=\"YES\" handles standard Linuxulator mounts. Only add these nullfs lines to /etc/fstab if you run Linux games directly on the Rocky Linux 9 base outside LSU."),
+                                12.5,
+                                theme.text_dim,
+                            ))
+                            .wrap(),
+                        );
+                        ui.add_space(4.0);
+                        egui::Frame::NONE
+                            .fill(theme.bg)
+                            .corner_radius(4.0)
+                            .inner_margin(egui::Margin::symmetric(8, 6))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(local::freebsd_env::OPTIONAL_FSTAB_MOUNTS)
+                                            .font(egui::FontId::monospace(12.0))
+                                            .color(theme.text),
+                                    )
+                                    .selectable(true)
+                                    .wrap(),
+                                );
+                            });
+                    });
+                });
             });
 
             ui.add_space(10.0);

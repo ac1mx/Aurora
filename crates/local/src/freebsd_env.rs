@@ -3,11 +3,18 @@
 //! Checks both user-space packages needed to run Windows and Linux games on
 //! FreeBSD (Wine + 32-bit WoW64 runtime, `linux-steam-utils`, `linux_base-rl9`,
 //! Steam, `xdg-utils`, `ffmpeg`) and kernel prerequisites required by
-//! Linuxulator / `linux-steam-utils` (`kern.features.linux*`,
-//! `security.bsd.unprivileged_chroot`, `vfs.usermount`,
-//! `compat.linux.use_real_ifnames`, and `nullfs.ko`).
+//! Linuxulator / `linux-steam-utils` (`kern.features.linux*`, Linuxulator
+//! mounts via `linux_mounts_enable`, `security.bsd.unprivileged_chroot`,
+//! `vfs.usermount`, `compat.linux.use_real_ifnames`, and `nullfs.ko`).
 
 use std::path::{Path, PathBuf};
+
+/// Optional `/etc/fstab` `nullfs` mounts for running Linux games directly
+/// against the Rocky Linux 9 base outside `linux-steam-utils` (LSU).
+/// `/etc/rc.d/linux` (`sysrc linux_mounts_enable="YES"`) does not mount these.
+pub const OPTIONAL_FSTAB_MOUNTS: &str = "\
+/tmp\t/compat/linux/tmp\tnullfs\trw,late\t0\t0
+/home\t/compat/linux/home\tnullfs\trw,late\t0\t0";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckKind {
@@ -72,6 +79,7 @@ pub struct Probe {
     pub has_ffmpeg: bool,
     pub linux32: bool,
     pub linux64: bool,
+    pub linux_mounts: bool,
     pub unprivileged_chroot: bool,
     pub usermount: bool,
     pub use_real_ifnames: bool,
@@ -208,10 +216,22 @@ pub fn evaluate(probe: &Probe) -> Report {
             id: "linux-emul",
             kind: CheckKind::Requirement,
             title: "32-bit and 64-bit Linux emulation must be enabled".into(),
-            detail: "Enable the FreeBSD Linuxulator service so Steam and Linux games can run.".into(),
+            detail: "Enable the FreeBSD Linuxulator service and its mounts via sysrc so Steam and Linux games can run.".into(),
             commands: vec![
                 "sudo sysrc linux_enable=\"YES\"".into(),
+                "sudo sysrc linux_mounts_enable=\"YES\"".into(),
                 "sudo service linux start".into(),
+            ],
+        });
+    } else if !probe.linux_mounts {
+        issues.push(Issue {
+            id: "linux-mounts",
+            kind: CheckKind::Requirement,
+            title: "Linuxulator filesystems must be mounted".into(),
+            detail: "Enable Linuxulator mounts via sysrc so /compat/linux/{proc,sys,dev} are mounted automatically.".into(),
+            commands: vec![
+                "sudo sysrc linux_mounts_enable=\"YES\"".into(),
+                "sudo service linux restart".into(),
             ],
         });
     }
@@ -289,6 +309,29 @@ pub fn wine_wrapper_missing_i386(wine_bin: &Path, i386_root: &Path) -> bool {
     !i386_root.join(rel).is_file()
 }
 
+/// Parse `mount -p` (fstab-style) output and return true when the standard
+/// Linuxulator filesystems (`proc` and `sys`) are mounted under `emul_path`.
+pub fn has_linux_mounts(mount_p_output: &str, emul_path: &Path) -> bool {
+    let want_proc = emul_path.join("proc");
+    let want_sys = emul_path.join("sys");
+    let mut proc_mounted = false;
+    let mut sys_mounted = false;
+
+    for line in mount_p_output.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(_device) = fields.next() else { continue };
+        let Some(mountpoint) = fields.next() else { continue };
+        let mp = Path::new(mountpoint);
+        if mp == want_proc {
+            proc_mounted = true;
+        } else if mp == want_sys {
+            sys_mounted = true;
+        }
+    }
+
+    proc_mounted && sys_mounted
+}
+
 /// Probe the live FreeBSD host and return a [`Report`] of any missing
 /// dependencies or unsatisfied kernel/sysctl requirements.
 #[cfg(target_os = "freebsd")]
@@ -347,6 +390,13 @@ pub fn check() -> Report {
         .filter(|p| p.is_absolute())
         .unwrap_or_else(|| PathBuf::from("/compat/linux"));
     let has_linux_base = emul_path.join("bin/sh").exists() || emul_path.join("etc/os-release").exists();
+    let linux_mounts = std::process::Command::new("/sbin/mount")
+        .arg("-p")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| has_linux_mounts(&String::from_utf8_lossy(&o.stdout), &emul_path))
+        .unwrap_or_else(|| emul_path.join("proc/self").exists());
 
     let steam_root = crate::find_steam_root().or_else(|| {
         let home = std::env::var_os("HOME").map(PathBuf::from)?;
@@ -375,6 +425,7 @@ pub fn check() -> Report {
         has_ffmpeg: has_in_path("ffmpeg"),
         linux32: sysctl_one("kern.features.linux"),
         linux64: sysctl_one("kern.features.linux64"),
+        linux_mounts,
         unprivileged_chroot: sysctl_one("security.bsd.unprivileged_chroot"),
         usermount: sysctl_one("vfs.usermount"),
         use_real_ifnames: sysctl_one("compat.linux.use_real_ifnames"),
@@ -400,6 +451,7 @@ mod tests {
             has_ffmpeg: true,
             linux32: true,
             linux64: true,
+            linux_mounts: true,
             unprivileged_chroot: true,
             usermount: true,
             use_real_ifnames: true,
@@ -411,6 +463,51 @@ mod tests {
     fn healthy_system_reports_no_issues() {
         let report = evaluate(&healthy_probe());
         assert!(report.is_empty(), "expected empty report, got {:?}", report.issues);
+    }
+
+    #[test]
+    fn missing_linux_emul_uses_sysrc_enable_and_mounts() {
+        let mut p = healthy_probe();
+        p.linux32 = false;
+        p.linux64 = false;
+        p.linux_mounts = false;
+        let report = evaluate(&p);
+        assert_eq!(report.issues.len(), 1);
+        let issue = &report.issues[0];
+        assert_eq!(issue.kind, CheckKind::Requirement);
+        assert_eq!(issue.id, "linux-emul");
+        assert!(issue.commands.iter().any(|c| c == "sudo sysrc linux_enable=\"YES\""));
+        assert!(issue.commands.iter().any(|c| c == "sudo sysrc linux_mounts_enable=\"YES\""));
+        assert!(issue.commands.iter().any(|c| c == "sudo service linux start"));
+    }
+
+    #[test]
+    fn missing_linux_mounts_only_reports_linux_mounts_requirement() {
+        let mut p = healthy_probe();
+        p.linux_mounts = false;
+        let report = evaluate(&p);
+        assert_eq!(report.issues.len(), 1);
+        let issue = &report.issues[0];
+        assert_eq!(issue.kind, CheckKind::Requirement);
+        assert_eq!(issue.id, "linux-mounts");
+        assert!(issue.commands.iter().any(|c| c == "sudo sysrc linux_mounts_enable=\"YES\""));
+        assert!(issue.commands.iter().any(|c| c == "sudo service linux restart"));
+    }
+
+    #[test]
+    fn parses_mount_p_for_linuxulator_mounts() {
+        let sample = "\
+zroot/ROOT/default\t/\tzfs\trw,noatime\t0\t0
+linprocfs\t/compat/linux/proc\tlinprocfs\trw\t0\t0
+linsysfs\t/compat/linux/sys\tlinsysfs\trw\t0\t0
+tmpfs\t/compat/linux/dev/shm\ttmpfs\trw,mode=1777\t0\t0
+";
+        assert!(has_linux_mounts(sample, Path::new("/compat/linux")));
+        assert!(!has_linux_mounts("zroot/ROOT/default\t/\tzfs\trw\t0\t0\n", Path::new("/compat/linux")));
+        assert!(!has_linux_mounts(
+            "linprocfs\t/compat/linux/proc\tlinprocfs\trw\t0\t0\n",
+            Path::new("/compat/linux"),
+        ));
     }
 
     #[test]
