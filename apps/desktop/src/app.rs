@@ -1060,7 +1060,9 @@ impl SteamApp {
         self.tray.activate_window(frame, token);
         self.hidden = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        if !self.tray.wayland() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        }
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     }
 

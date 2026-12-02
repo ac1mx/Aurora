@@ -42,7 +42,10 @@ fn main() -> eframe::Result {
     // `--separate` runs a second copy (for previews and testing).
     let separate = std::env::args().any(|a| a == "--separate");
     #[cfg(target_os = "linux")]
-    let activation_token = std::env::var("XDG_ACTIVATION_TOKEN").ok();
+    let activation_token = std::env::var("XDG_ACTIVATION_TOKEN")
+        .or_else(|_| std::env::var("DESKTOP_STARTUP_ID"))
+        .ok()
+        .filter(|t| !t.is_empty());
     #[cfg(not(target_os = "linux"))]
     let activation_token: Option<String> = None;
     let request = link.as_deref().or_else(|| links::big_picture_request(std::env::args().skip(1))).unwrap_or("show");

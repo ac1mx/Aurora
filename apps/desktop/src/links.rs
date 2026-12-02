@@ -464,24 +464,64 @@ pub fn forward_to_running(arg: &str, activation_token: Option<&str>) -> bool {
     forward_with(SocketAddr::from(([127, 0, 0, 1], PORT)), &token_path(), arg, activation_token)
 }
 
+const BIND_RETRY_ATTEMPTS: usize = 20;
+const BIND_RETRY_DELAY: Duration = Duration::from_millis(150);
+
+fn bind_listener_with_retry(addr: SocketAddr, attempts: usize, delay: Duration) -> std::io::Result<TcpListener> {
+    let mut last_err = None;
+    for attempt in 0..attempts.max(1) {
+        match TcpListener::bind(addr) {
+            Ok(listener) => return Ok(listener),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && attempt + 1 < attempts => {
+                last_err = Some(e);
+                std::thread::sleep(delay);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::AddrInUse, "address in use")))
+}
+
+fn serve_listener(listener: TcpListener, token: String, tx: mpsc::Sender<LinkRequest>, ctx: egui::Context) {
+    for stream in listener.incoming().flatten() {
+        if let Some(payload) = accept_one(stream, &token) {
+            let _ = tx.send(payload);
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+    }
+}
+
 /// Listen for authenticated links from later launches. Each line received
 /// carries `<token> <link|show>` or `<token> activate ["<link|show>","<activation token>"]`.
 pub fn listen(ctx: egui::Context) -> mpsc::Receiver<LinkRequest> {
     let (tx, rx) = mpsc::channel();
-    if let Ok(listener) = TcpListener::bind(("127.0.0.1", PORT)) {
-        let token = generate_token();
-        if let Err(e) = write_token_file(&token_path(), &token) {
-            tracing::warn!("links listener disabled: couldn't write instance token: {e}");
-            return rx;
-        }
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                if let Some(payload) = accept_one(stream, &token) {
-                    let _ = tx.send(payload);
-                    ctx.request_repaint_of(egui::ViewportId::ROOT);
-                }
+    let addr = SocketAddr::from(([127, 0, 0, 1], PORT));
+    match TcpListener::bind(addr) {
+        Ok(listener) => {
+            let token = generate_token();
+            if let Err(e) = write_token_file(&token_path(), &token) {
+                tracing::warn!("links listener disabled: couldn't write instance token: {e}");
+                return rx;
             }
-        });
+            std::thread::spawn(move || serve_listener(listener, token, tx, ctx));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            // A previous instance may still be shutting down; retry briefly in the background.
+            std::thread::spawn(move || {
+                match bind_listener_with_retry(addr, BIND_RETRY_ATTEMPTS, BIND_RETRY_DELAY) {
+                    Ok(listener) => {
+                        let token = generate_token();
+                        if let Err(e) = write_token_file(&token_path(), &token) {
+                            tracing::warn!("links listener disabled: couldn't write instance token: {e}");
+                            return;
+                        }
+                        serve_listener(listener, token, tx, ctx);
+                    }
+                    Err(e) => tracing::warn!("links listener disabled: couldn't bind {addr}: {e}"),
+                }
+            });
+        }
+        Err(e) => tracing::warn!("links listener disabled: couldn't bind {addr}: {e}"),
     }
     rx
 }
@@ -728,6 +768,19 @@ mod ipc_auth_tests {
         assert!(rx.try_recv().is_err(), "no invalid/unauthenticated messages may pass");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bind_listener_retries_until_previous_instance_releases_port() {
+        let holder = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = holder.local_addr().unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            drop(holder);
+        });
+        let listener = bind_listener_with_retry(addr, 20, Duration::from_millis(20));
+        releaser.join().unwrap();
+        assert!(listener.is_ok(), "should bind once port is released: {:?}", listener.err());
     }
 }
 
