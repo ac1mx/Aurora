@@ -708,10 +708,11 @@ mod tests {
         )
         .unwrap();
 
+        let vdf_path = |p: &Path| p.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
         let initial = format!(
             "\"libraryfolders\"\n{{\n\t\"0\"\n\t{{\n\t\t\"path\"\t\t\"{}\"\n\t\t\"contentid\"\t\t\"111\"\n\t}}\n\t\"1\"\n\t{{\n\t\t\"path\"\t\t\"{}\"\n\t\t\"label\"\t\t\"\"\n\t\t\"contentid\"\t\t\"493018040229869730\"\n\t\t\"apps\"\n\t\t{{\n\t\t\t\"346010\"\t\t\"6992189761\"\n\t\t}}\n\t}}\n}}\n",
-            root.display(),
-            stale_lib.display(),
+            vdf_path(&root),
+            vdf_path(&stale_lib),
         );
         fs::write(root.join("steamapps/libraryfolders.vdf"), &initial).unwrap();
         fs::write(root.join("config/libraryfolders.vdf"), &initial).unwrap();
@@ -745,10 +746,11 @@ mod tests {
         fs::create_dir_all(existing_lib.join("steamapps")).unwrap();
         fs::create_dir_all(new_lib.join("steamapps")).unwrap();
 
+        let vdf_path = |p: &Path| p.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
         let initial = format!(
             "\"libraryfolders\"\n{{\n\t\"0\"\n\t{{\n\t\t\"path\"\t\t\"{}\"\n\t\t\"contentid\"\t\t\"111\"\n\t}}\n\t\"1\"\n\t{{\n\t\t\"path\"\t\t\"{}\"\n\t\t\"contentid\"\t\t\"222\"\n\t}}\n}}\n",
-            root.display(),
-            existing_lib.display(),
+            vdf_path(&root),
+            vdf_path(&existing_lib),
         );
         fs::write(root.join("steamapps/libraryfolders.vdf"), &initial).unwrap();
 
