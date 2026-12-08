@@ -2416,6 +2416,7 @@ impl Online {
             let _ = done.send((app_id, Err("Your library is still loading. Try again in a moment.".into())));
             return;
         };
+        let app = crate::download::with_dlc_depots(app, self.apps.values());
         self.active_req = Some(req.clone());
         let dest = req.library.join("steamapps").join("common").join(if app.install_dir.is_empty() { &app.name } else { &app.install_dir });
         let progress = std::sync::Arc::new(depot::Progress::default());

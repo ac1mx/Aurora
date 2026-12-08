@@ -4,7 +4,7 @@
 use model::{AppId, DownloadPhase, DownloadStatus, OwnedApp};
 use net::{Connection, emsg, eresult};
 use proto::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -46,6 +46,23 @@ pub fn platform_for<'a>(app: &OwnedApp, req: &'a InstallRequest, installed: &Has
 /// Does the game have its own depots for `os` (a build for that system)?
 pub fn has_build(app: &OwnedApp, os: &str) -> bool {
     app.depots.iter().any(|d| d.dlc_app.is_none() && d.is_global_realm() && !d.manifests.is_empty() && d.os.split(',').any(|o| o.trim() == os))
+}
+
+/// The game with the depots its owned DLC define in their own app info added.
+/// Steam lists most DLC depots under the game, but some DLC (Marvel Rivals'
+/// opt-in PGO client, for one) carry theirs only in the DLC's info; without
+/// them an update would never touch those depots.
+pub fn with_dlc_depots<'a>(mut app: OwnedApp, library: impl IntoIterator<Item = &'a OwnedApp>) -> OwnedApp {
+    for dlc in library.into_iter().filter(|a| a.parent == Some(app.app_id) && a.app_id != app.app_id) {
+        for d in &dlc.depots {
+            if !app.depots.iter().any(|x| x.id == d.id) {
+                let mut depot = d.clone();
+                depot.dlc_app = Some(depot.dlc_app.unwrap_or(dlc.app_id));
+                app.depots.push(depot);
+            }
+        }
+    }
+    app
 }
 
 /// Choose the depots a 64-bit install of the chosen build needs (see `platform_for`). `installed` = the
@@ -179,13 +196,32 @@ pub(crate) async fn request_code(conn: &Connection, app: AppId, depot: u32, gid:
     .unwrap_or(0)
 }
 
-/// Read what's installed now: depot -> manifest id (from the app manifest).
-fn installed_manifests(req: &InstallRequest) -> Vec<(u32, u64)> {
+/// The app manifest's `AppState` as it is on disk now.
+fn installed_state(req: &InstallRequest) -> Option<vdf::Obj> {
     let path = req.library.join("steamapps").join(format!("appmanifest_{}.acf", req.app_id));
-    let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
-    let Ok(doc) = vdf::parse(&text) else { return Vec::new() };
-    doc.path(&["AppState", "InstalledDepots"])
+    let text = std::fs::read_to_string(path).ok()?;
+    vdf::parse(&text).ok()?.obj("AppState").cloned()
+}
+
+/// Read what's installed now: depot -> manifest id (from the app manifest).
+fn installed_manifests(state: Option<&vdf::Obj>) -> Vec<(u32, u64)> {
+    state
+        .and_then(|s| s.obj("InstalledDepots"))
         .map(|d| d.iter().filter_map(|(k, v)| Some((k.parse().ok()?, v.as_obj()?.u64("manifest")?))).collect())
+        .unwrap_or_default()
+}
+
+/// The DLC each installed depot belongs to, as the app manifest records it.
+/// A DLC can define its depots in its own app info rather than the game's, so
+/// the game's depot list alone can miss the link that launchers check for.
+fn recorded_dlc(state: Option<&vdf::Obj>) -> HashMap<u32, AppId> {
+    state
+        .and_then(|s| s.obj("InstalledDepots"))
+        .map(|d| {
+            d.iter()
+                .filter_map(|(k, v)| Some((k.parse().ok()?, v.as_obj()?.u64("dlcappid")? as AppId)))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -244,7 +280,10 @@ pub async fn run(
     let folder = install_folder_name(&app)?;
     let common = req.library.join("steamapps").join("common");
     let dir = depot::install::resolve_inside(&common, &folder).map_err(|e| e.to_string())?;
-    let old = installed_manifests(&req);
+    let state = installed_state(&req);
+    let old = installed_manifests(state.as_ref());
+    let recorded = recorded_dlc(state.as_ref());
+    let dlc_of = |d: u32, listed: Option<AppId>| listed.or_else(|| recorded.get(&d).copied());
     let on_disk: HashSet<u32> = old.iter().map(|(d, _)| *d).collect();
     let depots = pick_depots(&app, &owned, &req, &on_disk);
     if depots.is_empty() {
@@ -270,7 +309,17 @@ pub async fn run(
     let picked: HashSet<u32> = depots.iter().map(|d| d.id).collect();
     for d in depots {
         let Some((gid, size)) = d.manifest(&req.branch) else { continue };
-        let key = match depot_key(&conn, app.app_id, d.id).await {
+        // A depot a DLC defines itself may only be keyed under the DLC's id.
+        let mut key_app = app.app_id;
+        let mut key = depot_key(&conn, key_app, d.id).await;
+        if let (Err(_), Some(dlc)) = (&key, d.dlc_app) {
+            let retry = depot_key(&conn, dlc, d.id).await;
+            if retry.is_ok() {
+                key_app = dlc;
+                key = retry;
+            }
+        }
+        let key = match key {
             Ok(k) => k,
             Err(DepotKeyError::Failed(e)) => return Err(e),
             Err(e @ DepotKeyError::Excluded(_)) => {
@@ -282,12 +331,12 @@ pub async fn run(
                 }
                 // Already installed: keep it (and its record) as it is.
                 if let Some((_, m)) = old.iter().find(|(dep, _)| *dep == d.id) {
-                    kept.push((d.id, *m, 0, d.dlc_app));
+                    kept.push((d.id, *m, 0, dlc_of(d.id, d.dlc_app)));
                 }
                 continue;
             }
         };
-        let code = request_code(&conn, app.app_id, d.id, gid, &req.branch).await;
+        let code = request_code(&conn, key_app, d.id, gid, &req.branch).await;
         let raw = cdn.manifest(d.id, gid, code).await.map_err(|e| e.to_string())?;
         let mut manifest = depot::Manifest::from_cdn(&raw).map_err(|e| e.to_string())?;
         manifest.decrypt_names(&key).map_err(|e| e.to_string())?;
@@ -296,7 +345,7 @@ pub async fn run(
             .find(|(dep, _)| *dep == d.id)
             .and_then(|(dep, m)| std::fs::read(req.steam_root.join("depotcache").join(format!("{dep}_{m}.manifest"))).ok())
             .and_then(|b| depot::Manifest::parse(&b).ok());
-        installed.push((d.id, gid, size.max(manifest.original_size), d.dlc_app));
+        installed.push((d.id, gid, size.max(manifest.original_size), dlc_of(d.id, d.dlc_app)));
         jobs.push(depot::DepotJob { depot: d.id, manifest, key, old: old_manifest, repair: req.repair });
     }
     if jobs.is_empty() {
@@ -317,7 +366,7 @@ pub async fn run(
     // Installed depots neither updated nor removed keep their record.
     for (d, m) in &old {
         if !picked.contains(d) && !dropped.iter().any(|(x, _)| x == d) {
-            kept.push((*d, *m, 0, app.depots.iter().find(|x| x.id == *d).and_then(|x| x.dlc_app)));
+            kept.push((*d, *m, 0, dlc_of(*d, app.depots.iter().find(|x| x.id == *d).and_then(|x| x.dlc_app))));
         }
     }
     installed.extend(kept.iter().copied());
@@ -350,7 +399,7 @@ pub async fn run(
     for m in &manifests {
         let _ = std::fs::write(cache.join(format!("{}_{}.manifest", m.depot, m.gid)), m.to_bytes());
     }
-    write_app_manifest(&req, &app, &folder, &installed, need, owner).map_err(|e| e.to_string())?;
+    write_app_manifest(&req, &app, &folder, &installed, need, owner, state.as_ref()).map_err(|e| e.to_string())?;
     Ok(report)
 }
 
@@ -497,7 +546,30 @@ fn dir_size(dir: &Path) -> u64 {
     total
 }
 
-fn write_app_manifest(req: &InstallRequest, app: &OwnedApp, install_dir: &str, depots: &[(u32, u64, u64, Option<AppId>)], size: u64, owner: u64) -> std::io::Result<()> {
+/// A config block from the previous app manifest with this install's language
+/// and branch: the player's other choices there (such as `DisabledDLC`) stay.
+fn merged_config(previous: Option<&vdf::Obj>, language: &str, branch: &str) -> vdf::Obj {
+    let mut config = vdf::Obj::default().with("language", language);
+    if branch != "public" {
+        config = config.with("BetaKey", branch);
+    }
+    for (k, v) in previous.map(|p| p.0.as_slice()).unwrap_or_default() {
+        if !k.eq_ignore_ascii_case("language") && !k.eq_ignore_ascii_case("BetaKey") {
+            config.0.push((k.clone(), v.clone()));
+        }
+    }
+    config
+}
+
+fn write_app_manifest(
+    req: &InstallRequest,
+    app: &OwnedApp,
+    install_dir: &str,
+    depots: &[(u32, u64, u64, Option<AppId>)],
+    size: u64,
+    owner: u64,
+    previous: Option<&vdf::Obj>,
+) -> std::io::Result<()> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let build = app.branches.iter().find(|b| b.name == req.branch).map(|b| b.build_id).unwrap_or(0);
     let mut installed = vdf::Obj::default();
@@ -508,10 +580,8 @@ fn write_app_manifest(req: &InstallRequest, app: &OwnedApp, install_dir: &str, d
         }
         installed = installed.with_obj(&depot.to_string(), d);
     }
-    let mut user = vdf::Obj::default().with("language", &req.language);
-    if req.branch != "public" {
-        user = user.with("BetaKey", &req.branch);
-    }
+    let user = merged_config(previous.and_then(|p| p.obj("UserConfig")), &req.language, &req.branch);
+    let mounted = merged_config(previous.and_then(|p| p.obj("MountedConfig")), &req.language, &req.branch);
     let state = vdf::Obj::default()
         .with("appid", app.app_id.to_string())
         .with("universe", "1")
@@ -524,8 +594,8 @@ fn write_app_manifest(req: &InstallRequest, app: &OwnedApp, install_dir: &str, d
         .with("LastOwner", owner.to_string())
         .with("AutoUpdateBehavior", "0")
         .with_obj("InstalledDepots", installed)
-        .with_obj("UserConfig", user.clone())
-        .with_obj("MountedConfig", user);
+        .with_obj("UserConfig", user)
+        .with_obj("MountedConfig", mounted);
     let doc = vdf::Obj::default().with_obj("AppState", state);
     std::fs::write(req.library.join("steamapps").join(format!("appmanifest_{}.acf", app.app_id)), vdf::write(&doc))
 }
@@ -533,6 +603,51 @@ fn write_app_manifest(req: &InstallRequest, app: &OwnedApp, install_dir: &str, d
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owned_dlc_depots_join_the_game_update() {
+        let depot = |id, dlc| model::DepotInfo { id, dlc_app: dlc, manifests: vec![("public".into(), 7, 1)], ..Default::default() };
+        let game = OwnedApp { app_id: 2767030, depots: vec![depot(2767031, None)], ..Default::default() };
+        let pgo = OwnedApp { app_id: 5554080, parent: Some(2767030), kind: "dlc".into(), depots: vec![depot(5554081, None)], ..Default::default() };
+        let other = OwnedApp { app_id: 99, parent: Some(98), depots: vec![depot(100, None)], ..Default::default() };
+        let merged = with_dlc_depots(game, [&pgo, &other]);
+        let ids: Vec<(u32, Option<AppId>)> = merged.depots.iter().map(|d| (d.id, d.dlc_app)).collect();
+        assert_eq!(ids, vec![(2767031, None), (5554081, Some(5554080))]);
+
+        let owned = HashSet::from([2767030, 5554080]);
+        let req = InstallRequest {
+            app_id: 2767030,
+            library: PathBuf::new(),
+            steam_root: PathBuf::new(),
+            branch: "public".into(),
+            language: "english".into(),
+            skip_dlc: Vec::new(),
+            add_dlc: Vec::new(),
+            platform: String::new(),
+            repair: false,
+        };
+        let installed = HashSet::from([2767031, 5554081]);
+        let picked: Vec<u32> = pick_depots(&merged, &owned, &req, &installed).iter().map(|d| d.id).collect();
+        assert_eq!(picked, vec![2767031, 5554081]);
+    }
+
+    #[test]
+    fn rewritten_manifest_keeps_dlc_links_and_player_config() {
+        let previous = vdf::parse(
+            "\"AppState\" { \"InstalledDepots\" { \"2767031\" { \"manifest\" \"1\" } \"5554081\" { \"manifest\" \"2\" \"dlcappid\" \"5554080\" } }
+             \"UserConfig\" { \"language\" \"german\" \"BetaKey\" \"old\" \"DisabledDLC\" \"4406010\" } }",
+        )
+        .unwrap();
+        let state = previous.obj("AppState");
+        assert_eq!(recorded_dlc(state), HashMap::from([(5554081, 5554080)]));
+        assert_eq!(installed_manifests(state), vec![(2767031, 1), (5554081, 2)]);
+        let user = merged_config(state.and_then(|s| s.obj("UserConfig")), "english", "public");
+        assert_eq!(user.str("language"), Some("english"));
+        assert_eq!(user.str("BetaKey"), None);
+        assert_eq!(user.str("DisabledDLC"), Some("4406010"));
+        let mounted = merged_config(state.and_then(|s| s.obj("MountedConfig")), "english", "beta");
+        assert_eq!(mounted.str("BetaKey"), Some("beta"));
+    }
 
     #[test]
     fn only_confirmed_key_denials_exclude_depots() {
