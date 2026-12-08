@@ -16,6 +16,8 @@ use model::{AppId, OwnedApp, Persona, Relationship, SteamId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Send play time and stats recorded offline to Steam once back online
 /// (`Player.RecordDisconnectedPlaytime`, `ClientStoreUserStats2`), as
@@ -42,6 +44,10 @@ fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// Bump when ownership rules change. Older snapshots can still provide
+/// identity and friends but cannot attest ownership again until sign-in.
+pub(crate) const OWNERSHIP_VERSION: u32 = 1;
+
 /// The last successful sign-in, enough to show the library offline.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -52,6 +58,7 @@ pub struct AccountCache {
     pub avatar_hash: Option<String>,
     pub country: String,
     pub apps: Vec<OwnedApp>,
+    pub(crate) ownership_version: u32,
     pub friends: Vec<(SteamId, Relationship)>,
     /// Friends' names and avatars (their status isn't kept: it's unknown offline).
     pub personas: Vec<Persona>,
@@ -60,14 +67,47 @@ pub struct AccountCache {
 }
 
 pub fn load_account(steam_id: SteamId) -> Option<AccountCache> {
-    read(&dir(steam_id).join("account.json"))
+    read(&dir(steam_id).join("account.json")).and_then(|cache| checked_account(cache, steam_id))
 }
 
-pub fn save_account(cache: &AccountCache) {
-    if cache.steam_id == 0 || cache.apps.is_empty() {
-        return; // Never replace a good snapshot with an empty one.
+fn checked_account(mut cache: AccountCache, steam_id: SteamId) -> Option<AccountCache> {
+    if cache.steam_id != steam_id || steam_id == 0 {
+        return None;
     }
-    write(&dir(cache.steam_id).join("account.json"), cache);
+    if cache.ownership_version != OWNERSHIP_VERSION {
+        cache.apps.clear();
+    }
+    Some(cache)
+}
+
+/// Persist as background work, but never let an older queued snapshot win
+/// just because it reached the blocking pool after a newer one.
+pub(crate) fn queue_account_save(cache: AccountCache) {
+    if cache.steam_id == 0 || cache.ownership_version != OWNERSHIP_VERSION {
+        return;
+    }
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    static SAVES: Mutex<BTreeMap<SteamId, u64>> = Mutex::new(BTreeMap::new());
+    let revision = NEXT.fetch_add(1, Ordering::Relaxed);
+    tokio::task::spawn_blocking(move || {
+        save_account_in_order(&SAVES, cache.steam_id, revision, || {
+            write(&dir(cache.steam_id).join("account.json"), &cache);
+        });
+    });
+}
+
+fn save_account_in_order(
+    saves: &Mutex<BTreeMap<SteamId, u64>>,
+    steam_id: SteamId,
+    revision: u64,
+    save: impl FnOnce(),
+) {
+    let mut saves = saves.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let latest = saves.entry(steam_id).or_default();
+    if revision > *latest {
+        save();
+        *latest = revision;
+    }
 }
 
 /// One stretch of play while not connected to Steam.
@@ -260,6 +300,40 @@ pub fn stats_sent(steam_id: SteamId, app_id: AppId) {
 mod tests {
     use super::*;
     use crate::ipc::protocol::{Achievement, Stat};
+
+    #[test]
+    fn old_or_wrong_account_snapshots_cannot_attest_ownership() {
+        let cache = AccountCache {
+            steam_id: 42,
+            account: "example".into(),
+            apps: vec![OwnedApp { app_id: 1, ..Default::default() }],
+            ..Default::default()
+        };
+        let legacy = checked_account(cache.clone(), 42).unwrap();
+        assert_eq!(legacy.account, "example");
+        assert!(legacy.apps.is_empty());
+        assert!(checked_account(cache.clone(), 43).is_none());
+        let current = AccountCache { ownership_version: OWNERSHIP_VERSION, ..cache };
+        assert_eq!(checked_account(current, 42).unwrap().apps.len(), 1);
+    }
+
+    #[test]
+    fn background_account_saves_cannot_resurrect_an_older_library() {
+        use std::cell::RefCell;
+
+        let writes = RefCell::new(BTreeMap::new());
+        let saves = Mutex::new(BTreeMap::new());
+        let save = |account, revision, apps| {
+            save_account_in_order(&saves, account, revision, || {
+                writes.borrow_mut().insert(account, apps);
+            });
+        };
+        // A verified empty library can arrive at disk before the older one.
+        save(41, 2, vec![]);
+        save(41, 1, vec![10]);
+        save(42, 1, vec![20]);
+        assert_eq!(writes.into_inner(), BTreeMap::from([(41, vec![]), (42, vec![20])]));
+    }
 
     #[test]
     fn totals_split_reported() {

@@ -228,8 +228,8 @@ pub(super) fn empty(bp: &mut BigPicture, ui: &Ui, f: &Frame, y: f32, icon: &str,
 }
 
 fn open_game(bp: &mut BigPicture, f: &Frame, id: AppId) {
-    let owned = f.app.state.apps.as_ref().is_some_and(|a| a.contains_key(&id)) || f.app.local.games.iter().any(|g| g.app_id == id);
-    bp.open(if owned { Page::Game(id) } else { Page::StoreApp(id) }, f.now);
+    let in_library = f.app.state.owns_app(id) || f.app.local.games.iter().any(|g| g.app_id == id);
+    bp.open(if in_library { Page::Game(id) } else { Page::StoreApp(id) }, f.now);
 }
 
 fn now_unix() -> u64 {
@@ -1429,7 +1429,7 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     let tx = header.right() + 48.0 * s;
     let tw = f.view.right() - f.pad - tx;
     let p = ui.painter().clone();
-    let owned = f.app.state.apps.as_ref().is_some_and(|a| a.contains_key(&id)) || f.app.local.games.iter().any(|g| g.app_id == id);
+    let owned = f.app.state.owns_app(id);
     match &details {
         Some(d) => {
             let r = paint::wrapped(&p, pos2(tx, y), &d.name, w::font_bold(44.0 * s), f.t.text, tw, 2);

@@ -215,6 +215,7 @@ impl State {
             }
             Event::LoggedIn { steam_id, account } => {
                 if self.steam_id != *steam_id {
+                    self.apps = None;
                     self.family = None;
                     self.family_action = None;
                 }
@@ -861,6 +862,11 @@ impl State {
         }
     }
 
+    /// Account entitlements, not local installations or another family member's library.
+    pub fn owns_app(&self, app_id: AppId) -> bool {
+        self.apps.as_ref().is_some_and(|apps| apps.contains_key(&app_id))
+    }
+
     /// Connected to Steam (not offline mode, not reconnecting).
     pub fn online(&self) -> bool {
         self.link == crate::Link::Online
@@ -1100,6 +1106,23 @@ mod family_tests {
         assert!(state.family.is_none());
         state.apply(&snapshot(30));
         assert!(state.family.is_some());
+    }
+
+    #[test]
+    fn ownership_follows_current_account_and_latest_entitlements() {
+        let mut state = State::default();
+        state.apply(&Event::LoggedIn { steam_id: 20, account: "first".into() });
+        state.apply(&snapshot(20));
+        assert!(!state.owns_app(10)); // Family listing is not a personal license.
+        state.apply(&Event::Apps(vec![OwnedApp { app_id: 11, ..Default::default() }]));
+        assert!(state.owns_app(11));
+        state.apply(&Event::Apps(vec![OwnedApp { app_id: 12, ..Default::default() }]));
+        assert!(!state.owns_app(11)); // A same-size refresh is still a new library.
+        assert!(state.owns_app(12));
+        state.apply(&Event::LoggedIn { steam_id: 20, account: "first".into() });
+        assert!(state.owns_app(12)); // Reconnecting to the same account keeps its view.
+        state.apply(&Event::LoggedIn { steam_id: 30, account: "second".into() });
+        assert!(!state.owns_app(12));
     }
 
     #[test]

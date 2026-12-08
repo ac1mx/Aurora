@@ -130,7 +130,7 @@ impl Screenshots {
                 img = img.thumbnail(w, h);
             }
         }
-        let rgba = img.to_rgba8();
+        let rgba = img.into_rgba8();
         let size = [rgba.width() as usize, rgba.height() as usize];
         Ok(egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
     }
@@ -354,7 +354,7 @@ impl Extension for Screenshots {
             match self.sort {
                 ShotSort::Newest => visible.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| b.name.cmp(&a.name))),
                 ShotSort::Oldest => visible.sort_by(|a, b| a.modified.cmp(&b.modified).then_with(|| a.name.cmp(&b.name))),
-                ShotSort::Name => visible.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+                ShotSort::Name => visible.sort_by(|a, b| model::cmp_ignore_case(&a.name, &b.name)),
             }
 
             if visible.is_empty() {

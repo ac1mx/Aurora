@@ -748,7 +748,7 @@ impl Library {
             ("news", _) => self.reader = Some(Reader { app: id, index: 0 }),
             ("reviews", _) => {
                 let name = ctx.state.app_name(id).unwrap_or_default().to_string();
-                self.reviews = Some(super::reviews::ReviewWindow::new(id, &name, true, false));
+                self.reviews = Some(super::reviews::ReviewWindow::new(id, &name, ctx.state.owns_app(id), false));
             }
             ("resetargs", _) => {
                 if let Some(s) = self.games.get_mut(&id) {
@@ -2730,7 +2730,7 @@ impl Library {
                     }
                     if link(ui, icons::THUMBS_UP, t!("Reviews")) {
                         let name = ctx.state.app_name(id).unwrap_or_default().to_string();
-                        self.reviews = Some(super::reviews::ReviewWindow::new(id, &name, true, false));
+                        self.reviews = Some(super::reviews::ReviewWindow::new(id, &name, ctx.state.owns_app(id), false));
                     }
                     if link(ui, icons::PUZZLE, t!("Workshop")) {
                         ctx.navigate("workshop", Some(id.to_string()));

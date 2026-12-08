@@ -106,19 +106,13 @@ impl Store {
     }
 
     pub(super) fn points_page(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
-        let mut apps: Vec<AppId> = match self.points.shelf {
+        let apps: Vec<AppId> = match self.points.shelf {
             Shelf::Game(id) => vec![id],
             Shelf::YourGames => {
-                let mut v: Vec<AppId> = self.owned.iter().copied().collect();
-                v.sort_unstable();
-                v.truncate(50);
-                v
+                ctx.state.apps.iter().flat_map(|apps| apps.keys()).take(50).copied().collect()
             }
             _ => Vec::new(),
         };
-        if self.points.shelf == Shelf::YourGames && apps.is_empty() && ctx.state.steam_id != 0 {
-            apps = ctx.state.apps.as_ref().map(|m| m.keys().copied().take(50).collect()).unwrap_or_default();
-        }
         let want_key = (self.points.shelf, apps);
         if self.points.key.as_ref() != Some(&want_key) {
             self.points.key = Some(want_key.clone());

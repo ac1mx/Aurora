@@ -134,7 +134,7 @@ impl Store {
                                 self.open(View::Discovery(pos + 1));
                             }
                             let wished = self.is_wishlisted(ctx, id);
-                            let owned = self.owned.contains(&id);
+                            let owned = ctx.state.owns_app(id);
                             if !owned {
                                 let (icon, label) = if wished { (icons::CHECK, t!("On wishlist")) } else { (icons::HEART, t!("Add to wishlist")) };
                                 if w::button(ui, t, Some(icon), label, w::Kind::Secondary, w::Size::Md).clicked() {

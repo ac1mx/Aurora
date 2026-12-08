@@ -15,6 +15,8 @@ const OS_TYPE_WIN11: u32 = 20;
 const PERSONA_FLAGS: u32 = 1 | 2 | 16 | 64 | 256 | 4096;
 
 type Cmds = mpsc::UnboundedReceiver<Command>;
+// Connection generation, license revision, and its resolved library.
+type LibraryRefresh = ((u64, u64), Result<Vec<OwnedApp>, Error>);
 
 enum Login {
     Password { account: String, password: String },
@@ -530,6 +532,8 @@ struct Online {
     /// shown at start-up). Installs wait for it: the saved depot info may be
     /// out of date.
     apps_fresh: bool,
+    /// Only the newest license snapshot may replace the library.
+    license_revision: u64,
     /// Games whose files are being verified, with the check's progress.
     verifying: HashMap<AppId, std::sync::Arc<local::manage::Progress>>,
     limit_kbps: u64,
@@ -671,6 +675,7 @@ async fn online(
         active_req: None,
         downloads_restored: false,
         apps_fresh: false,
+        license_revision: 0,
         verifying: HashMap::new(),
         active: None,
         limit_kbps: 0,
@@ -704,7 +709,7 @@ async fn online(
         from_offline: false,
     };
     let (dl_tx, mut dl_rx) = mpsc::unbounded_channel::<(AppId, Result<String, String>)>();
-    let (apps_tx, mut apps_rx) = mpsc::unbounded_channel::<Vec<OwnedApp>>();
+    let (apps_tx, mut apps_rx) = mpsc::unbounded_channel::<LibraryRefresh>();
     let (exit_tx, mut exit_rx) = mpsc::unbounded_channel::<(AppId, Option<std::path::PathBuf>)>();
     // Launches that waited for a Steam Cloud download.
     let (launch_tx, mut launch_rx) = mpsc::unbounded_channel::<(AppId, std::path::PathBuf, crate::LaunchArgs)>();
@@ -1837,7 +1842,17 @@ async fn online(
                     }
                 }
             },
-            Some(apps) = apps_rx.recv() => {
+            Some(((generation, revision), result)) = apps_rx.recv() => {
+                if generation != st.generation || revision != st.license_revision {
+                    continue;
+                }
+                let apps = match result {
+                    Ok(apps) => apps,
+                    Err(e) => {
+                        sink(Event::Error(format!("Could not load library: {e}")));
+                        continue;
+                    }
+                };
                 st.apps = apps.iter().map(|a| (a.app_id, a.clone())).collect();
                 sink(Event::Apps(apps));
                 // Installs queued while the saved library was showing go now.
@@ -2065,25 +2080,25 @@ impl Online {
         &mut self,
         p: Packet,
         sink: &Sink,
-        apps_tx: &mpsc::UnboundedSender<Vec<OwnedApp>>,
+        apps_tx: &mpsc::UnboundedSender<LibraryRefresh>,
     ) -> Result<Option<Ended>, Error> {
         match p.emsg {
             emsg::CLIENT_LICENSE_LIST => {
                 let list: CMsgClientLicenseList = p.body()?;
-                let licenses: Vec<(u32, u64)> = list
-                    .licenses
-                    .iter()
-                    .map(|l| (l.package_id(), l.access_token()))
-                    .collect();
-                sink(Event::Licenses { count: licenses.len() });
-                let (conn, tx, sink, me) = (self.conn.clone(), apps_tx.clone(), sink.clone(), self.me);
-                tokio::spawn(async move {
-                    match pics::resolve(&conn, &licenses, me).await {
-                        Ok(apps) => {
-                            let _ = tx.send(apps);
-                        }
-                        Err(e) => sink(Event::Error(format!("Could not load library: {e}"))),
+                let licenses = match crate::license::owned_packages(list, self.me) {
+                    Ok(licenses) => licenses,
+                    Err(e) => {
+                        sink(Event::Error(format!("Could not load library: {e}")));
+                        return Ok(None);
                     }
+                };
+                self.license_revision += 1;
+                let stamp = (self.generation, self.license_revision);
+                sink(Event::Licenses { count: licenses.len() });
+                let (conn, tx, me) = (self.conn.clone(), apps_tx.clone(), self.me);
+                tokio::spawn(async move {
+                    let result = if licenses.is_empty() { Ok(Vec::new()) } else { pics::resolve(&conn, &licenses, me).await };
+                    let _ = tx.send((stamp, result));
                 });
             }
             emsg::CLIENT_FRIENDS_LIST => {
@@ -4163,7 +4178,7 @@ impl Online {
 
     /// Write the offline cache (only from live data).
     fn save_cache(&mut self) {
-        if self.link != Link::Online || self.apps.is_empty() {
+        if self.link != Link::Online || !self.apps_fresh {
             return;
         }
         self.cache_dirty = false;
@@ -4171,6 +4186,7 @@ impl Online {
         let saved = store::find(&self.account);
         let me = self.personas.get(&self.me);
         let cache = offline::AccountCache {
+            ownership_version: offline::OWNERSHIP_VERSION,
             steam_id: self.me,
             account: self.account.clone(),
             persona_name: me.map(|p| p.name.clone()).filter(|n| !n.is_empty()).or_else(|| saved.as_ref().map(|a| a.persona_name.clone())).unwrap_or_default(),
@@ -4186,7 +4202,7 @@ impl Online {
                 .collect(),
             saved: unix_now(),
         };
-        tokio::task::spawn_blocking(move || offline::save_account(&cache));
+        offline::queue_account_save(cache);
     }
 
     /// Send a game's changed saves up; if that fails, try again once online.

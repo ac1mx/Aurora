@@ -72,11 +72,14 @@ pub async fn resolve(conn: &Connection, licenses: &[(u32, u64)], steam_id: model
     cache.change_number = current;
     cache.parse_version = PARSE_VERSION;
     cache.app_version = env!("CARGO_PKG_VERSION").to_string();
-    let mut apps = cache.apps.clone();
-    if current != 0 {
+    let mut apps = if current != 0 {
+        let apps = cache.apps.clone();
         tokio::task::spawn_blocking(move || crate::offline::write(&path, &cache));
-    }
-    apps.sort_by_key(|a| a.name.to_lowercase());
+        apps
+    } else {
+        cache.apps
+    };
+    apps.sort_by_cached_key(|a| a.name.to_lowercase());
     tracing::info!("library: {} apps in {:.1} s ({how})", apps.len(), started.elapsed().as_secs_f32());
     Ok(apps)
 }
@@ -138,16 +141,25 @@ fn apps_to_fetch(cache: &mut Cache, changed: &HashSet<AppId>) -> Vec<AppId> {
 async fn fetch_apps(conn: &Connection, cache: &mut Cache, ids: Vec<AppId>) -> Result<()> {
     let tokens = app_tokens(conn, &ids).await?;
     let apps = app_info(conn, &ids, &tokens).await?;
-    let got: HashSet<AppId> = apps.iter().map(|a| a.app_id).collect();
+    cache_app_info(cache, ids, apps);
+    Ok(())
+}
+
+fn cache_app_info(cache: &mut Cache, ids: Vec<AppId>, apps: Vec<OwnedApp>) {
+    // Product metadata can describe public apps; only the requested IDs
+    // derived from the account's licenses can enter the ownership cache.
+    let mut missing: HashSet<AppId> = ids.into_iter().collect();
     for a in apps {
+        if !missing.remove(&a.app_id) {
+            continue;
+        }
         if LIBRARY_TYPES.contains(&a.kind.as_str()) {
             cache.apps.push(a);
         } else {
             cache.others.insert(a.app_id);
         }
     }
-    cache.others.extend(ids.into_iter().filter(|id| !got.contains(id)));
-    Ok(())
+    cache.others.extend(missing);
 }
 
 async fn product_info(
@@ -167,6 +179,7 @@ async fn product_info(
 async fn package_apps(conn: &Connection, licenses: &[(u32, u64)]) -> Result<BTreeMap<u32, Vec<AppId>>> {
     let mut out: BTreeMap<u32, Vec<AppId>> = BTreeMap::new();
     for chunk in licenses.chunks(500) {
+        let requested: HashSet<u32> = chunk.iter().map(|&(id, _)| id).collect();
         let req = CMsgClientPicsProductInfoRequest {
             packages: chunk
                 .iter()
@@ -180,7 +193,7 @@ async fn package_apps(conn: &Connection, licenses: &[(u32, u64)]) -> Result<BTre
         for resp in product_info(conn, &req).await? {
             for pkg in resp.packages {
                 // Buffer is a u32 package id followed by binary KV.
-                let id = pkg.packageid();
+                let Some(id) = pkg.packageid.filter(|id| requested.contains(id)) else { continue };
                 let Some(buf) = pkg.buffer.filter(|b| b.len() > 4) else { continue };
                 let Ok(kv) = vdf::binary::parse(&buf[4..]) else { continue };
                 let list = out.entry(id).or_default();
@@ -629,6 +642,26 @@ mod cache_tests {
 
     fn app(id: AppId) -> OwnedApp {
         OwnedApp { app_id: id, kind: "game".into(), ..Default::default() }
+    }
+
+    #[test]
+    fn product_metadata_does_not_establish_ownership() {
+        let mut cache = Cache::default();
+        cache_app_info(&mut cache, vec![10, 11], vec![app(10), app(10), app(20)]);
+        assert_eq!(cache.apps.iter().map(|a| a.app_id).collect::<Vec<_>>(), [10]);
+        assert_eq!(cache.others, BTreeSet::from([11]));
+    }
+
+    #[test]
+    fn revoked_copy_does_not_remove_an_app_still_owned_through_another_package() {
+        let mut cache = Cache {
+            packages: BTreeMap::from([(1, vec![10]), (2, vec![10, 20])]),
+            apps: vec![app(10), app(20)],
+            ..Default::default()
+        };
+        assert!(stale_packages(&mut cache, &[(1, 0)], &HashSet::new()).is_empty());
+        assert!(apps_to_fetch(&mut cache, &HashSet::new()).is_empty());
+        assert_eq!(cache.apps.iter().map(|a| a.app_id).collect::<Vec<_>>(), [10]);
     }
 
     #[test]

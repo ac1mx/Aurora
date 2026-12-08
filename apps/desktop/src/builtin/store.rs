@@ -120,8 +120,6 @@ pub struct Store {
     shot: usize,
     /// The strip item last scrolled into view, so a new pick gets centered once.
     shot_centered: Option<usize>,
-    /// Games on your account (library + installed), for "In library" marks.
-    owned: HashSet<AppId>,
     /// The trailer playing in the media area: (source URL, player).
     trailer: Option<(String, video::Player)>,
     /// Frame counters for freeing trailer/microtrailer players when leaving Store.
@@ -214,7 +212,6 @@ impl Store {
             shelf_page: HashMap::new(),
             shot: 0,
             shot_centered: None,
-            owned: Default::default(),
             trailer: None,
             frames: 0,
             drawn_frame: 0,
@@ -693,12 +690,6 @@ impl Extension for Store {
         }
         let t = ctx.theme.clone();
         self.personal(ctx);
-        // Refresh the owned set only when the library changes size.
-        let count = ctx.state.apps.as_ref().map(|a| a.len()).unwrap_or(0) + ctx.local.games.len();
-        if count != self.owned.len() {
-            self.owned = ctx.state.apps.as_ref().map(|a| a.keys().copied().collect()).unwrap_or_default();
-            self.owned.extend(ctx.local.games.iter().map(|g| g.app_id));
-        }
         if !self.sync_locale(ctx) {
             // Don't load prices in the wrong currency while sign-in finishes.
             let (r, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
@@ -751,12 +742,12 @@ impl Extension for Store {
                     ui.add_space(8.0);
                     w::centered(ui, 1200.0, 28.0, |ui| {
                         match view {
-                            View::Home => self.home(ui, &t),
-                            View::Section(id) => self.section(ui, &t, &id),
-                            View::Search(q) => self.search_results(ui, &t, &t!("Results for “{q}”", q = q)),
+                            View::Home => self.home(ui, &t, ctx.state),
+                            View::Section(id) => self.section(ui, &t, ctx.state, &id),
+                            View::Search(q) => self.search_results(ui, &t, ctx.state, &t!("Results for “{q}”", q = q)),
                             View::Creator(kind, name) => {
                                 let title = if kind == "publisher" { t!("Published by {name}", name = name) } else { t!("Developed by {name}", name = name) };
-                                self.search_results(ui, &t, &title)
+                                self.search_results(ui, &t, ctx.state, &title)
                             }
                             View::Browse => self.browse_page(ui, &t, ctx),
                             View::Points => self.points_page(ui, &t, ctx),
@@ -937,7 +928,7 @@ impl Store {
         });
     }
 
-    fn home(&mut self, ui: &mut Ui, t: &Theme) {
+    fn home(&mut self, ui: &mut Ui, t: &Theme, state: &client::State) {
         let Some(data) = self.front_data() else {
             let w_ = ui.available_width();
             let (r, _) = ui.allocate_exact_size(vec2(w_, 380.0), Sense::hover());
@@ -972,7 +963,7 @@ impl Store {
             .unwrap_or_default()
             .iter()
             .map(|s| {
-                let items: Vec<_> = s.items.iter().filter(|i| !self.owned.contains(&i.app_id) && self.safe(i.app_id) != Some(false)).collect();
+                let items: Vec<_> = s.items.iter().filter(|i| !state.owns_app(i.app_id) && self.safe(i.app_id) != Some(false)).collect();
                 (s, items)
             })
             .filter(|(_, items)| items.len() >= 3)
@@ -982,7 +973,7 @@ impl Store {
             None => spotlight,
         };
         for (_, items) in &mut sections {
-            items.retain(|i| !self.owned.contains(&i.app_id));
+            items.retain(|i| !state.owns_app(i.app_id));
         }
         if spotlight.is_empty() && !self.ratings_pending.is_empty() {
             let w_ = ui.available_width();
@@ -995,11 +986,11 @@ impl Store {
                 ui.label(w::text_bold(&s.title, 20.0, t.text));
                 ui.add_space(8.0);
             }
-            self.carousel(ui, t, &spotlight);
+            self.carousel(ui, t, state, &spotlight);
             ui.add_space(32.0);
         }
         for (s, items) in personal.iter().skip(1).chain(sections.iter()) {
-            self.shelf(ui, t, s, items);
+            self.shelf(ui, t, state, s, items);
             ui.add_space(28.0);
         }
     }
@@ -1061,7 +1052,7 @@ impl Store {
         }
     }
 
-    fn carousel(&mut self, ui: &mut Ui, t: &Theme, items: &[&Item]) {
+    fn carousel(&mut self, ui: &mut Ui, t: &Theme, state: &client::State, items: &[&Item]) {
         let now = ui.input(|i| i.time);
         let n = items.len();
         self.hero %= n;
@@ -1083,7 +1074,7 @@ impl Store {
         let img = Rect::from_min_size(rect.min, vec2(rect.width() * 0.64, rect.height()));
         let r_img = CornerRadius { nw: t.radius, sw: t.radius, ne: 0, se: 0 };
         w::image_or_skeleton(ui, t, img, item.large.as_deref().unwrap_or(&item.header), r_img);
-        let owned = self.owned.contains(&item.app_id);
+        let owned = state.owns_app(item.app_id);
         if owned {
             in_library_badge(ui, t, img);
         }
@@ -1174,7 +1165,7 @@ impl Store {
         }
     }
 
-    fn shelf(&mut self, ui: &mut Ui, t: &Theme, s: &Section, items: &[&Item]) {
+    fn shelf(&mut self, ui: &mut Ui, t: &Theme, state: &client::State, s: &Section, items: &[&Item]) {
         let card_w = 272.0;
         let gap = 16.0;
         let per = (((ui.available_width() + gap) / (card_w + gap)).floor() as usize).max(1);
@@ -1209,7 +1200,7 @@ impl Store {
                     w::skeleton(ui, t, r, t.corner());
                     continue;
                 }
-                let owned = self.owned.contains(&item.app_id);
+                let owned = state.owns_app(item.app_id);
                 if self.store_card(ui, t, item, actual_w, owned).clicked() {
                     self.open(View::App(item.app_id));
                 }
@@ -1220,7 +1211,7 @@ impl Store {
         }
     }
 
-    fn section(&mut self, ui: &mut Ui, t: &Theme, id: &str) {
+    fn section(&mut self, ui: &mut Ui, t: &Theme, state: &client::State, id: &str) {
         let Some(Ok(front)) = self.front_data() else {
             w::loading(ui, t, t!("Loading…"));
             return;
@@ -1228,10 +1219,10 @@ impl Store {
         let Some(s) = front.1.iter().find(|s| s.id == id) else { return };
         let items: Vec<_> = s.items.iter().filter(|i| self.safe(i.app_id) == Some(true)).collect();
         w::page_title(ui, t, &i18n::tr_dyn(&s.title), Some(&t!("{n} games", n = items.len())));
-        self.grid(ui, t, &items);
+        self.grid(ui, t, state, &items);
     }
 
-    fn grid(&mut self, ui: &mut Ui, t: &Theme, items: &[&Item]) {
+    fn grid(&mut self, ui: &mut Ui, t: &Theme, state: &client::State, items: &[&Item]) {
         let gap = 16.0;
         let per = (((ui.available_width() + gap) / (272.0 + gap)).floor() as usize).max(1);
         let cw = (ui.available_width() - gap * (per as f32 - 1.0)) / per as f32;
@@ -1239,7 +1230,7 @@ impl Store {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 for &item in row {
-                    let owned = self.owned.contains(&item.app_id);
+                    let owned = state.owns_app(item.app_id);
                     if self.store_card(ui, t, item, cw, owned).clicked() {
                         self.open(View::App(item.app_id));
                     }
@@ -1249,7 +1240,7 @@ impl Store {
         }
     }
 
-    fn search_results(&mut self, ui: &mut Ui, t: &Theme, title: &str) {
+    fn search_results(&mut self, ui: &mut Ui, t: &Theme, state: &client::State, title: &str) {
         w::page_title(ui, t, title, None);
         let Some((_, slot)) = &self.search else { return };
         let items = match &*slot.lock().unwrap() {
@@ -1281,7 +1272,7 @@ impl Store {
                         }
                     });
                     c.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if self.owned.contains(&item.app_id) {
+                        if state.owns_app(item.app_id) {
                             w::pill(ui, t!("In library"), t.play, t.play.gamma_multiply(0.15));
                         } else {
                             w::price_tag(ui, t, &item.price.label(), item.price.original_label().as_deref(), item.price.discount);
@@ -1428,7 +1419,7 @@ impl Store {
             ui.add_space(28.0);
 
             // Purchase box.
-            let owned = ctx.state.apps.as_ref().is_some_and(|a| a.contains_key(&id)) || ctx.local.games.iter().any(|g| g.app_id == id);
+            let owned = ctx.state.owns_app(id);
             w::card(t).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -1835,7 +1826,7 @@ impl Store {
     fn relevance(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: AppId, d: &Details) {
         let info = self.browse_info(id);
         let local = ctx.local.games.iter().find(|g| g.app_id == id);
-        let owned = ctx.state.apps.as_ref().is_some_and(|a| a.contains_key(&id)) || local.is_some();
+        let owned = ctx.state.owns_app(id);
         let top_seller = matches!(self.front_data(), Some(Ok(front)) if front.1.iter().any(|s| s.id == "top_sellers" && s.items.iter().any(|i| i.app_id == id)));
         let playing = ctx.state.friends_playing(id);
 

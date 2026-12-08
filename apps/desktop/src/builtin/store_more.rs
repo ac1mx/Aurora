@@ -118,7 +118,7 @@ impl Store {
                     Some(Err(e)) => w::empty(ui, t, icons::WARNING, t!("Search failed"), &e),
                     Some(Ok(result)) => {
                         let (items, total) = result.as_ref();
-                        let owned = |id: &AppId| self.owned.contains(id);
+                        let owned = |id: &AppId| ctx.state.owns_app(*id);
                         let items: Vec<_> = items.iter().filter(|i| !self.hide_owned || !owned(&i.app_id)).collect();
                         ui.label(w::text(t!("{n} results", n = total), 13.5, t.text_dim));
                         ui.add_space(8.0);
@@ -310,7 +310,7 @@ impl Store {
         }
         let img = Rect::from_min_size(pos2(x_left, rect.top() + 8.0), vec2((116.0_f32 * 460.0 / 215.0).round(), 116.0));
         w::image_or_skeleton(ui, t, img, &it.header, t.corner_small());
-        let owned = self.owned.contains(&it.app_id);
+        let owned = ctx.state.owns_app(it.app_id);
         let wished = self.is_wishlisted(ctx, it.app_id);
         let right_w = (rect.width() * 0.28).clamp(170.0, 290.0);
         let mid = Rect::from_min_max(pos2(img.right() + 14.0, rect.top() + 8.0), pos2((rect.right() - right_w - 8.0).max(img.right() + 120.0), rect.bottom() - 4.0));
@@ -621,7 +621,7 @@ impl Store {
                             ui.spacing_mut().item_spacing.x = gap;
                             for &it in row {
                                 let item = super::query_card(it.clone());
-                                let owned = self.owned.contains(&it.app_id);
+                                let owned = ctx.state.owns_app(it.app_id);
                                 if self.store_card(ui, t, &item, cw, owned).clicked() {
                                     self.open(View::App(it.app_id));
                                 }
@@ -745,7 +745,7 @@ impl Store {
         let mut acts = Vec::new();
         for l in &lines {
             let (name, art, app) = names.iter().find(|n| n.0 == l.package_id).map(|n| (n.1.clone(), n.2.clone(), n.3)).unwrap_or_else(|| (String::new(), String::new(), 0));
-            let owned = app != 0 && self.owned.contains(&app);
+            let owned = app != 0 && ctx.state.owns_app(app);
             let same: Vec<model::CartLine> = lines.iter().filter(|x| x.package_id == l.package_id).cloned().collect();
             if let Some(a) = cart_row(ui, t, ctx, l, &same, &name, &art, None, owned) {
                 acts.push((a, app, l.package_id, name.clone()));

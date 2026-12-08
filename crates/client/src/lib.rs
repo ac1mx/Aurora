@@ -51,6 +51,7 @@ pub(crate) fn http() -> reqwest::Client {
 }
 pub mod offline;
 pub mod support;
+mod license;
 mod pics;
 mod session;
 pub mod state;
