@@ -27,6 +27,9 @@ pub struct DepotJob {
     pub key: Vec<u8>,
     /// The currently installed version, if any (enables chunk reuse).
     pub old: Option<Manifest>,
+    /// Check every file against the manifest. Otherwise a file that is
+    /// unchanged since `old` and still present is left as it is.
+    pub repair: bool,
 }
 
 /// Live progress, shared with the UI.
@@ -345,12 +348,14 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
                 }
                 progress_plan.disk_total.fetch_add(f.size, Ordering::Relaxed);
                 report.files += 1;
-                // Unchanged since the installed version and the size matches: trust it.
                 let same_as_old = old_files.get(&fkey).is_some_and(|o| f.sha.len() == 20 && o.sha == f.sha);
-                let size_ok = fs::symlink_metadata(&path)
-                    .map(|m| !is_symlink_or_reparse(&m) && m.is_file() && m.len() == f.size)
-                    .unwrap_or(false);
-                if size_ok && (same_as_old || sha1_file_with_buf(&path, &mut hash_buf).is_some_and(|h| f.sha.len() == 20 && h == f.sha)) {
+                let meta = fs::symlink_metadata(&path).ok().filter(|m| !is_symlink_or_reparse(m) && m.is_file());
+                // Like Steam, an update only writes what changed: a file the
+                // new version didn't change stays as it is on disk, even if a
+                // launcher replaced it (NetEase swaps in its PGO executable).
+                let untouched = !job.repair && same_as_old && meta.is_some();
+                let size_ok = meta.as_ref().is_some_and(|m| m.len() == f.size);
+                if untouched || (size_ok && (same_as_old || sha1_file_with_buf(&path, &mut hash_buf).is_some_and(|h| f.sha.len() == 20 && h == f.sha))) {
                     report.skipped += 1;
                     progress_plan.disk_done.fetch_add(f.size, Ordering::Relaxed);
                     continue;
@@ -807,7 +812,7 @@ mod exec_tests {
             ],
             ..Default::default()
         };
-        let job = DepotJob { depot: 1, manifest: m, key: vec![0; 32], old: None };
+        let job = DepotJob { depot: 1, manifest: m, key: vec![0; 32], old: None, repair: false };
         install(Arc::new(Cdn::new(vec![])), &dir, vec![job], Arc::new(Progress::default())).await.unwrap();
 
         assert_eq!(fs::metadata(dir.join("Celeste.bin.x86_64")).unwrap().permissions().mode() & 0o777, 0o755);
@@ -832,6 +837,25 @@ mod security_tests {
             executable: true,
             link: None,
         }
+    }
+
+    #[tokio::test]
+    async fn update_keeps_unchanged_files_a_launcher_replaced() {
+        let root = std::env::temp_dir().join(format!("depot-untouched-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("game");
+        fs::create_dir_all(&dir).unwrap();
+        // The game's launcher swapped its own build of this file in.
+        fs::write(dir.join("game.exe"), b"pgo").unwrap();
+        let manifest = |gid| Manifest { depot: 1, gid, files: vec![empty_file("game.exe")], ..Default::default() };
+        let job = |repair| DepotJob { depot: 1, manifest: manifest(2), key: vec![0; 32], old: Some(manifest(1)), repair };
+
+        install(Arc::new(Cdn::new(vec![])), &dir, vec![job(false)], Arc::new(Progress::default())).await.unwrap();
+        assert_eq!(fs::read(dir.join("game.exe")).unwrap(), b"pgo", "an update must not rewrite a file the new version didn't change");
+
+        install(Arc::new(Cdn::new(vec![])), &dir, vec![job(true)], Arc::new(Progress::default())).await.unwrap();
+        assert_eq!(fs::read(dir.join("game.exe")).unwrap(), b"", "a repair restores Steam's copy");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
@@ -860,7 +884,7 @@ mod security_tests {
             "GAME.EXE.SIRPART",
         ] {
             let m = Manifest { depot: 1, gid: 1, files: vec![empty_file(bad)], ..Default::default() };
-            let job = DepotJob { depot: 1, manifest: m, key: vec![0; 32], old: None };
+            let job = DepotJob { depot: 1, manifest: m, key: vec![0; 32], old: None, repair: false };
             let res = install(cdn.clone(), &dir, vec![job], Arc::new(Progress::default())).await;
             assert!(res.is_err(), "expected {bad:?} to be rejected");
         }
@@ -884,7 +908,7 @@ mod security_tests {
 
         let cdn = Arc::new(Cdn::new(vec![]));
         let m = Manifest { depot: 1, gid: 2, files: vec![empty_file("sub/pwned.txt")], ..Default::default() };
-        let job = DepotJob { depot: 1, manifest: m, key: vec![0; 32], old: None };
+        let job = DepotJob { depot: 1, manifest: m, key: vec![0; 32], old: None, repair: false };
         assert!(install(cdn.clone(), &dir, vec![job], Arc::new(Progress::default())).await.is_err());
         assert!(!outside.join("pwned.txt").exists());
 
@@ -896,7 +920,7 @@ mod security_tests {
             files: vec![empty_file("../victim.txt"), empty_file("sub/sym_victim.txt")],
             ..Default::default()
         };
-        let job2 = DepotJob { depot: 1, manifest: new_m, key: vec![0; 32], old: Some(old_m) };
+        let job2 = DepotJob { depot: 1, manifest: new_m, key: vec![0; 32], old: Some(old_m), repair: false };
         install(cdn.clone(), &dir, vec![job2], Arc::new(Progress::default())).await.unwrap();
         assert!(root.join("victim.txt").exists());
         assert!(outside.join("sym_victim.txt").exists());
@@ -904,13 +928,13 @@ mod security_tests {
         // Symlinked .sirpart or top-level install dir must also be refused.
         symlink(outside.join("sym_victim.txt"), dir.join("evil.txt.sirpart")).unwrap();
         let m3 = Manifest { depot: 1, gid: 4, files: vec![empty_file("evil.txt")], ..Default::default() };
-        assert!(install(cdn.clone(), &dir, vec![DepotJob { depot: 1, manifest: m3, key: vec![0; 32], old: None }], Arc::new(Progress::default())).await.is_err());
+        assert!(install(cdn.clone(), &dir, vec![DepotJob { depot: 1, manifest: m3, key: vec![0; 32], old: None, repair: false }], Arc::new(Progress::default())).await.is_err());
         assert_eq!(fs::read(outside.join("sym_victim.txt")).unwrap(), b"keep");
 
         let sym_game = root.join("sym_game");
         symlink(&outside, &sym_game).unwrap();
         let m4 = Manifest { depot: 1, gid: 5, files: vec![empty_file("ok.txt")], ..Default::default() };
-        assert!(install(cdn, &sym_game, vec![DepotJob { depot: 1, manifest: m4, key: vec![0; 32], old: None }], Arc::new(Progress::default())).await.is_err());
+        assert!(install(cdn, &sym_game, vec![DepotJob { depot: 1, manifest: m4, key: vec![0; 32], old: None, repair: false }], Arc::new(Progress::default())).await.is_err());
         assert!(!outside.join("ok.txt").exists());
         let _ = fs::remove_dir_all(&root);
     }
@@ -933,7 +957,7 @@ mod security_tests {
             link: None,
         };
         let m = Manifest { depot: 1, gid: 2, files: vec![f], ..Default::default() };
-        let job = DepotJob { depot: 1, manifest: m, key: vec![0; 32], old: None };
+        let job = DepotJob { depot: 1, manifest: m, key: vec![0; 32], old: None, repair: false };
         let res = install(Arc::new(Cdn::new(vec![])), &dir, vec![job], Arc::new(Progress::default())).await;
         assert!(res.is_err(), "empty SHA must not skip verification");
         let _ = fs::remove_dir_all(&root);

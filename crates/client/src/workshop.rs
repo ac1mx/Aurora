@@ -178,7 +178,7 @@ async fn depot_item(
     let size = manifest.original_size;
     depot::install::ensure_real_dir(dir).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let job = depot::DepotJob { depot: app, manifest, key, old: None };
+    let job = depot::DepotJob { depot: app, manifest, key, old: None, repair: false };
     depot::install(cdn, dir, vec![job], workshop_progress(concurrency, limit_kbps)).await.map_err(|e| e.to_string())?;
     Ok(size)
 }

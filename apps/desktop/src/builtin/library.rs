@@ -3024,6 +3024,12 @@ impl Library {
     /// `platform`: the build to download ("windows", "linux"; empty keeps
     /// the installed one, else Windows).
     fn queue_install_as(&mut self, ctx: &mut Ctx, id: AppId, library: Option<std::path::PathBuf>, platform: String) {
+        self.queue_download(ctx, id, library, platform, false);
+    }
+
+    /// `repair`: re-download every file that doesn't match Steam's, not only
+    /// what changed (after a failed verify).
+    fn queue_download(&mut self, ctx: &mut Ctx, id: AppId, library: Option<std::path::PathBuf>, platform: String, repair: bool) {
         let s = self.games.get(&id).cloned().unwrap_or_default();
         let library = library.or_else(|| ctx.local.libraries.first().cloned()).unwrap_or_else(|| ctx.local.steam_root.clone());
         let steam_root = if ctx.local.steam_root.as_os_str().is_empty() { library.clone() } else { ctx.local.steam_root.clone() };
@@ -3037,6 +3043,7 @@ impl Library {
             skip_dlc: s.disabled_dlc.iter().copied().collect(),
             add_dlc: s.enabled_dlc.iter().copied().collect(),
             platform,
+            repair,
         }));
         ctx.toast(t!("Added to downloads"));
     }
@@ -3148,7 +3155,7 @@ impl Library {
             let bad = report.missing.len() + report.corrupt.len();
             ctx.toast(t!("{name}: {n} files failed to validate and will be downloaded again.", name = name, n = bad));
             if let Some(g) = ctx.local.games.iter().find(|g| g.app_id == id).cloned() {
-                self.queue_install(ctx, id, Some(g.library.clone()));
+                self.queue_download(ctx, id, Some(g.library.clone()), String::new(), true);
             }
         }
         self.reports.insert(id, report);

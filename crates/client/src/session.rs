@@ -4588,7 +4588,7 @@ mod reorder_tests {
     use super::reorder;
 
     fn q(ids: &[u32]) -> std::collections::VecDeque<crate::download::InstallRequest> {
-        ids.iter().map(|&app_id| crate::download::InstallRequest { app_id, library: Default::default(), steam_root: Default::default(), branch: String::new(), language: String::new(), skip_dlc: Vec::new(), add_dlc: Vec::new(), platform: String::new() }).collect()
+        ids.iter().map(|&app_id| crate::download::InstallRequest { app_id, library: Default::default(), steam_root: Default::default(), branch: String::new(), language: String::new(), skip_dlc: Vec::new(), add_dlc: Vec::new(), platform: String::new(), repair: false }).collect()
     }
     fn ids(q: &std::collections::VecDeque<crate::download::InstallRequest>) -> Vec<u32> {
         q.iter().map(|r| r.app_id).collect()

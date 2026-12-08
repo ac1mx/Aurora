@@ -27,6 +27,10 @@ pub struct InstallRequest {
     /// installed (updates), else Windows.
     #[serde(default)]
     pub platform: String,
+    /// Re-download every file that doesn't match Steam's (after a failed
+    /// verify). An update leaves unchanged files that are still there alone.
+    #[serde(default)]
+    pub repair: bool,
 }
 
 /// The build an install or update downloads: the one asked for, else the
@@ -293,7 +297,7 @@ pub async fn run(
             .and_then(|(dep, m)| std::fs::read(req.steam_root.join("depotcache").join(format!("{dep}_{m}.manifest"))).ok())
             .and_then(|b| depot::Manifest::parse(&b).ok());
         installed.push((d.id, gid, size.max(manifest.original_size), d.dlc_app));
-        jobs.push(depot::DepotJob { depot: d.id, manifest, key, old: old_manifest });
+        jobs.push(depot::DepotJob { depot: d.id, manifest, key, old: old_manifest, repair: req.repair });
     }
     if jobs.is_empty() {
         return Err("This account can't download any of this game's content".into());
@@ -559,7 +563,7 @@ mod tests {
             depots: vec![d(11, "windows", "64", "", None), d(12, "windows", "32", "", None), d(13, "linux", "", "", None), d(14, "", "", "german", None), d(15, "windows", "", "", Some(99))],
             ..Default::default()
         };
-        let req = InstallRequest { app_id: 10, library: ".".into(), steam_root: ".".into(), branch: "public".into(), language: "english".into(), skip_dlc: vec![], add_dlc: vec![], platform: String::new() };
+        let req = InstallRequest { app_id: 10, library: ".".into(), steam_root: ".".into(), branch: "public".into(), language: "english".into(), skip_dlc: vec![], add_dlc: vec![], platform: String::new(), repair: false };
         let fresh = HashSet::new();
         let ids: Vec<u32> = pick_depots(&app, &HashSet::new(), &req, &fresh).iter().map(|d| d.id).collect();
         assert_eq!(ids, vec![11]);
@@ -630,6 +634,7 @@ mod tests {
             skip_dlc: vec![],
             add_dlc: vec![],
             platform: String::new(),
+            repair: false,
         };
         // Fresh install picks only global/unrestricted depots, never Steam China
         // (even through the English language fallback).
@@ -673,6 +678,7 @@ mod uninstall_tests {
             skip_dlc: vec![],
             add_dlc: vec![],
             platform: String::new(),
+            repair: false,
         };
 
         for bad_dir in [common.join(".."), common.join("."), common.join("sub").join("..")] {
@@ -720,7 +726,7 @@ mod cancel_tests {
         std::fs::create_dir_all(game.join("data")).unwrap();
         std::fs::write(game.join("game.exe"), b"done").unwrap();
         std::fs::write(game.join("data").join("big.pak.sirpart"), b"half").unwrap();
-        let req = InstallRequest { app_id: 1, library: lib.clone(), steam_root: lib.clone(), branch: "public".into(), language: "english".into(), skip_dlc: vec![], add_dlc: vec![], platform: String::new() };
+        let req = InstallRequest { app_id: 1, library: lib.clone(), steam_root: lib.clone(), branch: "public".into(), language: "english".into(), skip_dlc: vec![], add_dlc: vec![], platform: String::new(), repair: false };
         // An update: the finished file stays, the unfinished one goes.
         remove_unfinished(&req, &game, false);
         assert!(game.join("game.exe").exists());
@@ -783,6 +789,7 @@ mod cancel_tests {
             skip_dlc: vec![],
             add_dlc: vec![],
             platform: String::new(),
+            repair: false,
         };
         remove_dropped(&req, &game, &[(77, 1)], &[]);
         assert!(victim.exists(), "remove_dropped deleted outside install dir!");
