@@ -235,9 +235,17 @@ const ANTI_CHEAT_MARKERS: &[(&str, &str)] = &[
     ("blackcipher", "BlackCipher"),
     ("nexonguard", "Nexon Guard"),
     ("hackshield", "HackShield"),
+    ("neacsafe", "NetEase Anti-Cheat"),
+    ("neacclient", "NetEase Anti-Cheat"),
     ("anticheat", "anti-cheat"),
     ("anti-cheat", "anti-cheat"),
     ("anti_cheat", "anti-cheat"),
+];
+
+/// Games whose anti-cheat installs itself at launch, so nothing in the
+/// install folder gives it away.
+const RUNTIME_ANTI_CHEAT_APPS: &[(model::AppId, &str)] = &[
+    (2767030, "NetEase Anti-Cheat"), // Marvel Rivals
 ];
 
 /// Steam category for "Valve Anti-Cheat enabled".
@@ -248,6 +256,9 @@ const CATEGORY_VAC: u32 = 8;
 pub fn anti_cheat(app: &OwnedApp, install_dir: &Path) -> Option<String> {
     if app.categories.contains(&CATEGORY_VAC) {
         return Some("Valve Anti-Cheat".into());
+    }
+    if let Some((_, name)) = RUNTIME_ANTI_CHEAT_APPS.iter().find(|(id, _)| *id == app.app_id) {
+        return Some((*name).into());
     }
     for opt in app.launch.iter().filter(|o| o.runs_on_this_os() || (cfg!(target_os = "linux") && o.os_list.split(',').any(|os| os.trim() == "windows"))) {
         let text = format!("{} {}", opt.executable, opt.arguments).to_lowercase();
@@ -488,7 +499,88 @@ pub fn spawn(app: &OwnedApp, install_dir: &Path, args: &LaunchArgs, overlay: Opt
     apply_vk_overlay_env(&mut cmd, overlay, app_overlay_enabled(app.app_id));
     #[cfg(not(target_os = "linux"))]
     let _ = overlay;
-    cmd.spawn().map_err(|e| format!("could not start {}: {e}", app.name))
+    spawn_game(cmd, &app.name)
+}
+
+/// Start a game process. Windows refuses to create a process whose manifest
+/// requires administrator rights (ERROR_ELEVATION_REQUIRED, 740); Steam
+/// then starts it through the shell, which shows the UAC prompt, and so
+/// does this.
+fn spawn_game(mut cmd: Command, name: &str) -> Result<Child, String> {
+    match cmd.spawn() {
+        Ok(child) => Ok(child),
+        #[cfg(windows)]
+        Err(e) if e.raw_os_error() == Some(740) => {
+            tracing::info!("{name} requires administrator rights; starting it through the Windows shell");
+            spawn_elevated(&cmd).map_err(|e| format!("could not start {name}: {e}"))
+        }
+        Err(e) => Err(format!("could not start {name}: {e}")),
+    }
+}
+
+/// The shell start runs in a hidden PowerShell that waits for the program,
+/// so the launch keeps a process to wait on (the UAC prompt can take a
+/// while) and the program gets the command's environment.
+#[cfg(windows)]
+fn spawn_elevated(cmd: &Command) -> std::io::Result<Child> {
+    use std::os::windows::process::CommandExt;
+    const SCRIPT: &str = "$ErrorActionPreference = 'Stop'; \
+        $p = @{ FilePath = $env:AURORA_ELEVATE_EXE; Wait = $true; PassThru = $true }; \
+        if ($env:AURORA_ELEVATE_DIR) { $p.WorkingDirectory = $env:AURORA_ELEVATE_DIR }; \
+        if ($env:AURORA_ELEVATE_ARGS) { $p.ArgumentList = $env:AURORA_ELEVATE_ARGS }; \
+        exit (Start-Process @p).ExitCode";
+    let mut ps = Command::new("powershell");
+    ps.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", SCRIPT]);
+    for (key, value) in cmd.get_envs() {
+        match value {
+            Some(value) => ps.env(key, value),
+            None => ps.env_remove(key),
+        };
+    }
+    ps.env("AURORA_ELEVATE_EXE", cmd.get_program());
+    if let Some(dir) = cmd.get_current_dir() {
+        ps.env("AURORA_ELEVATE_DIR", dir);
+    }
+    ps.env("AURORA_ELEVATE_ARGS", windows_command_line(cmd.get_args()));
+    ps.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    ps.spawn()
+}
+
+/// Arguments joined into one Windows command line, quoted the way the C
+/// runtime splits them again.
+#[cfg(any(windows, test))]
+fn windows_command_line<'a>(args: impl Iterator<Item = &'a std::ffi::OsStr>) -> String {
+    let mut line = String::new();
+    for arg in args {
+        let arg = arg.to_string_lossy();
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+            line.push_str(&arg);
+            continue;
+        }
+        line.push('"');
+        let mut backslashes = 0;
+        for c in arg.chars() {
+            match c {
+                '\\' => backslashes += 1,
+                '"' => {
+                    line.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                    line.push('"');
+                    backslashes = 0;
+                }
+                _ => {
+                    line.extend(std::iter::repeat_n('\\', backslashes));
+                    line.push(c);
+                    backslashes = 0;
+                }
+            }
+        }
+        line.extend(std::iter::repeat_n('\\', backslashes * 2));
+        line.push('"');
+    }
+    line
 }
 
 /// Environment variables controlling Steam Input and controller bridging for
@@ -599,7 +691,7 @@ pub fn spawn_with_steamclient(app: &OwnedApp, install_dir: &Path, args: &LaunchA
     apply_vk_overlay_env(&mut cmd, overlay, overlay_on);
     #[cfg(not(target_os = "linux"))]
     let _ = overlay;
-    cmd.spawn().map_err(|e| format!("could not start {}: {e}", app.name))
+    spawn_game(cmd, &app.name)
 }
 
 /// Start a non-Steam game the player added (program path, launch options).
@@ -1025,6 +1117,40 @@ fn group_alive(pgid: u32) -> bool {
 /// path (`SteamClientDll64`) and Steam's process id (`pid`, must be alive)
 /// from here.
 const ACTIVE: &str = "Software\\Valve\\Steam\\ActiveProcess";
+
+/// Valve's engine registers the official client for `steam://` links when
+/// it starts, and the headless host runs that engine. Whatever handled the
+/// links before the host started (Aurora, once it's the default) gets them
+/// back once the host is up and again when it's dropped.
+#[cfg(windows)]
+struct SteamLinkHandler(Option<String>);
+
+#[cfg(windows)]
+impl SteamLinkHandler {
+    const KEY: &'static str = "Software\\Classes\\steam\\shell\\open\\command";
+
+    fn save() -> Self {
+        Self(win::reg_string(Self::KEY, ""))
+    }
+
+    fn restore(&self) {
+        let Some(saved) = &self.0 else { return };
+        if win::reg_string(Self::KEY, "").as_deref() == Some(saved.as_str()) {
+            return;
+        }
+        match win::set_string(Self::KEY, "", saved) {
+            Ok(()) => tracing::info!("steam:// links handed back to {saved}"),
+            Err(e) => tracing::warn!("couldn't hand steam:// links back: {e}"),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SteamLinkHandler {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 struct Saved {
@@ -1622,6 +1748,8 @@ pub(crate) fn run_through_host_cancellable(
             }
         }
     }
+    #[cfg(windows)]
+    let links = SteamLinkHandler::save();
     let mut host = cmd.spawn().map_err(|e| format!("couldn't start the headless Steam host: {e}"))?;
 
     // Its diagnostics go to our log; the last line explains a failure.
@@ -1698,6 +1826,8 @@ pub(crate) fn run_through_host_cancellable(
     // the host (and Valve's own DLLs) while the game runs.
     #[cfg(windows)]
     let active = HostRegistry::point_at(host.id(), &root, model::account_id(steam_id));
+    #[cfg(windows)]
+    links.restore();
     // Linux: newer steam_api checks that ~/.steam/steam.pid names a live
     // process before it connects ("did not locate a running instance of
     // Steam": the Paradox Launcher of Cities: Skylines); name the host.
@@ -1734,6 +1864,8 @@ pub(crate) fn run_through_host_cancellable(
         let _counted = counted;
         #[cfg(windows)]
         let _active = active;
+        #[cfg(windows)]
+        let _links = links;
         #[cfg(not(windows))]
         let _pid_file = pid_file;
         if !wait_until_every(Duration::from_secs(5), Duration::from_millis(50), || host.try_wait().ok().flatten().is_some()) {
@@ -1777,7 +1909,7 @@ fn spawn_for_host(
     }
     #[cfg(not(target_os = "linux"))]
     let _ = overlay;
-    cmd.spawn().map_err(|e| format!("could not start {}: {e}", app.name))
+    spawn_game(cmd, &app.name)
 }
 
 static OVERLAY_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -4160,6 +4292,15 @@ mod tests {
         set_overlay_enabled(false);
         assert!(!app_overlay_enabled(553850));
         set_overlay_enabled(true);
+    }
+
+    #[test]
+    fn windows_command_line_round_trips_through_crt_rules() {
+        let line = |args: &[&str]| windows_command_line(args.iter().map(std::ffi::OsStr::new));
+        assert_eq!(line(&["-bylauncher", "-channel=Steam"]), "-bylauncher -channel=Steam");
+        assert_eq!(line(&["a b", ""]), "\"a b\" \"\"");
+        assert_eq!(line(&["say \"hi\""]), "\"say \\\"hi\\\"\"");
+        assert_eq!(line(&["C:\\Games Dir\\"]), "\"C:\\Games Dir\\\\\"");
     }
 
     #[test]
