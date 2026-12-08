@@ -11,7 +11,10 @@ const PENDING: u32 = 0x4;
 const EXPIRED: u32 = 0x8;
 const CANCELLED_BY_USER: u32 = 0x10;
 const CANCELLED_BY_ADMIN: u32 = 0x20;
-const REGION_RESTRICTION_EXPIRED: u32 = 0x200;
+// 0x200 is deliberately not ineligible: Steam sets it on active free-to-play
+// grants (a Marvel Rivals license arrives as type 1, flags 0x200).
+#[cfg(test)]
+const REGION_FLAG: u32 = 0x200;
 const CANCELLED_BY_FRAUD_LOCK: u32 = 0x400;
 const NOT_ACTIVATED: u32 = 0x800;
 const BORROWED: u32 = 0x4000;
@@ -22,7 +25,6 @@ const INELIGIBLE_FLAGS: u32 = PENDING
     | EXPIRED
     | CANCELLED_BY_USER
     | CANCELLED_BY_ADMIN
-    | REGION_RESTRICTION_EXPIRED
     | CANCELLED_BY_FRAUD_LOCK
     | NOT_ACTIVATED
     | BORROWED
@@ -93,7 +95,7 @@ mod tests {
             license(3, Some(42), BORROWED),
         ];
         for (i, flag) in [PENDING, EXPIRED, CANCELLED_BY_USER, CANCELLED_BY_ADMIN,
-            REGION_RESTRICTION_EXPIRED, CANCELLED_BY_FRAUD_LOCK, NOT_ACTIVATED,
+            CANCELLED_BY_FRAUD_LOCK, NOT_ACTIVATED,
             CANCELLED_BY_PARTNER].into_iter().enumerate()
         {
             licenses.push(license(10 + i as u32, None, flag | 0x40));
@@ -111,8 +113,9 @@ mod tests {
             license(5, Some(42), 0),
             license(6, Some(42), 0x2),
             license(7, None, 0),
+            License { license_type: Some(1), ..license(8, Some(42), REGION_FLAG) },
         ];
-        assert_eq!(owned_packages(list(licenses), ME).unwrap(), [(0, 0), (5, 99), (6, 0), (7, 0)]);
+        assert_eq!(owned_packages(list(licenses), ME).unwrap(), [(0, 0), (5, 99), (6, 0), (7, 0), (8, 0)]);
     }
 
     #[test]
