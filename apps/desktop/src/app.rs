@@ -548,6 +548,13 @@ impl SteamApp {
         while let Ok(l) = self.local_rx.try_recv() {
             self.local = l;
         }
+        // Playtime on this PC is kept per Steam account: show the signed-in one's.
+        if self.state.steam_id != 0 {
+            let account = model::account_id(self.state.steam_id);
+            if self.local.usage_account != Some(account) {
+                self.local.use_account(account);
+            }
+        }
         let now = ctx.input(|i| i.time);
         while let Ok(e) = self.events.try_recv() {
             // Toast-worthy things are decided before state changes.

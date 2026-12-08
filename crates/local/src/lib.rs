@@ -36,6 +36,28 @@ pub struct LocalState {
     pub accounts: Vec<LocalAccount>,
     /// Per-app `LaunchOptions` read from Steam's `localconfig.vdf` (trimmed, non-empty).
     pub steam_launch_options: HashMap<AppId, String>,
+    /// The account (32-bit id) whose `localconfig.vdf` supplied playtime,
+    /// last-played times and launch options.
+    pub usage_account: Option<u32>,
+    /// Each game's last-played time from its app manifest, under any account's.
+    manifest_last_played: HashMap<AppId, Option<u64>>,
+}
+
+impl LocalState {
+    /// Playtime, last-played times and launch options from this account's
+    /// `localconfig.vdf`. Steam keeps them per account, so they follow the
+    /// account signed in rather than whichever one the official client used last.
+    pub fn use_account(&mut self, account_id: u32) {
+        let usage = playtime(&self.steam_root, account_id);
+        for g in &mut self.games {
+            let u = usage.get(&g.app_id);
+            let manifest = self.manifest_last_played.get(&g.app_id).copied().flatten();
+            g.playtime_minutes = u.and_then(|u| u.playtime_minutes);
+            g.last_played = u.and_then(|u| u.last_played).or(manifest);
+        }
+        self.steam_launch_options = usage.iter().filter_map(|(&id, u)| Some((id, u.launch_options.clone()?))).collect();
+        self.usage_account = Some(account_id);
+    }
 }
 
 /// Find the Steam install folder for this machine.
@@ -104,31 +126,22 @@ pub fn load(steam_root: Option<PathBuf>) -> Result<LocalState> {
         Vec::new()
     });
 
-    let usage = accounts
-        .iter()
-        .find(|a| a.most_recent)
-        .or(accounts.first())
-        .map(|a| playtime(&root, model::account_id(a.steam_id)))
-        .unwrap_or_default();
+    // Until someone signs in, the official client's last account.
+    let fallback = accounts.iter().find(|a| a.most_recent).or(accounts.first()).map(|a| model::account_id(a.steam_id));
 
     let mut games: Vec<InstalledGame> = libraries
         .iter()
         .flat_map(|lib| scan_library(lib))
         .collect();
-    for g in &mut games {
-        if let Some(u) = usage.get(&g.app_id) {
-            g.playtime_minutes = u.playtime_minutes;
-            g.last_played = u.last_played.or(g.last_played);
-        }
-    }
-    let steam_launch_options: HashMap<AppId, String> = usage
-        .iter()
-        .filter_map(|(&id, u)| Some((id, u.launch_options.clone()?)))
-        .collect();
     games.sort_by_key(|g| g.name.to_lowercase());
     games.dedup_by_key(|g| g.app_id);
+    let manifest_last_played = games.iter().map(|g| (g.app_id, g.last_played)).collect();
 
-    Ok(LocalState { steam_root: root, libraries, games, accounts, steam_launch_options })
+    let mut state = LocalState { steam_root: root, libraries, games, accounts, steam_launch_options: HashMap::new(), usage_account: None, manifest_last_played };
+    if let Some(account) = fallback {
+        state.use_account(account);
+    }
+    Ok(state)
 }
 
 fn dirs() -> Option<directories::ProjectDirs> {
@@ -688,6 +701,45 @@ mod tests {
         assert_eq!(kh.playtime_minutes, Some(120));
         assert_eq!(kh.launch_options.as_deref(), Some(r#"WINEDLLOVERRIDES="dinput8=n,b;dbghelp=n,b" %COMMAND%"#));
         assert_eq!(map.get(&400).and_then(|u| u.launch_options.as_deref()), None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn playtime_follows_the_account_in_use() {
+        let root = std::env::temp_dir().join(format!("sir-local-usage-account-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let config = |account: u32, minutes: u32| {
+            let cfg = root.join("userdata").join(account.to_string()).join("config");
+            fs::create_dir_all(&cfg).unwrap();
+            let text = format!(
+                "\"UserLocalConfigStore\"\n{{\n\"Software\"\n{{\n\"Valve\"\n{{\n\"Steam\"\n{{\n\"apps\"\n{{\n\"2767030\"\n{{\n\"Playtime\"\t\"{minutes}\"\n\"LastPlayed\"\t\"{account}\"\n}}\n}}\n}}\n}}\n}}\n}}\n"
+            );
+            fs::write(cfg.join("localconfig.vdf"), text).unwrap();
+        };
+        config(1, 31552);
+        config(2, 116636);
+        let game = model::InstalledGame {
+            app_id: 2767030,
+            name: "Marvel Rivals".into(),
+            install_dir: PathBuf::new(),
+            library: PathBuf::new(),
+            size_on_disk: 0,
+            last_updated: None,
+            last_played: Some(5),
+            playtime_minutes: None,
+            state: model::InstallState::Installed,
+            last_update_bytes: None,
+        };
+        let mut state = LocalState { steam_root: root.clone(), games: vec![game], manifest_last_played: HashMap::from([(2767030, Some(5))]), ..Default::default() };
+
+        state.use_account(1);
+        assert_eq!((state.games[0].playtime_minutes, state.games[0].last_played), (Some(31552), Some(1)));
+        state.use_account(2);
+        assert_eq!((state.games[0].playtime_minutes, state.games[0].last_played), (Some(116636), Some(2)));
+        // An account that never played here: no playtime, the manifest's date.
+        state.use_account(3);
+        assert_eq!((state.games[0].playtime_minutes, state.games[0].last_played), (None, Some(5)));
+        assert_eq!(state.usage_account, Some(3));
         let _ = fs::remove_dir_all(&root);
     }
 
