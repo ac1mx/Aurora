@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.0.0-rc9](https://github.com/ac1mx/Aurora/compare/v1.0.0-rc8...v1.0.0-rc9) (2026-12-08)
+
+### Fixes
+
+* Free-to-play games such as Marvel Rivals are back in the library: their active licenses were wrongly dropped by the ownership check.
+* Installed games the library doesn't list can still be started, and the "library is still loading" message only shows while it really is loading.
+* Desktop shortcuts get the game's icon even when the library entry is missing.
+
 ## [1.0.0-rc8](https://github.com/ac1mx/Aurora/compare/v1.0.0-rc7...v1.0.0-rc8) (2026-12-08)
 
 ### Fixes
