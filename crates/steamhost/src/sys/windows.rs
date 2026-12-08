@@ -333,6 +333,18 @@ pub const QUIET_FLAGS: [&str; 3] = ["-noassert", "-nocrashdialog", "-nocrashmoni
 /// exec: without them, run ourselves again with them (same pipes, no
 /// window) and leave with its exit code.
 pub fn ensure_quiet_flags(args: &[String]) {
+    // Like steam.exe: no "DLL not found" or crash dialogs, here or in the
+    // helpers the engine starts (they inherit the mode). Steam's bin folder
+    // still holds tools whose DLLs Steam no longer ships, such as
+    // gldriverquery.exe, which needs SDL2.dll.
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetErrorMode(mode: u32) -> u32;
+    }
+    const SEM_FAILCRITICALERRORS: u32 = 0x0001;
+    const SEM_NOGPFAULTERRORBOX: u32 = 0x0002;
+    // SAFETY: only changes this process's error mode.
+    unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
     if args.iter().any(|a| a == QUIET_FLAGS[0]) {
         return;
     }
