@@ -14,7 +14,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use ui::{Theme, icons, widgets as w};
 
-const REPO: &str = "mollie2999/Aurora";
+const REPO: &str = "ac1mx/Aurora";
 const EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 
 #[derive(Clone, Debug)]
