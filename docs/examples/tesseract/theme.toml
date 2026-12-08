@@ -1,0 +1,78 @@
+[meta]
+id = "tesseract"
+name = "Tesseract"
+version = "1.0.0"
+author = "Aurora"
+description = "Tesseract's charcoal surfaces, ice-blue accent, dusty-red and gold signals, square hairline geometry and chamfered 24-unit glyphs."
+
+[fonts]
+# Barlow with Tesseract's glyphs at Phosphor's codepoints (built by tools/build_tesseract_font.py).
+regular = "assets/fonts/BarlowTesseract-Regular.ttf"
+bold = "assets/fonts/BarlowTesseract-SemiBold.ttf"
+
+[theme]
+base = "NEVKO"
+dark = true
+
+# Tesseract "classic": charcoal canvas and panes; raised, hover and line are
+# the pane mixed 4%, 8% and 18% toward ink.
+bg = "#16181B"
+chrome = "#1B1D21"
+surface = "#202327"
+surface_hover = "#303337"
+raised = "#282B2F"
+border = "#43464A"
+
+text = "#E4E7EB"
+text_dim = "#ADB0B4"
+text_faint = "#9FA2A6"
+
+accent = "#8FC7DF"   # ice blue
+accent_2 = "#B9DCEB"
+on_accent = "#16181B"
+
+play = "#8C6D17"     # gold, deep enough for the Play button's white label
+online = "#8FC7DF"
+in_game = "#A7CCB6"
+away = "#D6BD8A"     # gold
+danger = "#E3A7AD"   # dusty red
+discount = "#4C6B22"
+
+radius = 0
+weight_preset = "balanced"
+font_scale = 1.0
+
+[options.accent]
+kind = "select"
+label = "Accent"
+default = "ice"
+
+[[options.accent.choices]]
+value = "ice"
+label = "Ice Blue"
+
+[[options.accent.choices]]
+value = "gold"
+label = "Gold"
+[options.accent.choices.overrides.theme]
+accent = "#D6BD8A"
+accent_2 = "#EFD487"
+online = "#D6BD8A"
+
+[[options.accent.choices]]
+value = "dusty_red"
+label = "Dusty Red"
+[options.accent.choices.overrides.theme]
+accent = "#E3A7AD"
+accent_2 = "#EFC3C7"
+online = "#8FC7DF"
+danger = "#E98686"
+
+[options.radius]
+kind = "slider"
+label = "Edge Radius"
+target = "theme.radius"
+min = 0
+max = 16
+step = 1
+default = 0

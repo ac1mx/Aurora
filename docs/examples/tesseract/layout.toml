@@ -1,0 +1,207 @@
+# Tesseract layout for Aurora: square charcoal panes divided by 1px hairlines,
+# glyph-and-label navigation with an ice-blue rail, tinted (not filled) selection.
+
+# ============================================================================
+# SHELL
+# ============================================================================
+
+[[shell]]
+type = "panel"
+side = "top"
+size = 40
+drag_window = true
+style = { bg = "$chrome", border_bottom = { width = 1, color = "$border" } }
+
+[[shell.children]]
+type = "row"
+align = "center"
+style = { height = 40, padding = [0, 0, 0, 10], gap = 0 }
+
+[[shell.children.children]]
+type = "logo"
+size = 20
+style = { margin = [0, 10, 0, 0] }
+
+[[shell.children.children]]
+type = "menu"
+label = ""
+icon = "menu"
+style = { width = 36, height = 40, radius = 0, bg = "transparent", hover_bg = "$surface_hover", color = "$text_dim", hover_color = "$text", font_size = 16 }
+items = [
+    { label = "Settings", icon = "gear", action = "navigate:settings" },
+    { label = "Downloads", icon = "download", action = "navigate:downloads" },
+    { label = "Friends & Chat", icon = "users", action = "open_friends" },
+    "separator",
+    { label = "Add a Non-Steam Game...", icon = "plus", action = "add_game" },
+    { label = "Activate a Product on Steam...", icon = "key", action = "activate_product" },
+    { label = "Check for Updates...", icon = "refresh", action = "check_updates" },
+    "separator",
+    { label = "Change Account...", action = "logout" },
+    { label = "Exit", icon = "power", action = "exit" },
+]
+
+[[shell.children.children]]
+type = "back_forward"
+size = 32
+style = { color = "$text_dim", hover_color = "$text", font_size = 15 }
+
+[[shell.children.children]]
+type = "divider"
+orientation = "vertical"
+color = "$border"
+style = { height = 20, margin = [0, 10, 0, 6] }
+
+[[shell.children.children]]
+type = "nav_tabs"
+direction = "horizontal"
+show_icons = true
+uppercase = false
+profile_as_username = false
+indicator = "underline"
+indicator_height = 2
+tab_gap = 0
+style = { height = 40, radius = 0, padding = [0, 12, 0, 12], font_size = 14, font_weight = "medium", color = "$text_dim", hover_color = "$text", active_color = "$text", hover_bg = "$surface_hover" }
+
+[[shell.children.children]]
+type = "spacer"
+flex = true
+
+[[shell.children.children]]
+type = "downloads_bar"
+width = 200
+
+[[shell.children.children]]
+type = "friends_button"
+icon = "users"
+size = 40
+style = { width = 38, bg = "transparent", hover_bg = "$surface_hover", color = "$text_dim", radius = 0 }
+
+[[shell.children.children]]
+type = "notifications"
+size = 40
+highlight_unread_bg = "$accent@0.18"
+style = { width = 38, bg = "transparent", hover_bg = "$surface_hover", color = "$text_dim", radius = 0 }
+
+[[shell.children.children]]
+type = "divider"
+orientation = "vertical"
+color = "$border"
+style = { height = 20, margin = [0, 6, 0, 6] }
+
+[[shell.children.children]]
+type = "account"
+show_avatar = true
+show_name = true
+show_wallet = true
+show_caret = true
+avatar_size = 26
+avatar_radius = 0
+style = { height = 40, radius = 0, padding = [0, 10, 0, 6], gap = 8, font_size = 13, bg = "transparent", hover_bg = "$surface_hover", color = "$text" }
+
+[[shell.children.children]]
+type = "window_controls"
+variant = "windows"
+height = 40
+
+[[shell]]
+type = "friends_drawer"
+width = 290
+style = { bg = "$surface", border_left = { width = 1, color = "$border" } }
+
+[[shell]]
+type = "panel"
+side = "center"
+style = { bg = "$bg" }
+
+[[shell.children]]
+type = "page_content"
+
+# ============================================================================
+# LIBRARY
+# ============================================================================
+
+[[library]]
+type = "panel"
+side = "left"
+size = 280
+resizable = true
+style = { bg = "$surface", border_right = { width = 1, color = "$border" }, padding = [10, 0, 0, 0], gap = 0 }
+
+[[library.children]]
+type = "box"
+style = { padding = [0, 10, 8, 10] }
+
+[[library.children.children]]
+type = "library_search"
+placeholder = "Search"
+show_filter_button = true
+style = { bg = "$bg", radius = 0, height = 32, border = { width = 1, color = "#6E7175" } }
+
+[[library.children]]
+type = "box"
+style = { padding = [0, 10, 8, 10] }
+
+[[library.children.children]]
+type = "library_filters"
+variant = "dropdown_icons"
+
+[[library.children]]
+type = "divider"
+orientation = "horizontal"
+color = "$border"
+
+[[library.children]]
+type = "library_list"
+group_by = "installed"
+row_height = 28
+icon_size = 18
+group_headers = true
+show_counts = true
+style = { font_size = 14, radius = 0, active_bg = "#2D373D", active_color = "$text", hover_bg = "$raised" }
+
+[[library]]
+type = "panel"
+side = "center"
+style = { bg = "$bg" }
+
+[[library.children]]
+type = "library_home_or_detail"
+
+[[library.children.children]]
+type = "scroll"
+direction = "vertical"
+
+[[library.children.children.children]]
+type = "box"
+style = { bg = "$bg", padding = [18, 24, 24, 24], gap = 28 }
+
+[[library.children.children.children.children]]
+type = "recent_games_shelf"
+title = "Recent Games"
+featured_first = true
+featured_width = 376
+capsule_width = 168
+capsule_height = 252
+card_radius = 0
+gap = 10
+
+[[library.children.children.children.children]]
+type = "whats_new_shelf"
+title = "What's New"
+card_width = 300
+card_height = 169
+card_radius = 0
+date_above = true
+max_items = 10
+gap = 10
+
+[[library.children.children.children.children]]
+type = "all_games_grid"
+title = "All Games"
+show_count = true
+show_sort = true
+card_aspect = "capsule"
+card_width = 168
+card_height = 252
+card_radius = 0
+gap = 10
