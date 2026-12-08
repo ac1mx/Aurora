@@ -503,6 +503,9 @@ struct Online {
     friends: HashMap<SteamId, Relationship>,
     personas: HashMap<SteamId, Persona>,
     apps: HashMap<AppId, OwnedApp>,
+    /// Installed games that aren't in the library (a free game never claimed,
+    /// say), with their public info, so they can still be started.
+    unlicensed: HashMap<AppId, OwnedApp>,
     playing: Option<AppId>,
     /// Process ids of games we started.
     running: HashMap<AppId, u32>,
@@ -660,6 +663,7 @@ async fn online(
         friends: HashMap::new(),
         personas: HashMap::new(),
         apps: HashMap::new(),
+        unlicensed: HashMap::new(),
         playing: None,
         running: HashMap::new(),
         stop_flags: HashMap::new(),
@@ -765,7 +769,7 @@ async fn online(
     macro_rules! launch_now {
         ($app_id:expr, $install_dir:expr, $args:expr) => {{
             let (app_id, install_dir, args): (AppId, std::path::PathBuf, crate::LaunchArgs) = ($app_id, $install_dir, $args);
-            let app = st.apps.get(&app_id);
+            let app = st.app_for_launch(app_id);
             let mode = app.map(|app| st.game_launch_mode(app, &install_dir, args.controller));
             if let Err(e) = launch::safe_connect_args(&args.connect) {
                 sink(Event::Error(e));
@@ -866,7 +870,7 @@ async fn online(
                 sink(Event::Error(e));
             } else {
                 // Like Steam: bring down newer cloud saves first.
-                let sync = st.apps.get(&app_id).is_some_and(|app| st.game_launch_mode(app, &install_dir, args.controller).uses_aurora_sync());
+                let sync = st.app_for_launch(app_id).is_some_and(|app| st.game_launch_mode(app, &install_dir, args.controller).uses_aurora_sync());
                 match st.cloud_target(app_id, &install_dir).filter(|_| sync) {
                     // Offline: play with the saves on this PC; they go up once online.
                     Some(_) if st.link != Link::Online && !st.running.contains_key(&app_id) => {
@@ -1012,7 +1016,8 @@ async fn online(
                     } else {
                         // Like Steam: subscribed Workshop items are downloaded
                         // (or updated) before the game starts, then cloud saves.
-                        let sync = if let Some(app) = st.apps.get(&app_id) {
+                        st.load_unlicensed(app_id).await;
+                        let sync = if let Some(app) = st.app_for_launch(app_id) {
                             let mode = st.game_launch_mode(app, &install_dir, args.controller);
                             if !st.running.contains_key(&app_id) && launch::needs_anti_cheat_warning(app, &install_dir, &mode) {
                                 sink(Event::AntiCheatWarning { app_id, install_dir, args, skip_cloud: false });
@@ -1854,6 +1859,8 @@ async fn online(
                     }
                 };
                 st.apps = apps.iter().map(|a| (a.app_id, a.clone())).collect();
+                // Licensed now: the library entry replaces the public copy.
+                st.unlicensed.retain(|id, _| !st.apps.contains_key(id));
                 sink(Event::Apps(apps));
                 // Installs queued while the saved library was showing go now.
                 if !st.apps_fresh {
@@ -3253,6 +3260,33 @@ impl Online {
         Some(crate::cloud::Target { app_id, steam_id: self.me, install_dir: install_dir.to_path_buf(), steam_root: self.steam_root.clone(), config: Some(config), cell_id: self.cell_id, prefix_user })
     }
 
+    /// The game's info for starting it: the library entry, or the public copy
+    /// of an installed game the account hasn't claimed.
+    fn app_for_launch(&self, app_id: AppId) -> Option<&OwnedApp> {
+        self.apps.get(&app_id).or_else(|| self.unlicensed.get(&app_id))
+    }
+
+    /// An installed game missing from the library (a free game that was never
+    /// claimed): fetch its public info so it can start, and ask Steam for the
+    /// free license like the official client does.
+    async fn load_unlicensed(&mut self, app_id: AppId) {
+        if self.apps.contains_key(&app_id) || self.unlicensed.contains_key(&app_id) || self.link != Link::Online || !self.apps_fresh {
+            return;
+        }
+        let lookup = pics::public_app(&self.conn, app_id);
+        match tokio::time::timeout(Duration::from_secs(10), lookup).await {
+            Ok(Some(app)) => {
+                tracing::info!("{} ({app_id}) isn't in the library; starting it from its public info", app.name);
+                self.unlicensed.insert(app_id, app);
+                let conn = self.conn.clone();
+                tokio::spawn(async move {
+                    let _ = conn.request(emsg::CLIENT_REQUEST_FREE_LICENSE, &CMsgClientRequestFreeLicense { appids: vec![app_id] }).await;
+                });
+            }
+            _ => tracing::warn!("no public info for app {app_id}"),
+        }
+    }
+
     fn game_launch_mode(&self, app: &OwnedApp, dir: &std::path::Path, controller: u8) -> crate::LaunchMode {
         if self.link == Link::Online {
             launch::mode_for_launch(app, dir, controller)
@@ -3274,8 +3308,12 @@ impl Online {
             sink(Event::Error(e));
             return Ok(());
         }
-        let Some(app) = self.apps.get(&app_id) else {
-            sink(Event::Error("Library is still loading, try again in a moment".into()));
+        let Some(app) = self.app_for_launch(app_id) else {
+            sink(Event::Error(if self.apps_fresh || self.link != Link::Online {
+                "Steam has no record of this game for your account, so it can't be started from here.".into()
+            } else {
+                "Library is still loading, try again in a moment".into()
+            }));
             return Ok(());
         };
         if self.running.contains_key(&app_id) {

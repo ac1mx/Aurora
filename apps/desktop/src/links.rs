@@ -732,8 +732,12 @@ mod ipc_auth_tests {
 }
 
 /// Best icon for a game: its main executable.
-pub fn game_icon(app: Option<&model::OwnedApp>, install_dir: &std::path::Path) -> Option<PathBuf> {
-    let exe = app?.launch.iter().find(|l| l.runs_on_this_os() && l.executable.to_lowercase().ends_with(".exe"))?;
+/// Without the library entry (not owned, or still loading), the exe in the
+/// install folder whose name matches the game's.
+pub fn game_icon(app: Option<&model::OwnedApp>, install_dir: &std::path::Path, name: &str) -> Option<PathBuf> {
+    let Some(exe) = app.and_then(|a| a.launch.iter().find(|l| l.runs_on_this_os() && l.executable.to_lowercase().ends_with(".exe"))) else {
+        return exe_named_like(install_dir, name);
+    };
     if exe.executable.is_empty()
         || exe.executable.contains('\0')
         || exe.executable.contains(':')
@@ -752,12 +756,42 @@ pub fn game_icon(app: Option<&model::OwnedApp>, install_dir: &std::path::Path) -
         }
         p.push(seg);
     }
-    p.is_file().then_some(p)
+    p.is_file().then_some(p).or_else(|| exe_named_like(install_dir, name))
+}
+
+fn exe_named_like(dir: &std::path::Path, name: &str) -> Option<PathBuf> {
+    let key = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+    let game = key(name);
+    if game.is_empty() {
+        return None;
+    }
+    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|x| x.to_str()).is_some_and(|x| x.eq_ignore_ascii_case("exe")))
+        .filter(|p| p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| key(s).contains(&game)))
+        .collect();
+    // The shortest name is the game itself rather than its launcher or tools.
+    found.sort_by_key(|p| p.file_name().map_or(0, |n| n.len()));
+    found.into_iter().next()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcut_icon_falls_back_to_the_exe_named_like_the_game() {
+        let dir = std::env::temp_dir().join(format!("sir-icon-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["CapturePro.exe", "UniCrashReporter.exe", "MarvelRivals_Launcher.exe", "notes.txt"] {
+            std::fs::write(dir.join(f), b"").unwrap();
+        }
+        assert_eq!(game_icon(None, &dir, "Marvel Rivals"), Some(dir.join("MarvelRivals_Launcher.exe")));
+        assert_eq!(game_icon(None, &dir, "Other Game"), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn steam_web_links_open_in_aurora() {

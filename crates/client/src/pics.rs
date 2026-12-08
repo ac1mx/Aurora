@@ -306,6 +306,11 @@ pub async fn raw_app_info(conn: &Connection, id: AppId) -> Option<vdf::Obj> {
     None
 }
 
+/// One app's public info (no ownership needed), if it's a game.
+pub async fn public_app(conn: &Connection, id: AppId) -> Option<OwnedApp> {
+    app_info(conn, &[id], &HashMap::new()).await.ok()?.into_iter().find(|a| a.app_id == id && a.name != "Unknown")
+}
+
 /// Names of any apps, from their public info (no ownership needed).
 pub async fn names(conn: &Connection, ids: &[AppId]) -> Result<Vec<(AppId, String)>> {
     let apps = app_info(conn, ids, &HashMap::new()).await?;
