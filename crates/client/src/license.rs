@@ -34,6 +34,17 @@ pub(crate) fn owned_packages(list: CMsgClientLicenseList, me: model::SteamId) ->
     }
     let account = model::steam_id_to_account(me);
     let mut packages = BTreeMap::new();
+    let raw = list.licenses.len();
+    for license in &list.licenses {
+        let foreign = license.owner_id.is_some_and(|owner| owner != 0 && owner != account);
+        if foreign || license.license_type == Some(NO_LICENSE) || license.flags() & INELIGIBLE_FLAGS != 0 {
+            tracing::info!(
+                "license list: dropped package {:?} (owner {:?}, type {:?}, flags {:#x})",
+                license.package_id, license.owner_id, license.license_type, license.flags()
+            );
+        }
+    }
+    tracing::info!("license list: {raw} from Steam for account {account}");
     for license in list.licenses {
         // Zero is a real Steam package (legacy free-to-play); an absent
         // package_id is not. Omitted/zero owner IDs are account-wide grants
