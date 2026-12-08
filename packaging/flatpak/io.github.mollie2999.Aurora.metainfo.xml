@@ -27,6 +27,9 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="1.0.0-rc8" date="2026-12-08" type="development">
+      <url type="details">https://github.com/ac1mx/Aurora/releases/tag/v1.0.0-rc8</url>
+    </release>
     <release version="1.0.0-rc7" date="2026-11-29" type="development">
       <url type="details">https://github.com/mollie2999/Aurora/releases/tag/v1.0.0-rc7</url>
     </release>

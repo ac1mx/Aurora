@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.0.0-rc8](https://github.com/ac1mx/Aurora/compare/v1.0.0-rc7...v1.0.0-rc8) (2026-12-08)
+
+### Fixes
+
+* Show personal ownership only for active Steam licenses on the signed-in account. Local installs and family access do not imply ownership.
+* Keep stale library snapshots from reviving removed entries and prevent concurrent Store cache writes from corrupting responses.
+
+### Faster
+
+* Reduce allocations when sorting libraries and screenshots and decoding RGBA screenshots.
+
+### New
+
+* Built-in Tesseract theme.
+
 ## [1.0.0-rc7](https://github.com/mollie2999/Aurora/compare/v1.0.0-rc6...v1.0.0-rc7) (2026-11-29)
 
 ### New

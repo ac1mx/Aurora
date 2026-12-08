@@ -8,7 +8,7 @@ pkgrel=1
 _tag=v$pkgver
 pkgdesc="Aurora: an unofficial Steam client written in Rust"
 arch=('x86_64')
-url="https://github.com/mollie2999/Aurora"
+url="https://github.com/ac1mx/Aurora"
 license=('MIT')
 # Linked: glibc, gcc-libs, dbus, OpenSSL 3 (built on Ubuntu 22.04). Loaded at
 # run time by the window code: OpenGL, X11/Wayland, xkbcommon.

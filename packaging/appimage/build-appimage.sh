@@ -23,7 +23,7 @@ appimagetool=${APPIMAGETOOL:-appimagetool}
 if [[ "$appimagetool" == */* ]]; then
     appimagetool=$(cd -- "$(dirname -- "$appimagetool")" && printf '%s/%s' "$PWD" "$(basename -- "$appimagetool")")
 fi
-update_info=${APPIMAGE_UPDATE_INFO:-"gh-releases-zsync|mollie2999|Aurora|latest|Aurora-*-x86_64.AppImage.zsync"}
+update_info=${APPIMAGE_UPDATE_INFO:-"gh-releases-zsync|ac1mx|Aurora|latest|Aurora-*-x86_64.AppImage.zsync"}
 id=io.github.mollie2999.Aurora
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
