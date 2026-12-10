@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.0.0-rc10](https://github.com/ac1mx/Aurora/compare/v1.0.0-rc9...v1.0.0-rc10) (2026-12-10)
+
+### Fixes
+
+* The library no longer lists games, demos, apps and DLC that Steam's free package for every account names, such as Team Fortress 2, Dota 2, Spacewar and FiveM, unless the account really has them. Its free tools (dedicated servers, SDKs) still show under Tools.
+
 ## [1.0.0-rc9](https://github.com/ac1mx/Aurora/compare/v1.0.0-rc8...v1.0.0-rc9) (2026-12-08)
 
 ### Fixes
