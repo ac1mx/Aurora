@@ -9,6 +9,11 @@ on:
 permissions:
   contents: read
 
+# A newer push to the same branch or PR replaces the run in progress.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 # Newer rustup refuses a host tuple in rust-toolchain.toml's channel; this
 # picks the same GNU toolchain explicitly (it takes priority over the file).
 env:
@@ -40,6 +45,8 @@ jobs:
             test
 
   test:
+    # Editing a PR's title or description changes no code.
+    if: github.event.action != 'edited'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -68,7 +75,8 @@ jobs:
   # the workflow run for trying changes before a release. Not an update:
   # installed copies only update from published releases.
   preview:
-    if: github.event_name == 'push'
+    # Release commits get their files from the Release workflow instead.
+    if: "github.event_name == 'push' && !startsWith(github.event.head_commit.message, 'chore: release')"
     needs: test
     runs-on: windows-latest
     steps:

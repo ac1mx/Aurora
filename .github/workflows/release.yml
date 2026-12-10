@@ -4,7 +4,7 @@
 #   - Windows: the setup, a portable zip and SHA256SUMS.txt (the app's
 #     updater checks it)
 # in parallel, then tags the commit vX.Y.Z and publishes the complete set.
-# Pushes without a version bump only need the separate Build workflow.
+# Only pushes that touch Cargo.toml start it; the rest only need CI.
 #
 # Run it by hand (Actions → Release → Run workflow) to build the files; on
 # main it publishes only if the version isn't released yet. Run by hand on
@@ -16,6 +16,7 @@ name: Release
 on:
   push:
     branches: [main]
+    paths: [Cargo.toml]
   workflow_dispatch:
     inputs:
       test:

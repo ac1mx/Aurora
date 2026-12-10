@@ -5,11 +5,11 @@
 # 3. Merging that release PR pushes the bumped Cargo.toml to main; `release.yml`
 #    owns tagging vX.Y.Z and publishing all Linux + Windows assets (including
 #    SDL3.dll) so the two workflows never race or clobber each other.
+# This fork bumps the version by hand, so it only runs when started by hand.
 name: Release Please
 
 on:
-  push:
-    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
