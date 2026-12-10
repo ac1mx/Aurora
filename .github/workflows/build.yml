@@ -1,13 +1,12 @@
 # Aurora builds: a Linux binary and the Windows release files
-# (setup + portable zip), attached to each run as artifacts. Pushes to main
-# are covered by CI (tests + Windows preview) and Release (version bumps).
+# (setup + portable zip), attached to each run as artifacts. Run by hand:
+# pull requests are tested by CI, and releases are built by Release.
 name: Build
 
 on:
-  pull_request:
   workflow_dispatch:
 
-# A newer push to the same PR replaces the build in progress.
+# Starting it again on the same branch replaces the build in progress.
 concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: true

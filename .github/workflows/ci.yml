@@ -1,10 +1,11 @@
+# Pull requests, or by hand. Pushes straight to main start nothing here:
+# the Release workflow runs the full Windows tests before it publishes.
 name: CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
     types: [opened, edited, synchronize, reopened]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -71,12 +72,12 @@ jobs:
       - run: cargo build --workspace
       - run: cargo test --workspace
 
-  # Every merge into main: a test build (setup + portable zip) attached to
-  # the workflow run for trying changes before a release. Not an update:
+  # Run by hand: a test build (setup + portable zip) attached to the
+  # workflow run for trying changes before a release. Not an update:
   # installed copies only update from published releases.
   preview:
     # Release commits get their files from the Release workflow instead.
-    if: "github.event_name == 'push' && !startsWith(github.event.head_commit.message, 'chore: release')"
+    if: github.event_name == 'workflow_dispatch'
     needs: test
     runs-on: windows-latest
     steps:
