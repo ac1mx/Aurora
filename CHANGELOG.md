@@ -6,6 +6,10 @@
 
 * The library no longer lists games, demos, apps and DLC that Steam's free package for every account names, such as Team Fortress 2, Dota 2, Spacewar and FiveM, unless the account really has them. Its free tools (dedicated servers, SDKs) still show under Tools.
 
+### Packaging
+
+* Releases ship the Windows installer and portable ZIP only; Linux packages are no longer built.
+
 ## [1.0.0-rc9](https://github.com/ac1mx/Aurora/compare/v1.0.0-rc8...v1.0.0-rc9) (2026-12-08)
 
 ### Fixes
