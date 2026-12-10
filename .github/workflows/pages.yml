@@ -1,11 +1,9 @@
 name: Website
 
 # Publishes site/ to GitHub Pages (https://auroraclient.eu/).
-# The repository's Pages source must be set to "GitHub Actions".
+# The repository's Pages source must be set to "GitHub Actions". This fork
+# has no Pages site (the domain is upstream's), so it only runs by hand.
 on:
-  push:
-    branches: [main]
-    paths: ["site/**", ".github/workflows/pages.yml"]
   workflow_dispatch:
 
 permissions:
