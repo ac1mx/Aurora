@@ -46,7 +46,7 @@ fn now() -> u64 {
 
 /// Bump when ownership rules change. Older snapshots can still provide
 /// identity and friends but cannot attest ownership again until sign-in.
-pub(crate) const OWNERSHIP_VERSION: u32 = 1;
+pub(crate) const OWNERSHIP_VERSION: u32 = 2;
 
 /// The last successful sign-in, enough to show the library offline.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

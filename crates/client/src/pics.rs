@@ -17,6 +17,8 @@ type Result<T> = std::result::Result<T, Error>;
 
 /// App types shown in the library.
 const LIBRARY_TYPES: &[&str] = &["game", "demo", "application", "tool", "music", "video", "dlc"];
+/// Steam's legacy free package, granted to every account.
+const EVERY_ACCOUNT_PACKAGE: u32 = 0;
 
 /// Bump when [`parse_app`] reads something new, so saved libraries are
 /// fetched again in full instead of missing the new field.
@@ -72,16 +74,32 @@ pub async fn resolve(conn: &Connection, licenses: &[(u32, u64)], steam_id: model
     cache.change_number = current;
     cache.parse_version = PARSE_VERSION;
     cache.app_version = env!("CARGO_PKG_VERSION").to_string();
-    let mut apps = if current != 0 {
-        let apps = cache.apps.clone();
+    let mut apps = library_apps(&cache);
+    if current != 0 {
         tokio::task::spawn_blocking(move || crate::offline::write(&path, &cache));
-        apps
-    } else {
-        cache.apps
-    };
+    }
     apps.sort_by_cached_key(|a| a.name.to_lowercase());
     tracing::info!("library: {} apps in {:.1} s ({how})", apps.len(), started.elapsed().as_secs_f32());
     Ok(apps)
+}
+
+/// The cached apps the account owns. Package 0 is on every account and lists
+/// games, demos and apps nobody bought (Team Fortress 2, Spacewar, FiveM);
+/// like Steam, only its tools count on their own, and its DLC only for a base
+/// game the account holds through a real package.
+fn library_apps(cache: &Cache) -> Vec<OwnedApp> {
+    let licensed: HashSet<AppId> = cache
+        .packages
+        .iter()
+        .filter(|(package, _)| **package != EVERY_ACCOUNT_PACKAGE)
+        .flat_map(|(_, apps)| apps.iter().copied())
+        .collect();
+    cache
+        .apps
+        .iter()
+        .filter(|a| licensed.contains(&a.app_id) || a.kind == "tool" || (a.is_dlc() && a.parent.is_some_and(|p| licensed.contains(&p))))
+        .cloned()
+        .collect()
 }
 
 async fn changes_since(conn: &Connection, since: u32) -> Result<CMsgClientPicsChangesSinceResponse> {
@@ -655,6 +673,27 @@ mod cache_tests {
         cache_app_info(&mut cache, vec![10, 11], vec![app(10), app(10), app(20)]);
         assert_eq!(cache.apps.iter().map(|a| a.app_id).collect::<Vec<_>>(), [10]);
         assert_eq!(cache.others, BTreeSet::from([11]));
+    }
+
+    #[test]
+    fn package_zero_alone_grants_only_tools_and_dlc_for_owned_games() {
+        let kind = |id, kind: &str, parent| OwnedApp { app_id: id, kind: kind.into(), parent, ..app(id) };
+        let cache = Cache {
+            packages: BTreeMap::from([(0, vec![205, 440, 219, 1840, 476580, 238670, 70]), (7, vec![70, 570])]),
+            apps: vec![
+                kind(205, "tool", None),
+                app(440),
+                kind(219, "demo", Some(220)),
+                kind(1840, "application", None),
+                kind(476580, "dlc", Some(570)),
+                kind(238670, "dlc", Some(1840)),
+                app(70),
+                app(570),
+            ],
+            ..Default::default()
+        };
+        let ids: Vec<AppId> = library_apps(&cache).iter().map(|a| a.app_id).collect();
+        assert_eq!(ids, [205, 476580, 70, 570]);
     }
 
     #[test]

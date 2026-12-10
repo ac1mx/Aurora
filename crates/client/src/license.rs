@@ -44,6 +44,11 @@ pub(crate) fn owned_packages(list: CMsgClientLicenseList, me: model::SteamId) ->
                 "license list: dropped package {:?} (owner {:?}, type {:?}, flags {:#x})",
                 license.package_id, license.owner_id, license.license_type, license.flags()
             );
+        } else if license.flags() & 0x200 != 0 {
+            tracing::info!(
+                "license list: kept package {:?} flagged 0x200 (type {:?}, flags {:#x})",
+                license.package_id, license.license_type, license.flags()
+            );
         }
     }
     tracing::info!("license list: {raw} from Steam for account {account}");
