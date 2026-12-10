@@ -1209,6 +1209,55 @@ pub fn avatar_rounded(ui: &mut Ui, t: &Theme, url: &str, size: f32, status: Opti
 
 // ---------- games ----------
 
+/// Load the primary with its usual cover sizing. Only try the fallback
+/// after a permanent miss, and don't enlarge wide headers to portrait height.
+fn load_game_art(ui: &Ui, size: Vec2, url: &str, fallback_url: &str) -> Option<(egui::load::SizedTexture, bool)> {
+    match load(ui, url, size, true) {
+        (_, Some(texture)) => Some((texture, false)),
+        (ImageState::Missing, None) => {
+            let (_, texture) = load(ui, fallback_url, size, size.x >= size.y);
+            texture.map(|texture| (texture, true))
+        }
+        _ => None,
+    }
+}
+
+fn contain_game_art(target: Vec2, texture: Vec2, is_fallback: bool) -> bool {
+    is_fallback && target.y > target.x && texture.x > texture.y
+}
+
+/// Draw game art, keeping a wide fallback's whole title visible in portrait cards.
+pub fn paint_game_art(
+    ui: &Ui, t: &Theme, rect: Rect, url: &str, fallback_url: &str, radius: CornerRadius,
+) -> bool {
+    let Some((texture, is_fallback)) = load_game_art(ui, rect.size(), url, fallback_url) else {
+        return false;
+    };
+    if contain_game_art(rect.size(), texture.size, is_fallback) {
+        ui.painter().rect_filled(rect, radius, t.raised);
+        paint_contain_texture(ui, rect, texture, Align2::CENTER_CENTER);
+    } else {
+        paint_cover_texture(ui, rect, texture, radius);
+    }
+    true
+}
+
+#[cfg(test)]
+mod game_art_tests {
+    use super::*;
+
+    #[test]
+    fn contain_only_wide_fallback_in_portrait_tile() {
+        let portrait = vec2(128.0, 192.0);
+        let banner = vec2(460.0, 215.0);
+        assert!(contain_game_art(portrait, banner, true));
+        assert!(!contain_game_art(portrait, banner, false));
+        assert!(!contain_game_art(portrait, portrait, true));
+        assert!(!contain_game_art(banner, portrait, true));
+        assert!(!contain_game_art(banner, banner, true));
+    }
+}
+
 /// Library capsule (2:3) with hover lift and installed marker.
 pub fn game_tile(ui: &mut Ui, t: &Theme, url: &str, fallback_url: &str, title: &str, installed: bool, size: Vec2) -> Response {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
@@ -1217,7 +1266,7 @@ pub fn game_tile(ui: &mut Ui, t: &Theme, url: &str, fallback_url: &str, title: &
         // are ready when scrolled to (and stay loaded while close by).
         let clip = ui.clip_rect();
         if clip.expand2(vec2(0.0, clip.height())).intersects(rect) {
-            prefetch_first(ui, &[url, fallback_url], size);
+            let _ = load_game_art(ui, size, url, fallback_url);
         }
         return resp;
     }
@@ -1227,7 +1276,7 @@ pub fn game_tile(ui: &mut Ui, t: &Theme, url: &str, fallback_url: &str, title: &
     if hover > 0.0 {
         ui.painter().rect_filled(img.translate(vec2(0.0, 8.0 * hover)), r, Color32::from_black_alpha((90.0 * hover) as u8));
     }
-    if !paint_cover_first(ui, img, &[url, fallback_url], r) {
+    if !paint_game_art(ui, t, img, url, fallback_url, r) {
         placeholder(ui, t, img, title, r);
     }
     let p = ui.painter();

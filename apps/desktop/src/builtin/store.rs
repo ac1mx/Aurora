@@ -841,6 +841,15 @@ fn pad_margin(ui: &Ui, max: f32) -> f32 {
     ((ui.available_width() - max) / 2.0).max(28.0)
 }
 
+const STORE_SEARCH_MIN: f32 = 150.0;
+const STORE_SEARCH_MAX: f32 = 320.0;
+const STORE_SEARCH_GAP: f32 = 4.0;
+
+fn inline_store_search_width(available: f32, actions: f32) -> Option<f32> {
+    let width = available - actions - STORE_SEARCH_GAP;
+    (width >= STORE_SEARCH_MIN).then(|| width.min(STORE_SEARCH_MAX))
+}
+
 impl Store {
     fn front_data(&self) -> Option<Result<Arc<StoreFront>, String>> {
         match &*self.front.as_ref()?.lock().unwrap() {
@@ -850,12 +859,11 @@ impl Store {
         }
     }
 
-    /// Single-line Store bar: Home, Browse dropdown (filters + lists), Discovery queue,
-    /// search-as-you-type search box, and Wishlist & Cart on the right.
-    fn subnav(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
-        let width = ui.available_width();
-        let (bar, _) = ui.allocate_exact_size(vec2(width, 36.0), Sense::hover());
-        let mut row = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(Layout::left_to_right(Align::Center)));
+    /// Store navigation, with a separate search row when the main row is full.
+    fn subnav(&mut self, outer: &mut Ui, t: &Theme, ctx: &mut Ctx) {
+        let width = outer.available_width();
+        let (bar, _) = outer.allocate_exact_size(vec2(width, 36.0), Sense::hover());
+        let mut row = outer.new_child(egui::UiBuilder::new().max_rect(bar).layout(Layout::left_to_right(Align::Center)));
         let ui = &mut row;
         ui.spacing_mut().item_spacing.x = 6.0;
 
@@ -892,36 +900,64 @@ impl Store {
         if w::nav_tab_icon(ui, t, Some(icons::GIFT), t!("Points Shop"), self.view == View::Points, 34.0).clicked() {
             self.open(View::Points);
         }
-        if let Some((q, _)) = &self.search {
-            let q = q.clone();
-            let (label, view) = match q.split_once(':') {
-                Some((kind, name)) if kind == "developer" || kind == "publisher" => (name.to_string(), View::Creator(kind.to_string(), name.to_string())),
-                _ => (format!("“{q}”"), View::Search(q.clone())),
-            };
-            if ui.available_width() > 540.0 && w::nav_tab_icon(ui, t, Some(icons::SEARCH), &label, self.view == view, 34.0).clicked() {
-                self.open(view);
-            }
-        }
-
+        let signed_in = ctx.state.steam_id != 0;
         let cart = ctx.state.cart.as_ref().map(|c| c.len()).unwrap_or(0);
         let wish = self.wishlist_entries(ctx).map(|w| w.len()).unwrap_or(0);
         let cart_label = format!("{} ({cart})", t!("Cart"));
         let wish_label = format!("{} ({wish})", t!("Wishlist"));
-        let tab_w = |lbl: &str| ui.painter().layout_no_wrap(lbl.to_string(), w::font_medium(13.0), t.text).size().x + 48.0;
-        let right_reserve = tab_w(&cart_label) + if ctx.state.steam_id != 0 { tab_w(&wish_label) + 6.0 } else { 0.0 } + 16.0;
-        let search_w = (ui.available_width() - right_reserve).clamp(150.0, 320.0);
-        if ui.available_width() > right_reserve + 90.0 {
-            ui.add_space(4.0);
-            self.search_box(ui, t, ctx, search_w);
+        let tab_w = |lbl: &str| ui.painter().layout_no_wrap(lbl.to_string(), w::font_medium(13.0), Color32::PLACEHOLDER).size().x + 48.0;
+        let right_reserve = tab_w(&cart_label) + if signed_in { tab_w(&wish_label) + 6.0 } else { 0.0 } + 16.0;
+        // A long recent-query tab must not crowd out the actual search field.
+        if ui.available_width() > 540.0 && let Some((q, _)) = &self.search {
+            let creator = q.split_once(':').filter(|(kind, _)| matches!(*kind, "developer" | "publisher"));
+            let label = match creator {
+                Some((_, name)) => name.to_string(),
+                None => format!("“{q}”"),
+            };
+            if inline_store_search_width(ui.available_width() - tab_w(&label) - 6.0, right_reserve).is_some() {
+                let selected = match (&self.view, creator) {
+                    (View::Creator(kind, name), Some((k, n))) => kind == k && name == n,
+                    (View::Search(current), None) => current == q,
+                    _ => false,
+                };
+                if w::nav_tab_icon(ui, t, Some(icons::SEARCH), &label, selected, 34.0).clicked() {
+                    self.open(match creator {
+                        Some((kind, name)) => View::Creator(kind.to_string(), name.to_string()),
+                        None => View::Search(q.clone()),
+                    });
+                }
+            }
         }
 
+        let available = ui.available_width();
+        let search_w = inline_store_search_width(available, right_reserve);
+        let actions_inline = available >= right_reserve;
+        if let Some(search_w) = search_w {
+            ui.add_space(STORE_SEARCH_GAP);
+            self.search_box(ui, t, ctx, search_w);
+        }
+        if actions_inline {
+            self.subnav_actions(ui, t, signed_in, &cart_label, &wish_label);
+        }
+        if search_w.is_none() {
+            outer.add_space(STORE_SEARCH_GAP);
+            self.search_box(outer, t, ctx, width.min(STORE_SEARCH_MAX));
+        }
+        if !actions_inline {
+            let (bar, _) = outer.allocate_exact_size(vec2(width, 36.0), Sense::hover());
+            let mut row = outer.new_child(egui::UiBuilder::new().max_rect(bar).layout(Layout::left_to_right(Align::Center)));
+            self.subnav_actions(&mut row, t, signed_in, &cart_label, &wish_label);
+        }
+    }
+
+    fn subnav_actions(&mut self, ui: &mut Ui, t: &Theme, signed_in: bool, cart_label: &str, wish_label: &str) {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            if w::nav_tab_icon(ui, t, Some(icons::CART), &cart_label, self.view == View::Cart, 34.0).clicked() {
+            if w::nav_tab_icon(ui, t, Some(icons::CART), cart_label, self.view == View::Cart, 34.0).clicked() {
                 self.open(View::Cart);
             }
-            if ctx.state.steam_id != 0
-                && w::nav_tab_icon(ui, t, Some(icons::HEART), &wish_label, self.view == View::Wishlist, 34.0).clicked()
+            if signed_in
+                && w::nav_tab_icon(ui, t, Some(icons::HEART), wish_label, self.view == View::Wishlist, 34.0).clicked()
             {
                 self.open(View::Wishlist);
             }
@@ -2036,7 +2072,17 @@ pub(super) fn query_card(q: store::query::QueryItem) -> Item {
 
 #[cfg(test)]
 mod tests {
-    use super::{View, view_arg};
+    use super::{View, inline_store_search_width, view_arg};
+
+    #[test]
+    fn store_search_wraps_before_overlapping_actions() {
+        let actions = 200.0;
+        assert_eq!(inline_store_search_width(290.0, actions), None);
+        assert_eq!(inline_store_search_width(353.0, actions), None);
+        assert_eq!(inline_store_search_width(354.0, actions), Some(150.0));
+        assert_eq!(inline_store_search_width(400.0, actions), Some(196.0));
+        assert_eq!(inline_store_search_width(850.0, actions), Some(320.0));
+    }
 
     #[test]
     fn encodes_discovery_routes() {

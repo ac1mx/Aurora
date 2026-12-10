@@ -4242,7 +4242,7 @@ fn themed_game_tile(
     let img = rect.expand(hover * 2.5);
     // Subtle resting drop shadow + deeper hover shadow, like Steam's capsules.
     ui.painter().rect_filled(img.translate(vec2(0.0, 3.0 + 4.0 * hover)), r, Color32::from_black_alpha((55.0 + 60.0 * hover) as u8));
-    if !w::paint_cover_first(ui, img, &[url, fallback_url], r) {
+    if !w::paint_game_art(ui, t, img, url, fallback_url, r) {
         w::placeholder(ui, t, img, title, r);
     }
     if !installed {
