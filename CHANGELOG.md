@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.0.0-rc11](https://github.com/ac1mx/Aurora/compare/v1.0.0-rc10...v1.0.0-rc11) (2026-12-11)
+
+### Fixes
+
+* Marvel Rivals updates no longer fail with "Steam error 9: depot 5554082" when the experimental performance DLC is turned on. An optional DLC depot that Steam has no download key for is skipped and listed on the Downloads page, and the rest of the game updates.
+
 ## [1.0.0-rc10](https://github.com/ac1mx/Aurora/compare/v1.0.0-rc9...v1.0.0-rc10) (2026-12-10)
 
 ### Fixes
