@@ -1,10 +1,11 @@
 //! Installing and updating games: picks depots, gets keys and manifests
 //! through the CM connection, then hands the transfer to the `depot` crate.
 
+use crate::depot_skips::{self, Skips};
 use model::{AppId, DownloadPhase, DownloadStatus, OwnedApp};
 use net::{Connection, emsg, eresult};
 use proto::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -231,6 +232,74 @@ fn recorded_dlc(state: Option<&vdf::Obj>) -> HashMap<u32, AppId> {
         .unwrap_or_default()
 }
 
+/// Would updating this installed game change anything on disk? A new build
+/// number alone doesn't: publishers bump it for changes to depots this
+/// account doesn't get (other regions, content it isn't licensed for) or that
+/// the game doesn't use. `req` is the request an update would send. Anything
+/// that can't be compared answers yes.
+pub fn content_changed(apps: &BTreeMap<AppId, OwnedApp>, req: &InstallRequest, owner: u64) -> bool {
+    let Some(app) = apps.get(&req.app_id) else { return true };
+    let owned: HashSet<AppId> = apps.keys().copied().collect();
+    let app = with_dlc_depots(app.clone(), apps.values());
+    let skips = depot_skips::load(owner, req.app_id, depot_skips::fingerprint(&owned));
+    content_differs(&app, &owned, req, installed_state(req).as_ref(), &skips)
+}
+
+/// What `run` would do, without asking Steam for anything: is a depot it
+/// would take new or different, or one it would remove still there?
+fn content_differs(app: &OwnedApp, owned: &HashSet<AppId>, req: &InstallRequest, state: Option<&vdf::Obj>, skips: &Skips) -> bool {
+    let old = installed_manifests(state);
+    if old.is_empty() {
+        return true;
+    }
+    let on_disk: HashSet<u32> = old.iter().map(|(d, _)| *d).collect();
+    let depots = pick_depots(app, owned, req, &on_disk);
+    let picked: HashSet<u32> = depots.iter().map(|d| d.id).collect();
+    for d in &depots {
+        let Some((gid, _)) = d.manifest(&req.branch) else { continue };
+        // Depots the last run found it can't download stay out of it.
+        if skips.excluded.contains(&d.id) || skips.keyless.get(&d.id) == Some(&gid) {
+            continue;
+        }
+        if old.iter().any(|(dep, m)| *dep == d.id && *m == gid) {
+            continue;
+        }
+        return true;
+    }
+    !dropped_depots(app, owned, req, &old, &picked).is_empty()
+}
+
+/// Record a new build number in the game's app manifest without touching
+/// anything else in it, for an update that changed no files.
+pub fn record_build(library: &Path, app_id: AppId, build: u64) -> std::io::Result<()> {
+    let path = library.join("steamapps").join(format!("appmanifest_{app_id}.acf"));
+    let text = std::fs::read_to_string(&path)?;
+    let updated = with_build(&text, build).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "no build id in the app manifest"))?;
+    let tmp = path.with_extension("acf.aurora-tmp");
+    std::fs::write(&tmp, updated)?;
+    std::fs::rename(&tmp, &path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+/// `text` with the top-level `buildid` replaced, only if it still reads back
+/// as the same manifest with the new number.
+fn with_build(text: &str, build: u64) -> Option<String> {
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut done = false;
+    for line in text.split_inclusive('\n') {
+        if !done && line.starts_with("\t\"buildid\"") {
+            let ending = &line[line.trim_end_matches(['\r', '\n']).len()..];
+            out.push_str(&format!("\t\"buildid\"\t\t\"{build}\"{ending}"));
+            done = true;
+        } else {
+            out.push_str(line);
+        }
+    }
+    let state = vdf::parse(&out).ok()?;
+    (done && state.obj("AppState")?.u64("buildid") == Some(build)).then_some(out)
+}
+
 pub fn status(app_id: AppId, p: &depot::Progress, speed: u64) -> DownloadStatus {
     DownloadStatus {
         app_id,
@@ -313,6 +382,9 @@ pub async fn run(
     // Installed depots left untouched this time (couldn't get their key).
     let mut kept: Vec<(u32, u64, u64, Option<AppId>)> = Vec::new();
     let picked: HashSet<u32> = depots.iter().map(|d| d.id).collect();
+    let licenses = depot_skips::fingerprint(&owned);
+    let noted = depot_skips::load(owner, app.app_id, licenses);
+    let mut skips = noted.clone();
     for d in depots {
         let Some((gid, size)) = d.manifest(&req.branch) else { continue };
         // A depot a DLC defines itself may only be keyed under the DLC's id.
@@ -326,7 +398,11 @@ pub async fn run(
             }
         }
         let key = match key {
-            Ok(k) => k,
+            Ok(k) => {
+                skips.excluded.remove(&d.id);
+                skips.keyless.remove(&d.id);
+                k
+            }
             Err(DepotKeyError::Failed(e)) => return Err(e),
             // The game's own content must have its key; without it the update can't be complete.
             Err(DepotKeyError::Unavailable(id)) if d.dlc_app.is_none() => {
@@ -336,7 +412,18 @@ pub async fn run(
                 // Usually a depot this account doesn't own, or an optional DLC
                 // depot Steam hasn't published a key for yet (Marvel Rivals'
                 // PGO DLC lists one); the rest of the game still updates.
-                // Shown on the Downloads page.
+                // Shown on the Downloads page, and remembered so the update
+                // check doesn't count this depot as something to download.
+                match &e {
+                    DepotKeyError::Excluded(_) => {
+                        skips.excluded.insert(d.id);
+                        skips.keyless.remove(&d.id);
+                    }
+                    _ => {
+                        skips.keyless.insert(d.id, gid);
+                        skips.excluded.remove(&d.id);
+                    }
+                }
                 tracing::info!("skipping depot {}: {e}", d.id);
                 if let Ok(mut n) = progress.notes.lock() {
                     n.push(e.to_string());
@@ -359,6 +446,9 @@ pub async fn run(
             .and_then(|b| depot::Manifest::parse(&b).ok());
         installed.push((d.id, gid, size.max(manifest.original_size), dlc_of(d.id, d.dlc_app)));
         jobs.push(depot::DepotJob { depot: d.id, manifest, key, old: old_manifest, repair: req.repair });
+    }
+    if skips != noted {
+        depot_skips::save(owner, app.app_id, &skips);
     }
     if jobs.is_empty() {
         return Err("This account can't download any of this game's content".into());
@@ -641,6 +731,74 @@ mod tests {
         let installed = HashSet::from([2767031, 5554081]);
         let picked: Vec<u32> = pick_depots(&merged, &owned, &req, &installed).iter().map(|d| d.id).collect();
         assert_eq!(picked, vec![2767031, 5554081]);
+    }
+
+    fn rivals(manifests: [u64; 5]) -> OwnedApp {
+        let depot = |id, dlc, gid| model::DepotInfo { id, dlc_app: dlc, manifests: vec![("public".into(), gid, 1)], ..Default::default() };
+        OwnedApp {
+            app_id: 2767030,
+            depots: vec![
+                depot(2767031, None, manifests[0]),
+                depot(2767032, None, manifests[1]),
+                depot(2767033, None, manifests[2]),
+                depot(5554081, Some(5554080), manifests[3]),
+                depot(5554082, Some(5554080), manifests[4]),
+            ],
+            ..Default::default()
+        }
+    }
+
+    fn installed_rivals() -> vdf::Obj {
+        vdf::parse(
+            "\"AppState\" { \"InstalledDepots\" { \"2767031\" { \"manifest\" \"10\" } \"5554081\" { \"manifest\" \"40\" \"dlcappid\" \"5554080\" } } }",
+        )
+        .unwrap()
+        .obj("AppState")
+        .cloned()
+        .unwrap()
+    }
+
+    #[test]
+    fn a_new_build_that_changes_nothing_downloadable_is_not_an_update() {
+        let owned = HashSet::from([2767030, 5554080]);
+        let req = InstallRequest {
+            app_id: 2767030,
+            library: PathBuf::new(),
+            steam_root: PathBuf::new(),
+            branch: "public".into(),
+            language: "english".into(),
+            skip_dlc: Vec::new(),
+            add_dlc: vec![5554080],
+            platform: String::new(),
+            repair: false,
+        };
+        let state = installed_rivals();
+        let learned = Skips { licenses: 1, excluded: [2767032, 2767033].into(), keyless: [(5554082, 50)].into() };
+        let differs = |app: &OwnedApp, req: &InstallRequest, skips: &Skips| content_differs(app, &owned, req, Some(&state), skips);
+
+        // What an update found it couldn't download doesn't count, however often it changes.
+        assert!(!differs(&rivals([10, 20, 30, 40, 50]), &req, &learned));
+        assert!(!differs(&rivals([10, 21, 31, 40, 50]), &req, &learned));
+        // Before an update has tried them, those depots might be new content.
+        assert!(differs(&rivals([10, 20, 30, 40, 50]), &req, &Skips::default()));
+        // A changed depot the game has, or a keyless one whose manifest moved on, is an update.
+        assert!(differs(&rivals([11, 20, 30, 40, 50]), &req, &learned));
+        assert!(differs(&rivals([10, 20, 30, 41, 50]), &req, &learned));
+        assert!(differs(&rivals([10, 20, 30, 40, 51]), &req, &learned));
+        // Turning the DLC off removes its installed depot: that needs the update to run.
+        let off = InstallRequest { skip_dlc: vec![5554080], add_dlc: Vec::new(), ..req.clone() };
+        assert!(differs(&rivals([10, 20, 30, 40, 50]), &off, &learned));
+        // Nothing to compare against: assume it changed.
+        assert!(content_differs(&rivals([10, 20, 30, 40, 50]), &owned, &req, None, &learned));
+    }
+
+    #[test]
+    fn recording_a_build_changes_only_the_build() {
+        let text = "\"AppState\"\r\n{\r\n\t\"appid\"\t\t\"1\"\r\n\t\"buildid\"\t\t\"5\"\r\n\t\"UserConfig\"\r\n\t{\r\n\t\t\"buildid\"\t\t\"nested\"\r\n\t}\r\n}\r\n";
+        let out = with_build(text, 77).unwrap();
+        assert_eq!(out, text.replacen("\"5\"", "\"77\"", 1));
+        assert_eq!(vdf::parse(&out).unwrap().obj("AppState").and_then(|a| a.u64("buildid")), Some(77));
+        assert!(with_build("\"AppState\" { \"appid\" \"1\" }", 77).is_none());
     }
 
     #[test]
