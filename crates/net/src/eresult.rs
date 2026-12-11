@@ -2,6 +2,7 @@
 
 pub const OK: i32 = 1;
 pub const FAIL: i32 = 2;
+pub const FILE_NOT_FOUND: i32 = 9;
 pub const INVALID_PASSWORD: i32 = 5;
 pub const LOGGED_IN_ELSEWHERE: i32 = 6;
 pub const SERVICE_UNAVAILABLE: i32 = 20;
@@ -20,6 +21,7 @@ pub fn describe(code: i32, detail: &str) -> String {
     let text = match code {
         OK => "OK",
         FAIL => "Steam reported a failure",
+        FILE_NOT_FOUND => "Steam has no such item",
         INVALID_PASSWORD => "Incorrect account name or password",
         LOGGED_IN_ELSEWHERE => "Logged in from another location",
         SERVICE_UNAVAILABLE => "Steam is temporarily unavailable",

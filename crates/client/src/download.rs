@@ -149,6 +149,9 @@ pub async fn content_servers(conn: &Connection, cell_id: u32) -> Result<Vec<depo
 pub(crate) enum DepotKeyError {
     #[error("your license doesn't include depot {0}")]
     Excluded(u32),
+    /// Steam lists the depot but has no decryption key for it (result 9).
+    #[error("Steam has no download key for depot {0}")]
+    Unavailable(u32),
     #[error("{0}")]
     Failed(String),
 }
@@ -170,6 +173,9 @@ fn classify_depot_key(r: CMsgClientGetDepotDecryptionKeyResponse, depot: u32) ->
         // For content this means the license doesn't include this depot
         // (optional content, another region's files, a DLC you don't own).
         return Err(DepotKeyError::Excluded(depot));
+    }
+    if r.eresult() == eresult::FILE_NOT_FOUND {
+        return Err(DepotKeyError::Unavailable(depot));
     }
     if r.eresult() != eresult::OK {
         return Err(DepotKeyError::Failed(eresult::describe(r.eresult(), &format!("depot {depot}"))));
@@ -322,9 +328,15 @@ pub async fn run(
         let key = match key {
             Ok(k) => k,
             Err(DepotKeyError::Failed(e)) => return Err(e),
-            Err(e @ DepotKeyError::Excluded(_)) => {
-                // Usually a depot this account doesn't own (optional content);
-                // Steam's client skips these too. Shown on the Downloads page.
+            // The game's own content must have its key; without it the update can't be complete.
+            Err(DepotKeyError::Unavailable(id)) if d.dlc_app.is_none() => {
+                return Err(eresult::describe(eresult::FILE_NOT_FOUND, &format!("depot {id}")));
+            }
+            Err(e @ (DepotKeyError::Excluded(_) | DepotKeyError::Unavailable(_))) => {
+                // Usually a depot this account doesn't own, or an optional DLC
+                // depot Steam hasn't published a key for yet (Marvel Rivals'
+                // PGO DLC lists one); the rest of the game still updates.
+                // Shown on the Downloads page.
                 tracing::info!("skipping depot {}: {e}", d.id);
                 if let Ok(mut n) = progress.notes.lock() {
                     n.push(e.to_string());
@@ -659,6 +671,7 @@ mod tests {
             assert!(matches!(classify_depot_key(response, 42), Err(DepotKeyError::Failed(_))));
         }
         assert!(matches!(classify_depot_key(reply(Some(eresult::ACCESS_DENIED), 0), 1), Err(DepotKeyError::Failed(_))));
+        assert!(matches!(classify_depot_key(reply(Some(eresult::FILE_NOT_FOUND), 0), 42), Err(DepotKeyError::Unavailable(42))));
         assert!(classify_depot_key(reply(Some(eresult::OK), 32), 42).is_ok());
     }
 
