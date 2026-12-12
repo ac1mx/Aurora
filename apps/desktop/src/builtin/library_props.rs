@@ -501,6 +501,7 @@ impl Library {
         if let Some(g) = installed {
             let (build, _) = local::manage::installed_build(g);
             let latest = owned.and_then(|o| o.branches.iter().find(|b| b.name == branch)).map(|b| (b.build_id, b.updated));
+            let update = self.needs_update(ctx, g);
             w::panel(t).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 egui::Grid::new("upd-grid").num_columns(2).spacing(vec2(24.0, 6.0)).show(ui, |ui| {
@@ -517,17 +518,13 @@ impl Library {
                     ui.end_row();
                 });
                 ui.add_space(8.0);
-                match latest {
-                    Some((b, _)) if b != 0 && build != 0 && b != build => {
-                        ui.label(w::text(format!("{}  {}", icons::DOWNLOAD, t!("An update is available.")), 14.0, t.away));
-                        if w::button(ui, t, Some(icons::DOWNLOAD), t!("Update now"), w::Kind::Primary, w::Size::Sm).clicked() {
-                            self.queue_install(ctx, app, Some(g.library.clone()));
-                        }
+                if update {
+                    ui.label(w::text(format!("{}  {}", icons::DOWNLOAD, t!("An update is available.")), 14.0, t.away));
+                    if w::button(ui, t, Some(icons::DOWNLOAD), t!("Update now"), w::Kind::Primary, w::Size::Sm).clicked() {
+                        self.queue_install(ctx, app, Some(g.library.clone()));
                     }
-                    Some(_) => {
-                        ui.label(w::text(format!("{}  {}", icons::CHECK, t!("Up to date")), 14.0, t.play));
-                    }
-                    None => {}
+                } else if latest.is_some() {
+                    ui.label(w::text(format!("{}  {}", icons::CHECK, t!("Up to date")), 14.0, t.play));
                 }
             });
             ui.add_space(12.0);
