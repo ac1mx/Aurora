@@ -17,6 +17,8 @@ mod login;
 mod offline_ui;
 mod overlay;
 mod shell;
+#[cfg(windows)]
+mod shell_link;
 mod taskbar;
 mod theme_renderer;
 #[cfg(target_os = "linux")]

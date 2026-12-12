@@ -561,18 +561,58 @@ pub fn unregister() -> Result<(), String> {
     Ok(())
 }
 
-/// Put a shortcut to a game on the desktop (an internet shortcut to
-/// `steam://rungameid/<id>`, with the game's own icon).
-pub fn desktop_shortcut(app_id: u32, name: &str, icon: Option<PathBuf>) -> Result<PathBuf, String> {
-    let desktop = directories::UserDirs::new().and_then(|d| d.desktop_dir().map(|p| p.to_path_buf())).ok_or("No desktop folder found")?;
+/// The link a game's shortcut opens.
+fn game_link(app_id: u32) -> String {
+    format!("steam://rungameid/{app_id}")
+}
+
+fn desktop_folder() -> Option<PathBuf> {
+    directories::UserDirs::new().and_then(|d| d.desktop_dir().map(|p| p.to_path_buf()))
+}
+
+/// The shortcut's file name without its extension: the game's name with
+/// what Windows doesn't allow in a file name taken out.
+fn shortcut_stem(app_id: u32, name: &str) -> String {
     let safe: String = name
         .chars()
         .map(|c| if c.is_control() || r#"\/:*?"<>|"#.contains(c) { ' ' } else { c })
         .collect();
     let trimmed = safe.trim().trim_matches('.');
-    let file_stem = if trimmed.is_empty() { format!("app-{app_id}") } else { trimmed.to_string() };
-    let path = desktop.join(format!("{file_stem}.url"));
-    let mut text = format!("[InternetShortcut]\r\nURL=steam://rungameid/{app_id}\r\n");
+    if trimmed.is_empty() { format!("app-{app_id}") } else { trimmed.to_string() }
+}
+
+/// Put a shortcut to a game on the desktop, with the game's own icon.
+///
+/// On Windows it runs Aurora with the game's `steam://` link, so it opens in
+/// Aurora whichever app owns `steam://` at the time (the official client takes
+/// the link back every time it starts). Elsewhere it is an internet shortcut
+/// to the link.
+pub fn desktop_shortcut(app_id: u32, name: &str, icon: Option<PathBuf>) -> Result<PathBuf, String> {
+    let desktop = desktop_folder().ok_or("No desktop folder found")?;
+    create_shortcut_in(&desktop, app_id, name, icon)
+}
+
+#[cfg(windows)]
+fn create_shortcut_in(desktop: &Path, app_id: u32, name: &str, icon: Option<PathBuf>) -> Result<PathBuf, String> {
+    let stem = shortcut_stem(app_id, name);
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let path = desktop.join(format!("{stem}.lnk"));
+    let link = game_link(app_id);
+    let new = crate::shell_link::NewLink { target: &exe, arguments: &link, description: name, icon: icon.as_deref().unwrap_or(exe.as_path()) };
+    crate::shell_link::create(&path, &new)?;
+    // The internet shortcut earlier versions made for this game would only add
+    // a second icon, and it opens whichever app owns `steam://`.
+    let old = desktop.join(format!("{stem}.url"));
+    if std::fs::read_to_string(&old).is_ok_and(|t| shortcut_runs(&t, app_id)) {
+        crate::shell_link::remove(&old);
+    }
+    Ok(path)
+}
+
+#[cfg(not(windows))]
+fn create_shortcut_in(desktop: &Path, app_id: u32, name: &str, icon: Option<PathBuf>) -> Result<PathBuf, String> {
+    let path = desktop.join(format!("{}.url", shortcut_stem(app_id, name)));
+    let mut text = format!("[InternetShortcut]\r\nURL={}\r\n", game_link(app_id));
     if let Some(icon) = icon {
         let icon_str = icon.display().to_string();
         if !icon_str.chars().any(char::is_control) {
@@ -583,26 +623,33 @@ pub fn desktop_shortcut(app_id: u32, name: &str, icon: Option<PathBuf>) -> Resul
     Ok(path)
 }
 
-/// Delete desktop shortcuts that start this game (ours and Steam's both use
-/// `steam://rungameid/<id>`). Returns how many were removed.
+/// Delete desktop shortcuts that start this game: ours, and Steam's, which
+/// uses `steam://rungameid/<id>` too. Returns how many were removed.
 pub fn remove_desktop_shortcuts(app_id: u32) -> usize {
     let mut dirs = Vec::new();
-    if let Some(d) = directories::UserDirs::new().and_then(|d| d.desktop_dir().map(|p| p.to_path_buf())) {
+    if let Some(d) = desktop_folder() {
         dirs.push(d);
     }
     if let Some(public) = std::env::var_os("PUBLIC") {
         dirs.push(PathBuf::from(public).join("Desktop"));
     }
+    remove_shortcuts_in(&dirs, app_id)
+}
+
+fn remove_shortcuts_in(dirs: &[PathBuf], app_id: u32) -> usize {
     let mut removed = 0;
     for dir in dirs {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        let Ok(entries) = std::fs::read_dir(dir) else { continue };
         for e in entries.flatten() {
             let path = e.path();
-            if path.extension().and_then(|x| x.to_str()).is_none_or(|x| !x.eq_ignore_ascii_case("url")) {
-                continue;
-            }
-            let Ok(text) = std::fs::read_to_string(&path) else { continue };
-            if shortcut_runs(&text, app_id) && std::fs::remove_file(&path).is_ok() {
+            let ext = path.extension().and_then(|x| x.to_str()).map(str::to_ascii_lowercase);
+            let runs = match ext.as_deref() {
+                Some("url") => std::fs::read_to_string(&path).is_ok_and(|t| shortcut_runs(&t, app_id)),
+                #[cfg(windows)]
+                Some("lnk") => aurora_shortcut_runs(&path, app_id),
+                _ => false,
+            };
+            if runs && delete_shortcut(&path) {
                 removed += 1;
             }
         }
@@ -610,15 +657,33 @@ pub fn remove_desktop_shortcuts(app_id: u32) -> usize {
     removed
 }
 
+#[cfg(windows)]
+fn delete_shortcut(path: &Path) -> bool {
+    crate::shell_link::remove(path)
+}
+
+#[cfg(not(windows))]
+fn delete_shortcut(path: &Path) -> bool {
+    std::fs::remove_file(path).is_ok()
+}
+
+/// Whether a .lnk runs Aurora with exactly this game's link.
+#[cfg(windows)]
+fn aurora_shortcut_runs(path: &Path, app_id: u32) -> bool {
+    let Some(link) = crate::shell_link::read(path) else { return false };
+    let ours = std::env::current_exe().ok();
+    let same_app = matches!((link.target.file_name(), ours.as_ref().and_then(|e| e.file_name())), (Some(a), Some(b)) if a.eq_ignore_ascii_case(b));
+    same_app && is_game_link(link.arguments.trim().trim_matches('"'), app_id)
+}
+
+fn is_game_link(link: &str, app_id: u32) -> bool {
+    let link = link.trim().trim_end_matches('/');
+    link == game_link(app_id) || link == format!("steam://run/{app_id}")
+}
+
 /// Whether a .url file's target is exactly this game.
 fn shortcut_runs(text: &str, app_id: u32) -> bool {
-    text.lines().any(|l| {
-        let l = l.trim();
-        l.strip_prefix("URL=").is_some_and(|u| {
-            let u = u.trim().trim_end_matches('/');
-            u == format!("steam://rungameid/{app_id}") || u == format!("steam://run/{app_id}")
-        })
-    })
+    text.lines().any(|l| l.trim().strip_prefix("URL=").is_some_and(|u| is_game_link(u, app_id)))
 }
 
 #[cfg(test)]
@@ -790,6 +855,33 @@ mod tests {
         }
         assert_eq!(game_icon(None, &dir, "Marvel Rivals"), Some(dir.join("MarvelRivals_Launcher.exe")));
         assert_eq!(game_icon(None, &dir, "Other Game"), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn desktop_shortcut_runs_aurora_with_the_game_link_and_replaces_the_old_url_one() {
+        let dir = std::env::temp_dir().join(format!("sir-shortcut-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Marvel Rivals.url"), "[InternetShortcut]\r\nURL=steam://rungameid/2767030\r\n").unwrap();
+        std::fs::write(dir.join("Dota 2.url"), "[InternetShortcut]\r\nURL=steam://rungameid/570\r\n").unwrap();
+
+        let path = create_shortcut_in(&dir, 2767030, "Marvel Rivals", None).unwrap();
+        assert_eq!(path, dir.join("Marvel Rivals.lnk"));
+        let link = crate::shell_link::read(&path).expect("Windows reads the shortcut back");
+        assert_eq!(link.arguments, "steam://rungameid/2767030");
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(link.target.to_string_lossy().to_lowercase(), exe.to_string_lossy().to_lowercase());
+        assert!(!dir.join("Marvel Rivals.url").exists(), "the old internet shortcut for this game is replaced");
+        assert!(dir.join("Dota 2.url").exists(), "another game's shortcut stays");
+
+        // Adding it again replaces it; uninstalling removes it and only it.
+        create_shortcut_in(&dir, 2767030, "Marvel Rivals", None).unwrap();
+        assert_eq!(remove_shortcuts_in(&[dir.clone()], 570), 1);
+        assert!(path.exists() && !dir.join("Dota 2.url").exists());
+        assert_eq!(remove_shortcuts_in(&[dir.clone()], 2767030), 1);
+        assert!(!path.exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
