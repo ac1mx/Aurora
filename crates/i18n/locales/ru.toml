@@ -610,7 +610,7 @@
 
 # --- Links ---
 "Open steam:// links with Aurora" = "Открывать ссылки steam:// в Aurora"
-"Store buttons, desktop shortcuts and links like steam://rungameid/570 will open here. Turning it off gives them back to the official Steam client." = "Кнопки магазина, ярлыки и ссылки вида steam://rungameid/570 будут открываться здесь. Если выключить, они вернутся официальному клиенту Steam."
+"Store buttons and links like steam://rungameid/570 will open here. Turning it off gives them back to the official Steam client." = "Кнопки магазина и ссылки вида steam://rungameid/570 будут открываться здесь. Если выключить, они вернутся официальному клиенту Steam."
 "steam:// links now open in Aurora" = "Ссылки steam:// теперь открываются в Aurora"
 "steam:// links handed back" = "Ссылки steam:// возвращены Steam"
 

@@ -186,6 +186,7 @@ pub fn uninstall(dir: &Path, data: bool, p: &Shared) -> Result<(), String> {
         g.file = i18n::tr_dyn("Removing shortcuts…");
     });
     let _ = remove_shortcuts();
+    remove_game_shortcuts(dir);
     restore_steam_links(dir);
     let _ = reg(&["delete", UNINSTALL_KEY, "/f"]);
     let _ = reg(&["delete", OLD_UNINSTALL_KEY, "/f"]);
@@ -517,6 +518,40 @@ fn remove_shortcuts() -> Result<(), String> {
     Ok(())
 }
 
+/// On uninstall, take the desktop shortcuts Aurora made for games (this
+/// install's `aurora.exe` with a `steam://` link) off the desktop, so they
+/// aren't left pointing at nothing.
+fn remove_game_shortcuts(dir: &Path) {
+    #[cfg(windows)]
+    if let Ok(desktop) = desktop_dir() {
+        remove_game_shortcuts_in(&desktop, &dir.join(APP_EXE));
+        win_shell::notify_dir(&desktop);
+    }
+    #[cfg(not(windows))]
+    let _ = dir;
+}
+
+#[cfg(windows)]
+fn remove_game_shortcuts_in(desktop: &Path, exe: &Path) {
+    let same_path = |a: &Path, b: &Path| {
+        let norm = |p: &Path| p.to_string_lossy().trim_start_matches(r"\\?\").replace('/', "\\").to_lowercase();
+        norm(a) == norm(b)
+    };
+    let Ok(entries) = std::fs::read_dir(desktop) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")) {
+            continue;
+        }
+        if let Some((target, arguments)) = win_shell::read_shortcut(&path)
+            && same_path(&target, exe)
+            && arguments.trim().starts_with("steam://")
+        {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
 /// Move an install from before the rename over to Aurora's names: the old
 /// program file, its "Apps & features" entry, shortcuts (kept where they
 /// were, under the new name) and `steam://` links pointing at steam-rs.exe.
@@ -807,15 +842,15 @@ mod win_shell {
         query_interface: unsafe extern "system" fn(*mut IShellLinkW, *const GUID, *mut *mut c_void) -> HRESULT,
         add_ref: unsafe extern "system" fn(*mut IShellLinkW) -> u32,
         release: unsafe extern "system" fn(*mut IShellLinkW) -> u32,
-        get_path: *const c_void,
+        get_path: unsafe extern "system" fn(*mut IShellLinkW, PWSTR, i32, *mut c_void, u32) -> HRESULT,
         get_id_list: *const c_void,
         set_id_list: *const c_void,
         get_description: *const c_void,
         set_description: unsafe extern "system" fn(*mut IShellLinkW, PCWSTR) -> HRESULT,
         get_working_directory: *const c_void,
         set_working_directory: unsafe extern "system" fn(*mut IShellLinkW, PCWSTR) -> HRESULT,
-        get_arguments: *const c_void,
-        set_arguments: *const c_void,
+        get_arguments: unsafe extern "system" fn(*mut IShellLinkW, PWSTR, i32) -> HRESULT,
+        set_arguments: unsafe extern "system" fn(*mut IShellLinkW, PCWSTR) -> HRESULT,
         get_hotkey: *const c_void,
         set_hotkey: *const c_void,
         get_show_cmd: *const c_void,
@@ -839,7 +874,7 @@ mod win_shell {
         release: unsafe extern "system" fn(*mut IPersistFile) -> u32,
         get_class_id: *const c_void,
         is_dirty: *const c_void,
-        load: *const c_void,
+        load: unsafe extern "system" fn(*mut IPersistFile, PCWSTR, u32) -> HRESULT,
         save: unsafe extern "system" fn(*mut IPersistFile, PCWSTR, i32) -> HRESULT,
         save_completed: *const c_void,
         get_cur_file: *const c_void,
@@ -881,6 +916,10 @@ mod win_shell {
     }
 
     pub fn create_shortcut(link: &Path, target: &Path) -> Result<(), String> {
+        create_shortcut_with_args(link, target, "")
+    }
+
+    pub fn create_shortcut_with_args(link: &Path, target: &Path, arguments: &str) -> Result<(), String> {
         let hr = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
         let _com = if hr == S_OK || hr == S_FALSE {
             ComInit(true)
@@ -908,6 +947,10 @@ mod win_shell {
             check("IShellLinkW::SetWorkingDirectory", (vtbl.set_working_directory)(sl.0, dir_w.as_ptr()))?;
             check("IShellLinkW::SetIconLocation", (vtbl.set_icon_location)(sl.0, target_w.as_ptr(), 0))?;
             check("IShellLinkW::SetDescription", (vtbl.set_description)(sl.0, desc_w.as_ptr()))?;
+            if !arguments.is_empty() {
+                let args_w = wide_str(arguments);
+                check("IShellLinkW::SetArguments", (vtbl.set_arguments)(sl.0, args_w.as_ptr()))?;
+            }
 
             let mut pf_raw: *mut c_void = std::ptr::null_mut();
             check("QueryInterface(IPersistFile)", (vtbl.query_interface)(sl.0, &IID_IPERSIST_FILE, &mut pf_raw))?;
@@ -916,6 +959,42 @@ mod win_shell {
             check("IPersistFile::Save", (pf_vtbl.save)(pf.0, link_w.as_ptr(), 1))?;
         }
         Ok(())
+    }
+
+    /// A shortcut's target and arguments, if Windows can read it.
+    pub fn read_shortcut(link: &Path) -> Option<(PathBuf, String)> {
+        let hr = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+        let _com = if hr == S_OK || hr == S_FALSE {
+            ComInit(true)
+        } else if hr == RPC_E_CHANGED_MODE {
+            ComInit(false)
+        } else {
+            return None;
+        };
+
+        let mut sl_raw: *mut c_void = std::ptr::null_mut();
+        check(
+            "CoCreateInstance(CLSID_ShellLink)",
+            unsafe { CoCreateInstance(&CLSID_SHELL_LINK, std::ptr::null_mut(), CLSCTX_INPROC_SERVER, &IID_ISHELL_LINK_W, &mut sl_raw) },
+        )
+        .ok()?;
+        let sl = ShellLinkGuard(sl_raw.cast());
+
+        let link_w = wide_os(link.as_os_str());
+        let mut target = [0u16; 520];
+        let mut arguments = [0u16; 2048];
+        unsafe {
+            let vtbl = &*(*sl.0).vtbl;
+            let mut pf_raw: *mut c_void = std::ptr::null_mut();
+            check("QueryInterface(IPersistFile)", (vtbl.query_interface)(sl.0, &IID_IPERSIST_FILE, &mut pf_raw)).ok()?;
+            let pf = PersistFileGuard(pf_raw.cast());
+            // STGM_READ = 0, SLGP_RAWPATH = 4.
+            check("IPersistFile::Load", ((*(*pf.0).vtbl).load)(pf.0, link_w.as_ptr(), 0)).ok()?;
+            check("IShellLinkW::GetPath", (vtbl.get_path)(sl.0, target.as_mut_ptr(), target.len() as i32, std::ptr::null_mut(), 4)).ok()?;
+            check("IShellLinkW::GetArguments", (vtbl.get_arguments)(sl.0, arguments.as_mut_ptr(), arguments.len() as i32)).ok()?;
+        }
+        let text = |buf: &[u16]| String::from_utf16_lossy(&buf[..buf.iter().position(|&c| c == 0).unwrap_or(buf.len())]);
+        Some((PathBuf::from(text(&target)), text(&arguments)))
     }
 }
 
@@ -936,6 +1015,32 @@ mod tests {
         });
         assert!(result.unwrap_err().contains("restore failed"));
         assert_eq!(std::fs::read(exe.with_extension("probe")).unwrap(), b"working");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn uninstall_removes_only_the_game_shortcuts_that_run_this_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("Aurora").join(APP_EXE);
+        let other_exe = dir.path().join("Other").join("other.exe");
+        let desktop = dir.path().join("Desktop");
+        std::fs::create_dir_all(&desktop).unwrap();
+        let link = |name: &str, target: &Path, args: &str| {
+            let path = desktop.join(name);
+            win_shell::create_shortcut_with_args(&path, target, args).unwrap();
+            path
+        };
+        let game = link("Marvel Rivals.lnk", &exe, "steam://rungameid/2767030");
+        let aurora = link("Aurora.lnk", &exe, "");
+        let other_app = link("Other.lnk", &other_exe, "steam://rungameid/570");
+        std::fs::write(desktop.join("Dota 2.url"), "[InternetShortcut]\r\nURL=steam://rungameid/570\r\n").unwrap();
+
+        let (target, args) = win_shell::read_shortcut(&game).expect("Windows reads the shortcut back");
+        assert_eq!((target, args.as_str()), (exe.clone(), "steam://rungameid/2767030"));
+
+        remove_game_shortcuts_in(&desktop, &exe);
+        assert!(!game.exists());
+        assert!(aurora.exists() && other_app.exists() && desktop.join("Dota 2.url").exists());
     }
 
     #[test]

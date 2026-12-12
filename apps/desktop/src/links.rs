@@ -584,8 +584,8 @@ fn shortcut_stem(app_id: u32, name: &str) -> String {
 /// Put a shortcut to a game on the desktop, with the game's own icon.
 ///
 /// On Windows it runs Aurora with the game's `steam://` link, so it opens in
-/// Aurora whichever app owns `steam://` at the time (the official client takes
-/// the link back every time it starts). Elsewhere it is an internet shortcut
+/// Aurora whichever app owns `steam://` at the time (the official client can
+/// take the link back when it starts). Elsewhere it is an internet shortcut
 /// to the link.
 pub fn desktop_shortcut(app_id: u32, name: &str, icon: Option<PathBuf>) -> Result<PathBuf, String> {
     let desktop = desktop_folder().ok_or("No desktop folder found")?;

@@ -558,7 +558,7 @@
 "Change" = "Cambiar"
 "Reset" = "Restablecer"
 "Open steam:// links with Aurora" = "Abrir los enlaces steam:// con Aurora"
-"Store buttons, desktop shortcuts and links like steam://rungameid/570 will open here. Turning it off gives them back to the official Steam client." = "Los botones de la tienda, los accesos directos y los enlaces como steam://rungameid/570 se abrirán aquí. Al desactivarlo vuelven al cliente oficial de Steam."
+"Store buttons and links like steam://rungameid/570 will open here. Turning it off gives them back to the official Steam client." = "Los botones de la tienda y los enlaces como steam://rungameid/570 se abrirán aquí. Al desactivarlo vuelven al cliente oficial de Steam."
 "steam:// links now open in Aurora" = "Los enlaces steam:// ahora se abren en Aurora"
 "steam:// links handed back" = "Enlaces steam:// devueltos a Steam"
 "Cart" = "Carro"
