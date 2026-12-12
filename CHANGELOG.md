@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.0-rc12](https://github.com/ac1mx/Aurora/compare/v1.0.0-rc11...v1.0.0-rc12) (2026-12-12)
+
+### Fixes
+
+* Desktop shortcuts for games now open the game in Aurora even after the official Steam client has taken `steam://` links back. Before, such a shortcut started the official client instead. Add the shortcut again from the game's menu to replace an older one.
+* Uninstalling Aurora also removes the desktop shortcuts it made for games, instead of leaving them pointing at nothing.
+
 ## [1.0.0-rc11](https://github.com/ac1mx/Aurora/compare/v1.0.0-rc10...v1.0.0-rc11) (2026-12-11)
 
 ### Fixes
