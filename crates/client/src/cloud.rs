@@ -134,11 +134,61 @@ impl Target {
         }
     }
 
+    fn effective_root_and_sub(&self, root: &str, sub: &str) -> Option<(PathBuf, String)> {
+        if self.prefix_user.is_none()
+            && let Some(ro) = self.config.as_ref().and_then(|c| {
+                c.root_overrides
+                    .iter()
+                    .find(|ro| override_matches_current_os(ro) && canonical_root(&ro.root).eq_ignore_ascii_case(&canonical_root(root)))
+            })
+        {
+            let base = self.root_dir(&ro.use_instead)?;
+            return Some((base, self.apply_override_path(ro, sub)));
+        }
+        let base = self.root_dir(root)?;
+        Some((base, rule_dir(sub)))
+    }
+
+    fn apply_override_path(&self, ro: &model::RootOverride, sub: &str) -> String {
+        let mut cur = rule_dir(sub);
+        for pt in &ro.path_transforms {
+            let find = rule_dir(&self.expand(&pt.find));
+            let replace = rule_dir(&self.expand(&pt.replace));
+            if find.is_empty() {
+                cur = if cur.is_empty() {
+                    replace
+                } else if replace.is_empty() {
+                    cur
+                } else {
+                    format!("{replace}/{cur}")
+                };
+                break;
+            }
+            if cur.eq_ignore_ascii_case(&find) {
+                cur = replace;
+                break;
+            }
+            if cur.len() > find.len()
+                && cur.is_char_boundary(find.len())
+                && cur[..find.len()].eq_ignore_ascii_case(&find)
+                && cur.as_bytes()[find.len()] == b'/'
+            {
+                let rest = &cur[find.len() + 1..];
+                cur = if replace.is_empty() { rest.to_string() } else { format!("{replace}/{rest}") };
+                break;
+            }
+        }
+        let add = rule_dir(&self.expand(&ro.add_path));
+        if !add.is_empty() {
+            cur = if cur.is_empty() { add } else { format!("{add}/{cur}") };
+        }
+        cur
+    }
+
     fn matches_save_rule(&self, raw_root: &str, after_root: &str, rule: &model::SaveRule) -> Option<(PathBuf, Vec<String>)> {
         if !canonical_root(raw_root).eq_ignore_ascii_case(&canonical_root(&rule.root)) {
             return None;
         }
-        let base = self.root_dir(&rule.root)?;
         safe_rel_segments(after_root)?;
         let segs = safe_rel_segments(&self.expand(after_root))?;
         let rule_sub = rule_dir(&self.expand(&rule.path));
@@ -157,8 +207,9 @@ impl Target {
         if !glob(&rule.pattern, file_name) {
             return None;
         }
-        let mut out_segs = rule_segs;
-        out_segs.extend_from_slice(&segs[out_segs.len()..]);
+        let (base, disk_sub) = self.effective_root_and_sub(&rule.root, &rule_sub)?;
+        let mut out_segs = if disk_sub.is_empty() { Vec::new() } else { safe_rel_segments(&disk_sub)? };
+        out_segs.extend_from_slice(&segs[rule_segs.len()..]);
         Some((base, out_segs))
     }
 
@@ -180,9 +231,9 @@ impl Target {
             }
         }
         for rule in self.config.iter().flat_map(|c| c.save_files.iter()) {
-            let Some(base) = self.root_dir(&rule.root) else { continue };
             let sub = self.expand(&rule_dir(&rule.path));
-            let dir = join(&base, &sub);
+            let Some((base, disk_sub)) = self.effective_root_and_sub(&rule.root, &sub) else { continue };
+            let dir = join(&base, &disk_sub);
             for file in walk(&dir, rule.recursive) {
                 let Some(fname) = file.file_name().and_then(|n| n.to_str()) else { continue };
                 if !glob(&rule.pattern, fname) {
@@ -199,6 +250,25 @@ impl Target {
             }
         }
         out
+    }
+}
+
+fn override_matches_current_os(ro: &model::RootOverride) -> bool {
+    let os = ro.os.trim().to_ascii_lowercase();
+    if os.is_empty() {
+        return true;
+    }
+    let same = if cfg!(target_os = "linux") {
+        os == "linux"
+    } else if cfg!(target_os = "macos") {
+        os == "macos" || os == "osx"
+    } else {
+        os == "windows"
+    };
+    match ro.os_compare.trim() {
+        "" | "=" => same,
+        "!=" => !same,
+        _ => false,
     }
 }
 
@@ -1278,6 +1348,7 @@ mod tests {
             quota: 1000,
             max_files: 10,
             save_files: vec![model::SaveRule { root: "GameInstall".into(), path: "saves".into(), pattern: "*.sav".into(), recursive: false }],
+            ..Default::default()
         };
         let t = Target { app_id: 10, steam_id: 76561197960265729, install_dir: PathBuf::from("C:/Games/X"), steam_root: Some(PathBuf::from("C:/Steam")), config: Some(cfg), cell_id: 0, prefix_user: None };
         assert_eq!(t.local_path("%GameInstall%saves/a.sav").unwrap(), PathBuf::from("C:/Games/X").join("saves").join("a.sav"));
@@ -1304,7 +1375,7 @@ mod tests {
         assert!(t_none.local_path("../escape.dat").is_none());
         assert!(t_none.local_path("").is_none());
 
-        let t_empty = base_target(Some(CloudConfig { quota: 1000, max_files: 10, save_files: vec![] }));
+        let t_empty = base_target(Some(CloudConfig { quota: 1000, max_files: 10, save_files: vec![], ..Default::default() }));
         assert!(t_empty.local_path("%GameInstall%saves/a.sav").is_none());
 
         // Configured rules: enforce canonical root, rule_dir prefix, recursive flag, and glob pattern.
@@ -1315,6 +1386,7 @@ mod tests {
                 model::SaveRule { root: "GameInstall".into(), path: "Saves/{Steam3AccountID}".into(), pattern: "*.sav".into(), recursive: false },
                 model::SaveRule { root: "GameInstall".into(), path: "Profiles".into(), pattern: "*.cfg".into(), recursive: true },
             ],
+            ..Default::default()
         };
         let t_ruled = base_target(Some(cfg));
         assert_eq!(
@@ -1361,6 +1433,54 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resolves_linux_root_overrides_for_native_games_only() {
+        let cfg = CloudConfig {
+            quota: 10_000_000,
+            max_files: 100,
+            save_files: vec![model::SaveRule {
+                root: "WinAppDataLocalLow".into(),
+                path: "Team Cherry/Hollow Knight".into(),
+                pattern: "*.dat".into(),
+                recursive: false,
+            }],
+            root_overrides: vec![model::RootOverride {
+                root: "WinAppDataLocalLow".into(),
+                os: "Linux".into(),
+                os_compare: "=".into(),
+                use_instead: "LinuxXdgConfigHome".into(),
+                add_path: String::new(),
+                path_transforms: vec![model::PathTransform {
+                    find: "Team Cherry/Hollow Knight".into(),
+                    replace: "unity3d/Team Cherry/Hollow Knight".into(),
+                }],
+            }],
+        };
+
+        let mut t = Target {
+            app_id: 367520,
+            steam_id: 76561197960265729,
+            install_dir: PathBuf::from("/tmp/hk"),
+            steam_root: Some(PathBuf::from("/tmp/steam")),
+            config: Some(cfg),
+            cell_id: 0,
+            prefix_user: None,
+        };
+        let xdg_cfg = directories::BaseDirs::new().unwrap().config_dir().to_path_buf();
+        assert_eq!(
+            t.local_path("%WinAppDataLocalLow%Team Cherry/Hollow Knight/user1.dat").unwrap(),
+            xdg_cfg.join("unity3d").join("Team Cherry").join("Hollow Knight").join("user1.dat")
+        );
+
+        // Proton games must ignore Linux rootoverrides and use the prefix Windows path.
+        t.prefix_user = Some(PathBuf::from("/tmp/pfx/drive_c/users/steamuser"));
+        assert_eq!(
+            t.local_path("%WinAppDataLocalLow%Team Cherry/Hollow Knight/user1.dat").unwrap(),
+            PathBuf::from("/tmp/pfx/drive_c/users/steamuser/AppData/LocalLow/Team Cherry/Hollow Knight/user1.dat")
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn rejects_intermediate_symlinks_under_save_root() {
@@ -1381,6 +1501,7 @@ mod tests {
                 quota: 1000,
                 max_files: 10,
                 save_files: vec![model::SaveRule { root: "GameInstall".into(), path: "saves".into(), pattern: "*.sav".into(), recursive: false }],
+                ..Default::default()
             }),
             cell_id: 0,
             prefix_user: None,

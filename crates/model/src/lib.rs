@@ -145,6 +145,9 @@ pub struct CloudConfig {
     pub max_files: u32,
     /// Auto-Cloud: folders the game saves into by itself.
     pub save_files: Vec<SaveRule>,
+    /// OS-specific root/path remappings (`ufs/rootoverrides`).
+    #[serde(default)]
+    pub root_overrides: Vec<RootOverride>,
 }
 
 /// One Auto-Cloud rule: files matching `pattern` under `root`/`path`.
@@ -155,6 +158,27 @@ pub struct SaveRule {
     pub path: String,
     pub pattern: String,
     pub recursive: bool,
+}
+
+/// OS-specific override for a Steam Cloud root (`ufs/rootoverrides`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RootOverride {
+    pub root: String,
+    pub os: String,
+    #[serde(default)]
+    pub os_compare: String,
+    pub use_instead: String,
+    #[serde(default)]
+    pub add_path: String,
+    #[serde(default)]
+    pub path_transforms: Vec<PathTransform>,
+}
+
+/// Prefix replacement inside a `RootOverride` (`pathtransforms`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PathTransform {
+    pub find: String,
+    pub replace: String,
 }
 
 /// What a Steam Cloud sync did, or found.
