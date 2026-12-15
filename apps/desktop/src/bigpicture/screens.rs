@@ -1399,7 +1399,8 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     match with_store(f.app, f.actions, |store, cx| store.big_picture_access(cx, id)).flatten() {
         Some(Ok(true)) => {}
         Some(Ok(false)) => {
-            if empty(bp, ui, f, top, icons::WARNING, t!("Mature content"), t!("This game contains content you chose to hide in your store preferences."), Some((icons::STORE, t!("View page")))) == Some(true) {
+            let reason = with_store(f.app, f.actions, |store, _| store.gate_reason(id)).unwrap_or_default();
+            if empty(bp, ui, f, top, icons::WARNING, t!("Hidden by your store preferences"), &reason, Some((icons::STORE, t!("View page")))) == Some(true) {
                 with_store(f.app, f.actions, |store, _| store.allow_big_picture_page(id));
             }
             return 500.0 * s;

@@ -167,8 +167,8 @@ struct AiFlagged {
     /// Unix seconds of the last successful download (0 = never).
     fetched_at: u64,
     busy: bool,
-    /// Last failure, kept until the next attempt succeeds.
-    error: Option<String>,
+    /// The last attempt failed (details are in the log).
+    failed: bool,
     last_try: Option<std::time::Instant>,
 }
 
@@ -299,7 +299,7 @@ impl Store {
         self.touch(id);
         if !self.browse.contains_key(&id) {
             let api = self.api.clone();
-            let slot = self.fetch(async move { api.browse(&[id]).await.map(|mut v| Arc::new(v.pop().unwrap_or_default())) });
+            let slot = self.fetch(async move { api.browse(&[id], false).await.map(|mut v| Arc::new(v.pop().unwrap_or_default())) });
             self.browse.insert(id, slot);
         }
         match &*self.browse[&id].lock().unwrap() {
@@ -396,6 +396,7 @@ impl Store {
             self.tv_search = None;
             self.tags = None;
             self.ratings.lock().unwrap().clear();
+            self.ai_notes.lock().unwrap().clear();
         }
         true
     }
@@ -403,8 +404,15 @@ impl Store {
     /// `Some(true)` = fine to show, `Some(false)` = filtered out by the
     /// user's content preferences, `None` = not known yet (show a placeholder).
     fn safe(&mut self, id: AppId) -> Option<bool> {
-        if self.hidden.contains(&AI_FLAGGED) && self.ai_flagged.lock().unwrap().ids.contains(&id) {
-            return Some(false);
+        if self.hidden.contains(&AI_FLAGGED) {
+            let f = self.ai_flagged.lock().unwrap();
+            if f.ids.contains(&id) {
+                return Some(false);
+            }
+            // First download still running: nothing is known yet.
+            if f.fetched_at == 0 && f.busy {
+                return None;
+            }
         }
         if let Some(ids) = self.ratings.lock().unwrap().get(&id) {
             return Some(!ids.iter().any(|d| self.hidden.contains(d)));
@@ -428,7 +436,7 @@ impl Store {
         }
         {
             let mut f = self.ai_flagged.lock().unwrap();
-            let fresh = unix_now().saturating_sub(f.fetched_at) < AI_FLAGGED_MAX_AGE;
+            let fresh = unix_now().abs_diff(f.fetched_at) < AI_FLAGGED_MAX_AGE;
             let backoff = f.last_try.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3600));
             if f.busy || fresh || backoff {
                 return;
@@ -439,23 +447,25 @@ impl Store {
         let (api, out, ctx) = (self.api.clone(), self.ai_flagged.clone(), self.egui.clone());
         self.rt.spawn(async move {
             let r = api.ai_flagged().await;
-            let mut f = out.lock().unwrap();
-            f.busy = false;
-            match r {
-                // An empty answer means the curator pages changed shape: keep the old list.
-                Ok(ids) if ids.is_empty() => {
-                    tracing::warn!("AI Check curator list came back empty; keeping {} cached ids", f.ids.len());
-                    f.error = Some("the curator pages returned no reviews".into());
-                }
-                Ok(ids) => {
-                    tracing::info!("AI Check curator list: {} flagged games", ids.len());
-                    f.ids = ids;
-                    f.fetched_at = unix_now();
-                    f.error = None;
-                }
-                Err(e) => {
-                    tracing::warn!("AI Check curator list: {e}");
-                    f.error = Some(e.to_string());
+            {
+                let mut f = out.lock().unwrap();
+                f.busy = false;
+                match r {
+                    // An empty answer means the curator pages changed shape: keep the old list.
+                    Ok(ids) if ids.is_empty() => {
+                        tracing::warn!("AI Check list came back empty; keeping {} cached ids", f.ids.len());
+                        f.failed = true;
+                    }
+                    Ok(ids) => {
+                        tracing::info!("AI Check list: {} flagged games", ids.len());
+                        f.ids = ids;
+                        f.fetched_at = unix_now();
+                        f.failed = false;
+                    }
+                    Err(e) => {
+                        tracing::warn!("AI Check list: {e}");
+                        f.failed = true;
+                    }
                 }
             }
             ctx.request_repaint();
@@ -470,9 +480,10 @@ impl Store {
         }
         *self.ratings_busy.lock().unwrap() = true;
         let ids: Vec<AppId> = self.ratings_pending.drain(..).take(100).collect();
+        let ai = self.hidden.contains(&AI_DISCLOSED);
         let (api, out, notes, busy, ctx) = (self.api.clone(), self.ratings.clone(), self.ai_notes.clone(), self.ratings_busy.clone(), self.egui.clone());
         self.rt.spawn(async move {
-            match api.browse(&ids).await {
+            match api.browse(&ids, ai).await {
                 Ok(items) => {
                     let mut m = out.lock().unwrap();
                     let mut n = notes.lock().unwrap();
@@ -480,10 +491,12 @@ impl Store {
                         m.insert(*id, Vec::new());
                     }
                     for i in items {
+                        let mut d = i.content_descriptors;
                         if let Some(text) = i.ai_notes {
+                            d.push(AI_DISCLOSED);
                             n.insert(i.app_id, text);
                         }
-                        m.insert(i.app_id, i.content_descriptors);
+                        m.insert(i.app_id, d);
                     }
                 }
                 Err(e) => tracing::warn!("content ratings: {e}"),
@@ -567,8 +580,7 @@ impl Store {
             } else {
                 self.demo_wish_removed.remove(&id);
                 if !self.demo_wish_added.iter().any(|(x, _)| *x == id) {
-                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-                    self.demo_wish_added.push((id, now));
+                    self.demo_wish_added.push((id, unix_now()));
                 }
             }
             self.wish.pending = None;
@@ -667,8 +679,8 @@ impl Store {
         self.details(id)
     }
 
-    /// `Some(true)` = fine to show, `Some(false)` = hidden by the mature
-    /// content settings, `None` = not known yet.
+    /// `Some(true)` = fine to show, `Some(false)` = hidden by the user's
+    /// content preferences, `None` = not known yet.
     pub(crate) fn shown(&mut self, id: AppId) -> Option<bool> {
         let r = self.safe(id);
         self.flush_ratings();
@@ -829,7 +841,11 @@ impl Extension for Store {
             });
             ui.add_space(4.0);
             match self.view.clone() {
-                View::App(id) if !self.allowed.contains(&id) && self.details_mature(id) => self.mature_gate(ui, &t, id),
+                View::App(id) if !self.allowed.contains(&id) => match self.gated(id) {
+                    Some(true) => self.mature_gate(ui, &t, id),
+                    Some(false) => self.app_page(ui, &t, ctx, id),
+                    None => w::loading(ui, &t, t!("Loading game…")),
+                },
                 View::App(id) => self.app_page(ui, &t, ctx, id),
                 View::Discovery(pos) => self.discovery_page(ui, &t, ctx, pos),
                 view => {
@@ -882,30 +898,42 @@ impl Extension for Store {
         }
         ui.add_space(14.0);
         ui.label(w::text_semibold(t!("AI-generated content"), 15.0, t.text));
-        ui.add(egui::Label::new(w::text(t!("Hide games made with generative AI from store lists, search and suggestions. Opening one asks first."), 12.5, t.text_dim)).wrap());
+        ui.add(egui::Label::new(w::text(t!("Choose whether the store shows games that use generative AI. Hidden games don't appear in lists, and opening one asks first."), 12.5, t.text_dim)).wrap());
         ui.add_space(8.0);
         for (id, label) in AI_DESCRIPTORS {
-            let mut hide = self.hidden.contains(id);
-            if w::check(ui, &t, &mut hide, w::text(i18n::tr_dyn(label), 14.0, t.text)).changed() {
-                if hide {
-                    self.hidden.insert(*id);
-                } else {
+            let mut show = !self.hidden.contains(id);
+            if w::check(ui, &t, &mut show, w::text(i18n::tr_dyn(label), 14.0, t.text)).changed() {
+                if show {
                     self.hidden.remove(id);
+                } else {
+                    self.hidden.insert(*id);
+                    if *id == AI_DISCLOSED {
+                        // Cached verdicts were fetched without the AI disclosure.
+                        self.ratings.lock().unwrap().clear();
+                        self.ai_notes.lock().unwrap().clear();
+                    }
                 }
             }
         }
-        if self.hidden.contains(&AI_FLAGGED) {
-            let f = self.ai_flagged.lock().unwrap();
-            let status = match (&f.error, f.fetched_at, f.busy) {
-                (_, _, true) => t!("Downloading the curator list…").to_string(),
-                (Some(e), 0, _) => t!("Couldn't download the curator list: {e}", e = e),
-                (Some(e), _, _) => t!("{n} games flagged (update failed: {e})", n = f.ids.len(), e = e),
-                (None, 0, _) => t!("The curator list downloads in the background.").to_string(),
-                (None, at, _) if unix_now().saturating_sub(at) < 86400 => t!("{n} games flagged, updated today", n = f.ids.len()),
-                (None, at, _) => t!("{n} games flagged, updated {days} day(s) ago", n = f.ids.len(), days = unix_now().saturating_sub(at) / 86400),
-            };
-            ui.label(w::text(status, 12.0, t.text_faint));
-        }
+        self.refresh_ai_flagged();
+        ui.horizontal(|ui| {
+            if self.hidden.contains(&AI_FLAGGED) {
+                let f = self.ai_flagged.lock().unwrap();
+                let days = unix_now().abs_diff(f.fetched_at) / 86400;
+                let status = match (f.busy, f.fetched_at, f.failed) {
+                    (true, _, _) => t!("Downloading the AI Check list…").to_string(),
+                    (false, 0, true) => t!("Couldn't download the AI Check list. Trying again in an hour.").to_string(),
+                    (false, 0, false) => t!("The AI Check list downloads in the background.").to_string(),
+                    (false, _, true) => t!("{n} games flagged · update failed, trying again in an hour", n = f.ids.len()),
+                    (false, _, false) if days == 0 => t!("{n} games flagged · list updated today", n = f.ids.len()),
+                    (false, _, false) => t!("{n} games flagged · list updated {days} day(s) ago", n = f.ids.len(), days = days),
+                };
+                ui.label(w::text(status, 12.0, t.text_faint));
+            }
+            if ui.link(w::text(t!("About AI Check"), 12.0, t.accent)).clicked() {
+                crate::links::open_http("https://store.steampowered.com/curator/45255963/");
+            }
+        });
         ui.add_space(14.0);
         ui.label(w::text_semibold(t!("Price history"), 15.0, t.text));
         ui.add(egui::Label::new(w::text(t!("Paste a free IsThereAnyDeal API key to see each game's price history and all-time low on its store page. Get one at isthereanydeal.com/apps/my."), 12.5, t.text_dim)).wrap());
@@ -1384,9 +1412,12 @@ impl Store {
             Some(Err(e)) => w::empty(ui, t, icons::WARNING, t!("Search failed"), &e),
             Some(Ok(v)) if v.is_empty() => w::empty(ui, t, icons::SEARCH, t!("No results"), t!("Try a different name.")),
             Some(Ok(v)) => {
+                let total = v.len();
                 let v: Vec<_> = v.iter().filter(|i| self.safe(i.app_id) == Some(true)).collect();
                 if v.is_empty() && !self.ratings_pending.is_empty() {
                     w::loading(ui, t, t!("Searching…"));
+                } else if v.is_empty() {
+                    w::empty(ui, t, icons::SEARCH, t!("No results"), &t!("{n} results hidden by your store preferences.", n = total));
                 }
                 for item in &v {
                     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 84.0), Sense::click());
@@ -2096,8 +2127,8 @@ fn feature_icon(name: &str) -> &'static str {
 }
 
 const AI_DESCRIPTORS: &[(u32, &str)] = &[
-    (AI_DISCLOSED, "Hide games whose developer discloses generative AI (Steam's AI Generated Content Disclosure)"),
-    (AI_FLAGGED, "Hide games the AI Check curators flag for undisclosed AI"),
+    (AI_DISCLOSED, "Games with an AI disclosure on their store page"),
+    (AI_FLAGGED, "Games flagged by AI Check for undisclosed AI"),
 ];
 
 const DESCRIPTORS: &[(u32, &str)] = &[
@@ -2109,16 +2140,31 @@ const DESCRIPTORS: &[(u32, &str)] = &[
 ];
 
 impl Store {
-    /// True if the app's page should be gated by the user's content settings.
-    fn details_mature(&mut self, id: AppId) -> bool {
+    /// `Some(true)` if the app's page should be gated by the user's content
+    /// preferences, `None` while that isn't known yet.
+    pub(super) fn gated(&mut self, id: AppId) -> Option<bool> {
         match self.safe(id) {
-            Some(ok) => !ok,
+            Some(ok) => Some(!ok),
+            // The details call has no AI disclosure: wait for the browse batch.
+            None if self.ai_filter_on() => None,
             // Until we know, use the details call if it has already answered.
-            None => self.details(id).is_some_and(|d| d.content_descriptors.iter().any(|x| self.hidden.contains(x))),
+            None => Some(self.details(id).is_some_and(|d| d.content_descriptors.iter().any(|x| self.hidden.contains(x)))),
         }
     }
 
-    /// Steam-style mature content notice instead of the page.
+    /// One line saying why a gated page is hidden (desktop and Big Picture).
+    pub(crate) fn gate_reason(&mut self, id: AppId) -> String {
+        if self.hidden.contains(&AI_FLAGGED) && self.ai_flagged.lock().unwrap().ids.contains(&id) {
+            return t!("AI Check flags this game for AI content its store page doesn't disclose.").to_string();
+        }
+        let mature = self.ratings.lock().unwrap().get(&id).is_some_and(|d| d.iter().any(|x| *x != AI_DISCLOSED && self.hidden.contains(x)));
+        if !mature && self.hidden.contains(&AI_DISCLOSED) && self.ai_notes.lock().unwrap().contains_key(&id) {
+            return t!("This game's store page discloses generative AI, which you chose to hide.").to_string();
+        }
+        t!("This game contains content you chose to hide in your store preferences.").to_string()
+    }
+
+    /// Steam-style content notice instead of the page.
     fn mature_gate(&mut self, ui: &mut Ui, t: &Theme, id: AppId) {
         let name = self.details(id).map(|d| d.name.clone()).unwrap_or_default();
         let notes = self.details(id).and_then(|d| d.content_notes.clone());
@@ -2129,7 +2175,8 @@ impl Store {
                 ui.label(w::text(icons::WARNING, 30.0, t.away));
                 ui.label(w::text_bold(&name, 22.0, t.text));
                 ui.add_space(4.0);
-                ui.add(egui::Label::new(w::text(t!("This game contains content you chose to hide in your store preferences."), 14.0, t.text_dim)).wrap());
+                let reason = self.gate_reason(id);
+                ui.add(egui::Label::new(w::text(reason, 14.0, t.text_dim)).wrap());
                 if let Some(n) = notes {
                     ui.add_space(6.0);
                     ui.add(egui::Label::new(w::text(t!("Developer's description: {notes}", notes = n), 12.5, t.text_faint)).wrap());
@@ -2137,10 +2184,6 @@ impl Store {
                 if self.hidden.contains(&AI_DISCLOSED) && let Some(n) = self.ai_notes.lock().unwrap().get(&id).cloned() {
                     ui.add_space(6.0);
                     ui.add(egui::Label::new(w::text(t!("Developer's AI disclosure: {notes}", notes = n), 12.5, t.text_faint)).wrap());
-                }
-                if self.hidden.contains(&AI_FLAGGED) && self.ai_flagged.lock().unwrap().ids.contains(&id) {
-                    ui.add_space(6.0);
-                    ui.add(egui::Label::new(w::text(t!("Flagged by the AI Check curators for AI content the store page doesn't disclose."), 12.5, t.text_faint)).wrap());
                 }
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {

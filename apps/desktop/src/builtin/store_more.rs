@@ -99,7 +99,8 @@ impl Store {
 
     pub(super) fn browse_page(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         let mut f = self.filters.clone();
-        f.hidden_descriptors = self.hidden.iter().copied().collect();
+        // The AI pseudo descriptors are filtered client-side below, not by Steam.
+        f.hidden_descriptors = self.hidden.iter().copied().filter(|d| !store::browse::is_pseudo_descriptor(*d)).collect();
         if self.query.as_ref().is_none_or(|(key, page, _)| *key != f || *page != self.browse_page) {
             let (api, ff, start) = (self.api.clone(), f.clone(), self.browse_page * 48);
             let slot = self.fetch(async move { api.query(&ff, start, 48).await.map(std::sync::Arc::new) });

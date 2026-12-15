@@ -27,6 +27,8 @@ pub enum Error {
     NotFound(AppId),
     #[error("unexpected answer from Steam: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("unexpected answer from Steam: {0}")]
+    Unexpected(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

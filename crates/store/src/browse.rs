@@ -73,11 +73,12 @@ pub struct NewsItem {
 
 impl StoreClient {
     /// Review summary, tags and trailers for a batch of apps.
-    pub async fn browse(&self, ids: &[AppId]) -> Result<Vec<BrowseInfo>> {
+    /// `ai_notes`: also ask for the developer's AI disclosure (a much larger answer).
+    pub async fn browse(&self, ids: &[AppId], ai_notes: bool) -> Result<Vec<BrowseInfo>> {
         let input = serde_json::json!({
             "ids": ids.iter().map(|id| serde_json::json!({ "appid": id })).collect::<Vec<_>>(),
             "context": { "language": self.language, "country_code": self.country.to_uppercase() },
-            "data_request": { "include_reviews": true, "include_tag_count": 12, "include_trailers": true, "include_extra_details": true }
+            "data_request": { "include_reviews": true, "include_tag_count": 12, "include_trailers": true, "include_extra_details": ai_notes }
         });
         let req = self.http.get(format!("{API}/IStoreBrowseService/GetItems/v1/")).query(&[("input_json", input.to_string())]);
         let resp: Envelope<RawItems> = self.cached_json(req, crate::DETAILS_FOR).await?;
@@ -90,18 +91,21 @@ impl StoreClient {
         let mut out = std::collections::BTreeSet::new();
         for clan in AI_CHECK_CURATORS {
             let mut start = 0u32;
-            loop {
+            // `curations=1` lists only the Not Recommended reviews (~1 page each).
+            for _ in 0..20 {
                 let url = format!(
-                    "{STORE}/curator/{clan}/ajaxgetfilteredrecommendations/render/?query=&start={start}&count=100&tagids=&sort=recent&app_types=&curations=&reset=false"
+                    "{STORE}/curator/{clan}/ajaxgetfilteredrecommendations/render/?query=&start={start}&count=100&tagids=&sort=recent&app_types=&curations=1&reset=false"
                 );
-                let page: RawCuratorPage = self.http.get(url).send().await?.error_for_status()?.json().await?;
+                let page: RawCuratorPage =
+                    self.http.get(url).timeout(std::time::Duration::from_secs(20)).send().await?.error_for_status()?.json().await?;
                 let (flagged, seen) = parse_curator_page(&page.results_html);
-                out.extend(flagged);
-                if seen == 0 {
-                    break;
+                // A partial list would silently replace the full one: fail instead.
+                if page.success != 1 || (start == 0 && seen == 0 && page.total_count > 0) {
+                    return Err(crate::Error::Unexpected(format!("curator {clan} page {start}: success {}, {seen} reviews", page.success)));
                 }
+                out.extend(flagged);
                 start += seen;
-                if start >= page.total_count {
+                if seen == 0 || start >= page.total_count {
                     break;
                 }
             }
@@ -206,6 +210,8 @@ fn strip_bbcode(s: &str) -> String {
 
 #[derive(Deserialize)]
 struct RawCuratorPage {
+    #[serde(default)]
+    success: i32,
     #[serde(default)]
     results_html: String,
     #[serde(default)]
@@ -325,10 +331,6 @@ impl From<RawItem> for BrowseInfo {
             })
             .collect();
         let ai_notes = r.extra_details.and_then(|e| e.content_survey_ai_notes).map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
-        let mut content_descriptors = r.content_descriptorids;
-        if ai_notes.is_some() {
-            content_descriptors.push(AI_DISCLOSED);
-        }
         BrowseInfo {
             app_id: r.appid,
             reviews: r.reviews.and_then(|r| r.summary_filtered).filter(|s| s.review_count > 0).map(|s| Reviews {
@@ -339,7 +341,7 @@ impl From<RawItem> for BrowseInfo {
             }),
             tags: r.tagids,
             trailers,
-            content_descriptors,
+            content_descriptors: r.content_descriptorids,
             ai_notes,
         }
     }
@@ -390,7 +392,15 @@ struct RawNewsItem {
 
 #[cfg(test)]
 mod tests {
-    use super::{RawTag, parse_curator_page, parse_tags};
+    use super::{BrowseInfo, RawItem, RawTag, parse_curator_page, parse_tags};
+
+    #[test]
+    fn reads_ai_disclosure() {
+        let with: RawItem = serde_json::from_str(r#"{"appid":1,"extra_details":{"content_survey_ai_notes":" Voices are generated. "}}"#).unwrap();
+        let blank: RawItem = serde_json::from_str(r#"{"appid":2,"extra_details":{"content_survey_ai_notes":" "}}"#).unwrap();
+        assert_eq!(BrowseInfo::from(with).ai_notes.as_deref(), Some("Voices are generated."));
+        assert_eq!(BrowseInfo::from(blank).ai_notes, None);
+    }
 
     #[test]
     fn curator_page_keeps_only_not_recommended() {
