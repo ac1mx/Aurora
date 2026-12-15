@@ -2825,3 +2825,17 @@
 "Keyboard touchpad haptics" = "Тактильный отклик трекпадов на клавиатуре"
 "Subtle vibration when moving across on-screen keyboard keys with touchpads." = "Лёгкая вибрация при перемещении по клавишам экранной клавиатуры с помощью трекпадов."
 "Imported launch options from Steam" = "Параметры запуска импортированы из Steam"
+
+# AI content filter
+"AI-generated content" = "Контент, созданный ИИ"
+"Hide games made with generative AI from store lists, search and suggestions. Opening one asks first." = "Скрывает игры, созданные с помощью генеративного ИИ, из списков, поиска и подсказок магазина. При открытии такой игры сначала будет запрос."
+"Downloading the curator list…" = "Загрузка списка кураторов…"
+"Couldn't download the curator list: {e}" = "Не удалось загрузить список кураторов: {e}"
+"{n} games flagged (update failed: {e})" = "Отмечено игр: {n} (ошибка обновления: {e})"
+"The curator list downloads in the background." = "Список кураторов загружается в фоне."
+"{n} games flagged, updated {days} day(s) ago" = "Отмечено игр: {n}, обновлено дней назад: {days}"
+"Developer's AI disclosure: {notes}" = "Заявление разработчика об ИИ: {notes}"
+"Flagged by the AI Check curators for AI content the store page doesn't disclose." = "Отмечено кураторами AI Check: контент ИИ, не указанный на странице магазина."
+"{n} games flagged, updated today" = "Отмечено игр: {n}, обновлено сегодня"
+"Hide games whose developer discloses generative AI (Steam's AI Generated Content Disclosure)" = "Скрывать игры, разработчик которых заявляет об использовании генеративного ИИ (раздел Steam о контенте, созданном ИИ)"
+"Hide games the AI Check curators flag for undisclosed AI" = "Скрывать игры, отмеченные кураторами AI Check за незаявленный ИИ"

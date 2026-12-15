@@ -12,7 +12,7 @@ use model::AppId;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
-use store::browse::BrowseInfo;
+use store::browse::{AI_DISCLOSED, AI_FLAGGED, BrowseInfo};
 use store::{Details, Item, Section, StoreClient, html::Block};
 use ui::{Theme, icons, widgets as w};
 
@@ -90,7 +90,11 @@ pub struct Store {
     ratings: Arc<Mutex<HashMap<AppId, Vec<u32>>>>,
     ratings_pending: Vec<AppId>,
     ratings_busy: Arc<Mutex<bool>>,
-    /// Descriptor ids the user chose to hide.
+    /// Steam "AI Generated Content Disclosure" text per app (from the same batches).
+    ai_notes: Arc<Mutex<HashMap<AppId, String>>>,
+    /// Apps the AI Check curators flag for undisclosed AI content.
+    ai_flagged: Arc<Mutex<AiFlagged>>,
+    /// Descriptor ids the user chose to hide (incl. the AI pseudo descriptors).
     hidden: std::collections::BTreeSet<u32>,
     /// Mature pages the user chose to view this session.
     allowed: HashSet<AppId>,
@@ -152,6 +156,26 @@ struct Saved {
     hidden: Vec<u32>,
     itad_key: String,
     price_log: std::collections::BTreeMap<AppId, Vec<(u64, u64)>>,
+    ai_flagged: Vec<AppId>,
+    ai_flagged_at: u64,
+}
+
+/// The AI Check curators' list, refreshed once a day while the filter is on.
+#[derive(Default)]
+struct AiFlagged {
+    ids: std::collections::BTreeSet<AppId>,
+    /// Unix seconds of the last successful download (0 = never).
+    fetched_at: u64,
+    busy: bool,
+    /// Last failure, kept until the next attempt succeeds.
+    error: Option<String>,
+    last_try: Option<std::time::Instant>,
+}
+
+const AI_FLAGGED_MAX_AGE: u64 = 24 * 3600;
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 impl Store {
@@ -174,6 +198,8 @@ impl Store {
             ratings: Default::default(),
             ratings_pending: Vec::new(),
             ratings_busy: Default::default(),
+            ai_notes: Default::default(),
+            ai_flagged: Default::default(),
             hidden: [3, 4].into_iter().collect(),
             allowed: Default::default(),
             bar_query: String::new(),
@@ -377,6 +403,9 @@ impl Store {
     /// `Some(true)` = fine to show, `Some(false)` = filtered out by the
     /// user's content preferences, `None` = not known yet (show a placeholder).
     fn safe(&mut self, id: AppId) -> Option<bool> {
+        if self.hidden.contains(&AI_FLAGGED) && self.ai_flagged.lock().unwrap().ids.contains(&id) {
+            return Some(false);
+        }
         if let Some(ids) = self.ratings.lock().unwrap().get(&id) {
             return Some(!ids.iter().any(|d| self.hidden.contains(d)));
         }
@@ -386,22 +415,74 @@ impl Store {
         None
     }
 
+    /// True if either AI filter is on.
+    fn ai_filter_on(&self) -> bool {
+        self.hidden.contains(&AI_DISCLOSED) || self.hidden.contains(&AI_FLAGGED)
+    }
+
+    /// Download the AI Check curators' list when the filter is on and the
+    /// copy is older than a day (failures retry after an hour).
+    fn refresh_ai_flagged(&mut self) {
+        if !self.hidden.contains(&AI_FLAGGED) {
+            return;
+        }
+        {
+            let mut f = self.ai_flagged.lock().unwrap();
+            let fresh = unix_now().saturating_sub(f.fetched_at) < AI_FLAGGED_MAX_AGE;
+            let backoff = f.last_try.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3600));
+            if f.busy || fresh || backoff {
+                return;
+            }
+            f.busy = true;
+            f.last_try = Some(std::time::Instant::now());
+        }
+        let (api, out, ctx) = (self.api.clone(), self.ai_flagged.clone(), self.egui.clone());
+        self.rt.spawn(async move {
+            let r = api.ai_flagged().await;
+            let mut f = out.lock().unwrap();
+            f.busy = false;
+            match r {
+                // An empty answer means the curator pages changed shape: keep the old list.
+                Ok(ids) if ids.is_empty() => {
+                    tracing::warn!("AI Check curator list came back empty; keeping {} cached ids", f.ids.len());
+                    f.error = Some("the curator pages returned no reviews".into());
+                }
+                Ok(ids) => {
+                    tracing::info!("AI Check curator list: {} flagged games", ids.len());
+                    f.ids = ids;
+                    f.fetched_at = unix_now();
+                    f.error = None;
+                }
+                Err(e) => {
+                    tracing::warn!("AI Check curator list: {e}");
+                    f.error = Some(e.to_string());
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
     /// Fetch content descriptors for everything that asked this frame.
     fn flush_ratings(&mut self) {
+        self.refresh_ai_flagged();
         if self.ratings_pending.is_empty() || *self.ratings_busy.lock().unwrap() {
             return;
         }
         *self.ratings_busy.lock().unwrap() = true;
         let ids: Vec<AppId> = self.ratings_pending.drain(..).take(100).collect();
-        let (api, out, busy, ctx) = (self.api.clone(), self.ratings.clone(), self.ratings_busy.clone(), self.egui.clone());
+        let (api, out, notes, busy, ctx) = (self.api.clone(), self.ratings.clone(), self.ai_notes.clone(), self.ratings_busy.clone(), self.egui.clone());
         self.rt.spawn(async move {
             match api.browse(&ids).await {
                 Ok(items) => {
                     let mut m = out.lock().unwrap();
+                    let mut n = notes.lock().unwrap();
                     for id in &ids {
                         m.insert(*id, Vec::new());
                     }
                     for i in items {
+                        if let Some(text) = i.ai_notes {
+                            n.insert(i.app_id, text);
+                        }
                         m.insert(i.app_id, i.content_descriptors);
                     }
                 }
@@ -565,6 +646,10 @@ impl Store {
         }
         if let Some(classified) = self.shown(id) {
             return Some(Ok(classified));
+        }
+        // The details call has no AI disclosure: wait for the browse batch.
+        if self.ai_filter_on() {
+            return None;
         }
         self.details_result(id).map(|result| result.map(|details| {
             !details.content_descriptors.iter().any(|descriptor| self.hidden.contains(descriptor))
@@ -796,6 +881,32 @@ impl Extension for Store {
             }
         }
         ui.add_space(14.0);
+        ui.label(w::text_semibold(t!("AI-generated content"), 15.0, t.text));
+        ui.add(egui::Label::new(w::text(t!("Hide games made with generative AI from store lists, search and suggestions. Opening one asks first."), 12.5, t.text_dim)).wrap());
+        ui.add_space(8.0);
+        for (id, label) in AI_DESCRIPTORS {
+            let mut hide = self.hidden.contains(id);
+            if w::check(ui, &t, &mut hide, w::text(i18n::tr_dyn(label), 14.0, t.text)).changed() {
+                if hide {
+                    self.hidden.insert(*id);
+                } else {
+                    self.hidden.remove(id);
+                }
+            }
+        }
+        if self.hidden.contains(&AI_FLAGGED) {
+            let f = self.ai_flagged.lock().unwrap();
+            let status = match (&f.error, f.fetched_at, f.busy) {
+                (_, _, true) => t!("Downloading the curator list…").to_string(),
+                (Some(e), 0, _) => t!("Couldn't download the curator list: {e}", e = e),
+                (Some(e), _, _) => t!("{n} games flagged (update failed: {e})", n = f.ids.len(), e = e),
+                (None, 0, _) => t!("The curator list downloads in the background.").to_string(),
+                (None, at, _) if unix_now().saturating_sub(at) < 86400 => t!("{n} games flagged, updated today", n = f.ids.len()),
+                (None, at, _) => t!("{n} games flagged, updated {days} day(s) ago", n = f.ids.len(), days = unix_now().saturating_sub(at) / 86400),
+            };
+            ui.label(w::text(status, 12.0, t.text_faint));
+        }
+        ui.add_space(14.0);
         ui.label(w::text_semibold(t!("Price history"), 15.0, t.text));
         ui.add(egui::Label::new(w::text(t!("Paste a free IsThereAnyDeal API key to see each game's price history and all-time low on its store page. Get one at isthereanydeal.com/apps/my."), 12.5, t.text_dim)).wrap());
         ui.horizontal(|ui| {
@@ -815,7 +926,15 @@ impl Extension for Store {
     }
 
     fn save(&self) -> Option<String> {
-        serde_json::to_string(&Saved { hidden: self.hidden.iter().copied().collect(), itad_key: self.itad_key.clone(), price_log: self.price_log.clone() }).ok()
+        let f = self.ai_flagged.lock().unwrap();
+        serde_json::to_string(&Saved {
+            hidden: self.hidden.iter().copied().collect(),
+            itad_key: self.itad_key.clone(),
+            price_log: self.price_log.clone(),
+            ai_flagged: f.ids.iter().copied().collect(),
+            ai_flagged_at: f.fetched_at,
+        })
+        .ok()
     }
 
     fn load(&mut self, data: &str) {
@@ -823,6 +942,9 @@ impl Extension for Store {
             self.hidden = saved.hidden.into_iter().collect();
             self.itad_key = saved.itad_key;
             self.price_log = saved.price_log;
+            let mut f = self.ai_flagged.lock().unwrap();
+            f.ids = saved.ai_flagged.into_iter().collect();
+            f.fetched_at = saved.ai_flagged_at;
         } else if let Ok(h) = serde_json::from_str(data) {
             // Older format: just the hidden descriptors.
             self.hidden = h;
@@ -1973,6 +2095,11 @@ fn feature_icon(name: &str) -> &'static str {
     }
 }
 
+const AI_DESCRIPTORS: &[(u32, &str)] = &[
+    (AI_DISCLOSED, "Hide games whose developer discloses generative AI (Steam's AI Generated Content Disclosure)"),
+    (AI_FLAGGED, "Hide games the AI Check curators flag for undisclosed AI"),
+];
+
 const DESCRIPTORS: &[(u32, &str)] = &[
     (1, "Some nudity or sexual content"),
     (2, "Frequent violence or gore"),
@@ -2006,6 +2133,14 @@ impl Store {
                 if let Some(n) = notes {
                     ui.add_space(6.0);
                     ui.add(egui::Label::new(w::text(t!("Developer's description: {notes}", notes = n), 12.5, t.text_faint)).wrap());
+                }
+                if self.hidden.contains(&AI_DISCLOSED) && let Some(n) = self.ai_notes.lock().unwrap().get(&id).cloned() {
+                    ui.add_space(6.0);
+                    ui.add(egui::Label::new(w::text(t!("Developer's AI disclosure: {notes}", notes = n), 12.5, t.text_faint)).wrap());
+                }
+                if self.hidden.contains(&AI_FLAGGED) && self.ai_flagged.lock().unwrap().ids.contains(&id) {
+                    ui.add_space(6.0);
+                    ui.add(egui::Label::new(w::text(t!("Flagged by the AI Check curators for AI content the store page doesn't disclose."), 12.5, t.text_faint)).wrap());
                 }
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {

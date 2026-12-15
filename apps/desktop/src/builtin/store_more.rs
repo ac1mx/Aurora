@@ -120,6 +120,8 @@ impl Store {
                         let (items, total) = result.as_ref();
                         let owned = |id: &AppId| self.owned.contains(id);
                         let items: Vec<_> = items.iter().filter(|i| !self.hide_owned || !owned(&i.app_id)).collect();
+                        // Steam's query can't exclude AI games: filter client-side (unknown = shown until known).
+                        let items: Vec<_> = if self.ai_filter_on() { items.into_iter().filter(|i| self.safe(i.app_id) != Some(false)).collect() } else { items };
                         ui.label(w::text(t!("{n} results", n = total), 13.5, t.text_dim));
                         ui.add_space(8.0);
                         for it in &items {

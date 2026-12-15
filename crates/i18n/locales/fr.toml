@@ -2716,3 +2716,17 @@
 "Keyboard touchpad haptics" = "Retour haptique des pavés tactiles du clavier"
 "Subtle vibration when moving across on-screen keyboard keys with touchpads." = "Légère vibration lors du passage sur les touches du clavier virtuel avec les pavés tactiles."
 "Imported launch options from Steam" = "Options de lancement importées depuis Steam"
+
+# AI content filter
+"AI-generated content" = "Contenu généré par IA"
+"Hide games made with generative AI from store lists, search and suggestions. Opening one asks first." = "Masque les jeux faits avec de l'IA générative dans les listes, la recherche et les suggestions du magasin. Ouvrir l'un d'eux demande d'abord confirmation."
+"Downloading the curator list…" = "Téléchargement de la liste des curateurs…"
+"Couldn't download the curator list: {e}" = "Impossible de télécharger la liste des curateurs : {e}"
+"{n} games flagged (update failed: {e})" = "{n} jeux signalés (échec de la mise à jour : {e})"
+"The curator list downloads in the background." = "La liste des curateurs se télécharge en arrière-plan."
+"{n} games flagged, updated {days} day(s) ago" = "{n} jeux signalés, mis à jour il y a {days} jour(s)"
+"Developer's AI disclosure: {notes}" = "Déclaration d'IA du développeur : {notes}"
+"Flagged by the AI Check curators for AI content the store page doesn't disclose." = "Signalé par les curateurs AI Check pour du contenu IA non déclaré sur la page du magasin."
+"{n} games flagged, updated today" = "{n} jeux signalés, mis à jour aujourd'hui"
+"Hide games whose developer discloses generative AI (Steam's AI Generated Content Disclosure)" = "Masquer les jeux dont le développeur déclare de l'IA générative (déclaration de contenu généré par IA de Steam)"
+"Hide games the AI Check curators flag for undisclosed AI" = "Masquer les jeux signalés par les curateurs AI Check pour de l'IA non déclarée"

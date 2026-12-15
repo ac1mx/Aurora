@@ -135,7 +135,7 @@ impl StoreClient {
                 "include_demos": f.demos,
                 "include_soundtracks": f.soundtracks,
             },
-            "content_descriptors_excluded": f.hidden_descriptors,
+            "content_descriptors_excluded": f.hidden_descriptors.iter().copied().filter(|d| !crate::browse::is_pseudo_descriptor(*d)).collect::<Vec<_>>(),
         });
         if !f.tags.is_empty() {
             filters["tagids_must_match"] = f.tags.iter().map(|t| serde_json::json!({ "tagids": [t] })).collect();
