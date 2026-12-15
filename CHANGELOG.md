@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.0-rc13](https://github.com/ac1mx/Aurora/compare/v1.0.0-rc12...v1.0.0-rc13) (2026-12-14)
+
+### Fixes
+
+* Aurora skips unnecessary game updates when a new build changes only content your account cannot download. Steam-required updates still appear.
+* Aurora now waits for Steam to confirm your library before recording a build that needs no download. It preserves the rest of the game manifest and checks previously skipped content again when your licenses for the game or its DLC change.
+
 ## [1.0.0-rc12](https://github.com/ac1mx/Aurora/compare/v1.0.0-rc11...v1.0.0-rc12) (2026-12-12)
 
 ### Fixes
