@@ -241,7 +241,8 @@ pub fn content_changed(apps: &BTreeMap<AppId, OwnedApp>, req: &InstallRequest, o
     let Some(app) = apps.get(&req.app_id) else { return true };
     let owned: HashSet<AppId> = apps.keys().copied().collect();
     let app = with_dlc_depots(app.clone(), apps.values());
-    let skips = depot_skips::load(owner, req.app_id, depot_skips::fingerprint(&owned));
+    let licenses = app.license_fingerprint.unwrap_or_else(|| depot_skips::fingerprint(&owned));
+    let skips = depot_skips::load(owner, req.app_id, licenses);
     content_differs(&app, &owned, req, installed_state(req).as_ref(), &skips)
 }
 
@@ -254,19 +255,36 @@ fn content_differs(app: &OwnedApp, owned: &HashSet<AppId>, req: &InstallRequest,
     }
     let on_disk: HashSet<u32> = old.iter().map(|(d, _)| *d).collect();
     let depots = pick_depots(app, owned, req, &on_disk);
+    // pick_depots filters out missing manifest lists. An installed, relevant
+    // depot with incomplete metadata must not disappear from the comparison.
+    if app.depots.iter().any(|d| {
+        on_disk.contains(&d.id) && d.manifests.is_empty() && !d.shared_install && !d.low_violence
+            && d.is_global_realm() && !skips.excluded.contains(&d.id)
+    }) {
+        return true;
+    }
     let picked: HashSet<u32> = depots.iter().map(|d| d.id).collect();
+    let mut compared = false;
     for d in &depots {
-        let Some((gid, _)) = d.manifest(&req.branch) else { continue };
+        let Some((gid, _)) = d.manifest(&req.branch) else {
+            // A depot exclusive to another branch need not be installed here.
+            if on_disk.contains(&d.id) && !skips.excluded.contains(&d.id) {
+                return true;
+            }
+            continue;
+        };
         // Depots the last run found it can't download stay out of it.
         if skips.excluded.contains(&d.id) || skips.keyless.get(&d.id) == Some(&gid) {
             continue;
         }
         if old.iter().any(|(dep, m)| *dep == d.id && *m == gid) {
+            compared = true;
             continue;
         }
         return true;
     }
-    !dropped_depots(app, owned, req, &old, &picked).is_empty()
+    // As in run(), no usable jobs is not a successful update.
+    !compared || !dropped_depots(app, owned, req, &old, &picked).is_empty()
 }
 
 /// Record a new build number in the game's app manifest without touching
@@ -285,19 +303,7 @@ pub fn record_build(library: &Path, app_id: AppId, build: u64) -> std::io::Resul
 /// `text` with the top-level `buildid` replaced, only if it still reads back
 /// as the same manifest with the new number.
 fn with_build(text: &str, build: u64) -> Option<String> {
-    let mut out = String::with_capacity(text.len() + 8);
-    let mut done = false;
-    for line in text.split_inclusive('\n') {
-        if !done && line.starts_with("\t\"buildid\"") {
-            let ending = &line[line.trim_end_matches(['\r', '\n']).len()..];
-            out.push_str(&format!("\t\"buildid\"\t\t\"{build}\"{ending}"));
-            done = true;
-        } else {
-            out.push_str(line);
-        }
-    }
-    let state = vdf::parse(&out).ok()?;
-    (done && state.obj("AppState")?.u64("buildid") == Some(build)).then_some(out)
+    vdf::replace_u64(text, "AppState", "buildid", build)
 }
 
 pub fn status(app_id: AppId, p: &depot::Progress, speed: u64) -> DownloadStatus {
@@ -382,9 +388,9 @@ pub async fn run(
     // Installed depots left untouched this time (couldn't get their key).
     let mut kept: Vec<(u32, u64, u64, Option<AppId>)> = Vec::new();
     let picked: HashSet<u32> = depots.iter().map(|d| d.id).collect();
-    let licenses = depot_skips::fingerprint(&owned);
-    let noted = depot_skips::load(owner, app.app_id, licenses);
-    let mut skips = noted.clone();
+    let licenses = app.license_fingerprint.unwrap_or_else(|| depot_skips::fingerprint(&owned));
+    let noted = depot_skips::previous(owner, app.app_id);
+    let mut skips = noted.clone().filter(|s| s.licenses == licenses).unwrap_or(Skips { licenses, ..Default::default() });
     for d in depots {
         let Some((gid, size)) = d.manifest(&req.branch) else { continue };
         // A depot a DLC defines itself may only be keyed under the DLC's id.
@@ -447,9 +453,6 @@ pub async fn run(
         installed.push((d.id, gid, size.max(manifest.original_size), dlc_of(d.id, d.dlc_app)));
         jobs.push(depot::DepotJob { depot: d.id, manifest, key, old: old_manifest, repair: req.repair });
     }
-    if skips != noted {
-        depot_skips::save(owner, app.app_id, &skips);
-    }
     if jobs.is_empty() {
         return Err("This account can't download any of this game's content".into());
     }
@@ -502,6 +505,10 @@ pub async fn run(
         let _ = std::fs::write(cache.join(format!("{}_{}.manifest", m.depot, m.gid)), m.to_bytes());
     }
     write_app_manifest(&req, &app, &folder, &installed, need, owner, state.as_ref()).map_err(|e| e.to_string())?;
+    // Only retire stale notes once the newly accessible content is installed.
+    if noted.as_ref().map_or(!skips.excluded.is_empty() || !skips.keyless.is_empty(), |old| old != &skips) {
+        depot_skips::save(owner, app.app_id, &skips);
+    }
     Ok(report)
 }
 
@@ -790,6 +797,15 @@ mod tests {
         assert!(differs(&rivals([10, 20, 30, 40, 50]), &off, &learned));
         // Nothing to compare against: assume it changed.
         assert!(content_differs(&rivals([10, 20, 30, 40, 50]), &owned, &req, None, &learned));
+        let mut partial = rivals([10, 20, 30, 40, 50]);
+        partial.depots[0].manifests.clear();
+        assert!(differs(&partial, &req, &learned));
+        partial.depots.clear();
+        assert!(differs(&partial, &req, &learned));
+        let mut optional = rivals([10, 20, 30, 40, 50]);
+        optional.depots[1].manifests.clear();
+        optional.depots[2].manifests[0].0 = "preview".into();
+        assert!(!differs(&optional, &req, &learned));
     }
 
     #[test]
@@ -799,6 +815,9 @@ mod tests {
         assert_eq!(out, text.replacen("\"5\"", "\"77\"", 1));
         assert_eq!(vdf::parse(&out).unwrap().obj("AppState").and_then(|a| a.u64("buildid")), Some(77));
         assert!(with_build("\"AppState\" { \"appid\" \"1\" }", 77).is_none());
+        let compact = "AppState { // buildid 5\r\n Nested { buildid 5 }\r\n\t\"buildid\" \"5\" \"LastOwner\" \"123\" \"UserConfig\" { \"BetaKey\" \"preview\" } }";
+        assert_eq!(with_build(compact, 77).unwrap(), compact.replace("\"5\"", "\"77\""));
+        assert_eq!(with_build("appstate { BuildID 5 }", 77).unwrap(), "appstate { BuildID 77 }");
     }
 
     #[test]

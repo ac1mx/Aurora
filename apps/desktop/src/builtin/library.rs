@@ -302,11 +302,10 @@ pub struct Library {
     dialog: Option<Dialog>,
     /// Games being uninstalled in the background: (name, progress, result).
     uninstalling: HashMap<AppId, Uninstalling>,
-    /// Installed build and branch per game, read from disk now and then.
     /// Per game: when its update check last ran, and whether an update would change files.
     builds: HashMap<AppId, (std::time::Instant, bool)>,
-    /// (game, build) pairs already noted in their manifests quietly.
-    quiet_builds: BTreeSet<(AppId, u64)>,
+    /// Present only after Steam has resolved this account's current licenses.
+    license_rechecks: Option<HashSet<AppId>>,
     reports: HashMap<AppId, VerifyReport>,
     pending: Option<String>,
     events: HashMap<AppId, news::EventsSlot>,
@@ -431,6 +430,11 @@ impl Extension for Library {
     }
 
     fn on_event(&mut self, event: &client::Event, ctx: &mut Ctx) {
+        if matches!(event, client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. } | client::Event::Licenses { .. }
+            | client::Event::Apps(_) | client::Event::Link(_)) {
+            self.license_rechecks = None;
+            self.builds.clear();
+        }
         // An uninstall can end while another page is open.
         self.finish_uninstalls(ctx);
         if let Some(r) = &mut self.reviews {
@@ -505,8 +509,12 @@ impl Extension for Library {
             }
             client::Event::Apps(_) => {
                 self.send_cloud_settings(ctx);
-                self.record_quiet_builds(ctx);
                 self.auto_update(ctx);
+            }
+            client::Event::AppsResolved { recheck } => {
+                self.license_rechecks = Some(recheck.clone());
+                self.builds.clear();
+                self.record_quiet_builds(ctx);
             }
             client::Event::GameStopped { .. } => {
                 self.record_quiet_builds(ctx);
@@ -557,6 +565,10 @@ impl Extension for Library {
             _ => {}
         }
         if let client::Event::DownloadFinished { app_id, result } = event {
+            self.builds.remove(app_id);
+            if result.is_ok() && let Some(ids) = &mut self.license_rechecks {
+                ids.remove(app_id);
+            }
             {
                 self.seen_finished.insert(*app_id);
                 match result {
@@ -3636,7 +3648,8 @@ impl Library {
         if stale {
             let (build, branch) = local::manage::installed_build(g);
             let latest = Self::latest_build(ctx, g.app_id, &branch);
-            let changed = build != 0 && latest != 0 && latest != build && self.content_changed(ctx, g, &branch);
+            let recheck = self.license_rechecks.as_ref().is_some_and(|ids| ids.contains(&g.app_id));
+            let changed = build != 0 && latest != 0 && (latest != build || recheck) && self.content_changed(ctx, g, &branch);
             self.builds.insert(g.app_id, (now, changed));
         }
         self.builds[&g.app_id].1
@@ -3645,9 +3658,9 @@ impl Library {
     /// A newer build that changes nothing for this account needs no download:
     /// note its number in the game's manifest, like a finished update would,
     /// so Steam and the game see the build they expect. Only forward, and
-    /// once per build, since the library may still be the saved copy.
+    /// only from a library resolved online for the current account.
     fn record_quiet_builds(&mut self, ctx: &mut Ctx) {
-        if ctx.state.apps.is_none() {
+        if self.license_rechecks.is_none() || ctx.state.link != client::Link::Online || ctx.state.apps.is_none() {
             return;
         }
         let games: Vec<InstalledGame> = ctx.local.games.iter().filter(|g| g.state == model::InstallState::Installed).cloned().collect();
@@ -3665,7 +3678,7 @@ impl Library {
             }
             let (build, branch) = local::manage::installed_build(&g);
             let latest = Self::latest_build(ctx, id, &branch);
-            if build == 0 || latest <= build || !self.quiet_builds.insert((id, latest)) || self.content_changed(ctx, &g, &branch) {
+            if build == 0 || latest <= build || self.content_changed(ctx, &g, &branch) {
                 continue;
             }
             match client::download::record_build(&g.library, id, latest) {
@@ -5411,6 +5424,57 @@ impl crate::theme_renderer::LibraryHost for Library {
 #[cfg(test)]
 mod themed_library_tests {
     use super::*;
+
+    #[test]
+    fn quiet_build_waits_for_steam_and_rechecks_new_access() {
+        use client::Event;
+        let mut library = Library::default();
+        let (tx, _commands) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let theme = Theme::default();
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let mut state = client::State::default();
+        let mut local = local::LocalState::default();
+        let root = std::env::temp_dir().join(format!("aurora-quiet-{}", std::process::id()));
+        let dir = root.join("steamapps");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("appmanifest_620.acf");
+        let text = "AppState {\r\n\t\"buildid\" \"5\" \"LastOwner\" \"123\"\r\n InstalledDepots { 621 { manifest 10 } } }";
+        std::fs::write(&path, text).unwrap();
+        local.games.push(InstalledGame {
+            app_id: 620, name: "Test".into(), install_dir: dir.join("common/Test"), library: root.clone(),
+            size_on_disk: 0, last_updated: None, last_update_bytes: None, last_played: None,
+            playtime_minutes: None, state: model::InstallState::Installed,
+        });
+        let apps = |gid| Event::Apps(vec![model::OwnedApp {
+            app_id: 620,
+            branches: vec![model::Branch { name: "public".into(), build_id: 77, ..Default::default() }],
+            depots: vec![model::DepotInfo { id: 621, manifests: vec![("public".into(), gid, 1)], ..Default::default() }],
+            ..Default::default()
+        }]);
+        let mut send = |event| {
+            state.apply(&event);
+            let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            library.on_event(&event, &mut ctx);
+            library.needs_update(&ctx, &local.games[0])
+        };
+        assert!(!send(apps(10)));
+        send(Event::GameStopped { app_id: 620 });
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        assert!(send(apps(11)));
+        assert!(send(Event::AppsResolved { recheck: HashSet::new() }));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        send(apps(10));
+        assert!(!send(Event::AppsResolved { recheck: HashSet::new() }));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text.replace("\"5\"", "\"77\""));
+        send(Event::Licenses { count: 2 });
+        send(apps(11));
+        assert!(send(Event::AppsResolved { recheck: HashSet::from([620]) }));
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
 
     #[test]
     fn game_page_requests_family_again_after_account_switch() {

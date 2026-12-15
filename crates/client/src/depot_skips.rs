@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Skips {
-    /// Fingerprint of the account's licensed apps when this was learned.
+    /// Fingerprint of the game's licenses when this was learned.
     /// Other licenses can make a refused depot available, so the notes only
     /// count while this still matches.
     pub licenses: u64,
@@ -23,10 +23,15 @@ pub struct Skips {
     pub keyless: BTreeMap<u32, u64>,
 }
 
-/// A stable fingerprint of the account's licensed app ids (FNV-1a).
+/// Fallback for saved libraries from before per-game package tracking.
 pub fn fingerprint(owned: &HashSet<AppId>) -> u64 {
     let mut ids: Vec<AppId> = owned.iter().copied().collect();
     ids.sort_unstable();
+    hash_ids(ids)
+}
+
+/// Stable FNV-1a over an ordered sequence of IDs.
+pub fn hash_ids(ids: impl IntoIterator<Item = u32>) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for id in ids {
         for byte in id.to_le_bytes() {
@@ -39,6 +44,16 @@ pub fn fingerprint(owned: &HashSet<AppId>) -> u64 {
 
 fn path(owner: u64) -> PathBuf {
     crate::store::config_dir().join(format!("depot-skips-{owner}.json"))
+}
+
+pub fn stale_games(owner: u64, apps: &std::collections::HashMap<AppId, model::OwnedApp>) -> HashSet<AppId> {
+    read_all(&path(owner)).into_iter().filter_map(|(id, s)| {
+        (apps.get(&id)?.license_fingerprint? != s.licenses).then_some(id)
+    }).collect()
+}
+
+pub fn previous(owner: u64, app: AppId) -> Option<Skips> {
+    read_all(&path(owner)).remove(&app)
 }
 
 /// What is known for `app` under the account's current licenses; nothing when

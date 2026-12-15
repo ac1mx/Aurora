@@ -446,6 +446,7 @@ impl State {
                 }
             }
             Event::Licenses { count } => self.license_count = *count,
+            Event::AppsResolved { .. } => {}
             Event::Apps(apps) => {
                 for a in apps.iter() {
                     for path in &a.art {

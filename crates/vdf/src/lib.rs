@@ -158,6 +158,32 @@ pub fn parse(input: &str) -> Result<Obj, Error> {
     p.object(true, 0)
 }
 
+/// Replace one integer without reformatting the file or losing comments.
+/// A candidate is accepted only if the entire document matches the intended edit.
+pub fn replace_u64(input: &str, section: &str, key: &str, value: u64) -> Option<String> {
+    let mut expected = parse(input).ok()?;
+    let Value::Obj(obj) = &mut expected.0.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(section))?.1 else { return None };
+    let Value::Str(field) = &mut obj.0.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(key))?.1 else { return None };
+    field.trim().parse::<u64>().ok()?;
+    let old = std::mem::replace(field, value.to_string());
+    let mut p = Parser { text: input, src: input.as_bytes(), pos: 0 };
+    let mut after_key = false;
+    while let Some(token) = p.next().ok()? {
+        if after_key && matches!(&token, Tok::Str(s) if *s == old) {
+            let end = p.pos - usize::from(p.src[p.pos - 1] == b'"');
+            if input[..end].ends_with(&old) {
+                let mut out = input.to_owned();
+                out.replace_range(end - old.len()..end, &value.to_string());
+                if parse(&out).ok().as_ref() == Some(&expected) {
+                    return Some(out);
+                }
+            }
+        }
+        after_key = matches!(token, Tok::Str(s) if s.eq_ignore_ascii_case(key));
+    }
+    None
+}
+
 struct Parser<'a> {
     text: &'a str,
     src: &'a [u8],

@@ -94,12 +94,34 @@ fn library_apps(cache: &Cache) -> Vec<OwnedApp> {
         .filter(|(package, _)| **package != EVERY_ACCOUNT_PACKAGE)
         .flat_map(|(_, apps)| apps.iter().copied())
         .collect();
-    cache
+    let mut apps: Vec<_> = cache
         .apps
         .iter()
         .filter(|a| licensed.contains(&a.app_id) || a.kind == "tool" || (a.is_dlc() && a.parent.is_some_and(|p| licensed.contains(&p))))
         .cloned()
-        .collect()
+        .collect();
+    // A different package can grant a depot without adding a new app.
+    // Include both forms of DLC linkage, but ignore unrelated purchases.
+    let mut grants = HashMap::<AppId, Vec<u32>>::new();
+    for (&package, ids) in &cache.packages {
+        for &id in ids {
+            grants.entry(id).or_default().push(package);
+        }
+    }
+    let mut children = HashMap::<AppId, BTreeSet<AppId>>::new();
+    for app in &apps {
+        if let Some(parent) = app.parent {
+            children.entry(parent).or_default().insert(app.app_id);
+        }
+    }
+    for app in &mut apps {
+        let mut relevant = children.remove(&app.app_id).unwrap_or_default();
+        relevant.insert(app.app_id);
+        relevant.extend(app.depots.iter().filter_map(|d| d.dlc_app));
+        let pairs = relevant.into_iter().flat_map(|id| grants.get(&id).into_iter().flatten().flat_map(move |&package| [id, package]));
+        app.license_fingerprint = Some(crate::depot_skips::hash_ids(pairs));
+    }
+    apps
 }
 
 async fn changes_since(conn: &Connection, since: u32) -> Result<CMsgClientPicsChangesSinceResponse> {
@@ -465,6 +487,7 @@ fn parse_app(id: AppId, text: &str) -> Option<OwnedApp> {
         .unwrap_or_default();
     Some(OwnedApp {
         app_id: id,
+        license_fingerprint: None,
         name: common.str("name").unwrap_or("Unknown").to_string(),
         kind: common.str("type").unwrap_or_default().to_lowercase(),
         launch,
@@ -706,6 +729,21 @@ mod cache_tests {
         assert!(stale_packages(&mut cache, &[(1, 0)], &HashSet::new()).is_empty());
         assert!(apps_to_fetch(&mut cache, &HashSet::new()).is_empty());
         assert_eq!(cache.apps.iter().map(|a| a.app_id).collect::<Vec<_>>(), [10]);
+    }
+
+    #[test]
+    fn depot_access_tracks_game_and_dlc_packages_only() {
+        let mut cache = Cache { packages: BTreeMap::from([(1, vec![10]), (2, vec![20])]),
+            apps: vec![app(10), OwnedApp { parent: Some(10), kind: "dlc".into(), ..app(20) }], ..Default::default() };
+        let stamp = |c: &Cache| library_apps(c)[0].license_fingerprint.unwrap();
+        let original = stamp(&cache);
+        cache.packages.insert(3, vec![30]);
+        assert_eq!(stamp(&cache), original);
+        cache.packages.insert(4, vec![20]);
+        let with_dlc = stamp(&cache);
+        assert_ne!(with_dlc, original);
+        cache.packages.insert(5, vec![10]);
+        assert_ne!(stamp(&cache), with_dlc);
     }
 
     #[test]
