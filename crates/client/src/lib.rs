@@ -9,6 +9,7 @@
 //! can render, so extensions see exactly the same data as built-in pages.
 
 pub mod download;
+mod depot_skips;
 pub mod feed;
 pub mod workshop;
 pub mod hub;
@@ -599,6 +600,9 @@ pub enum Event {
     /// Number of licenses; owned apps follow in [`Event::Apps`].
     Licenses { count: usize },
     Apps(Vec<OwnedApp>),
+    /// Steam resolved the current licenses. Recheck previously skipped content
+    /// for these games even when the installed build already matches.
+    AppsResolved { recheck: std::collections::HashSet<AppId> },
     /// Full friends list (replaces any earlier one).
     Friends(Vec<(SteamId, Relationship)>),
     /// Personas whose details changed (friends and yourself).

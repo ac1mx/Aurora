@@ -94,6 +94,9 @@ pub fn account_id(steam_id: SteamId) -> u32 {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OwnedApp {
     pub app_id: AppId,
+    /// Packages covering this game and its DLC, resolved with the library.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license_fingerprint: Option<u64>,
     pub name: String,
     pub kind: String,
     pub launch: Vec<LaunchOption>,

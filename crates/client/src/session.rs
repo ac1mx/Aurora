@@ -1862,6 +1862,8 @@ async fn online(
                 // Licensed now: the library entry replaces the public copy.
                 st.unlicensed.retain(|id, _| !st.apps.contains_key(id));
                 sink(Event::Apps(apps));
+                let recheck = crate::depot_skips::stale_games(st.me, &st.apps);
+                sink(Event::AppsResolved { recheck });
                 // Installs queued while the saved library was showing go now.
                 if !st.apps_fresh {
                     st.apps_fresh = true;

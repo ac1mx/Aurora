@@ -302,8 +302,10 @@ pub struct Library {
     dialog: Option<Dialog>,
     /// Games being uninstalled in the background: (name, progress, result).
     uninstalling: HashMap<AppId, Uninstalling>,
-    /// Installed build and branch per game, read from disk now and then.
-    builds: HashMap<AppId, (std::time::Instant, u64, String)>,
+    /// Per game: when its update check last ran, and whether an update would change files.
+    builds: HashMap<AppId, (std::time::Instant, bool)>,
+    /// Present only after Steam has resolved this account's current licenses.
+    license_rechecks: Option<HashSet<AppId>>,
     reports: HashMap<AppId, VerifyReport>,
     pending: Option<String>,
     events: HashMap<AppId, news::EventsSlot>,
@@ -428,6 +430,11 @@ impl Extension for Library {
     }
 
     fn on_event(&mut self, event: &client::Event, ctx: &mut Ctx) {
+        if matches!(event, client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. } | client::Event::Licenses { .. }
+            | client::Event::Apps(_) | client::Event::Link(_)) {
+            self.license_rechecks = None;
+            self.builds.clear();
+        }
         // An uninstall can end while another page is open.
         self.finish_uninstalls(ctx);
         if let Some(r) = &mut self.reviews {
@@ -504,7 +511,15 @@ impl Extension for Library {
                 self.send_cloud_settings(ctx);
                 self.auto_update(ctx);
             }
-            client::Event::GameStopped { .. } => self.auto_update(ctx),
+            client::Event::AppsResolved { recheck } => {
+                self.license_rechecks = Some(recheck.clone());
+                self.builds.clear();
+                self.record_quiet_builds(ctx);
+            }
+            client::Event::GameStopped { .. } => {
+                self.record_quiet_builds(ctx);
+                self.auto_update(ctx);
+            }
             client::Event::RelaunchForSteamDrm { app_id } => {
                 let Some(g) = ctx.local.games.iter().find(|g| g.app_id == *app_id).cloned() else { return };
                 ctx.toast(t!("{name} uses Steam DRM: starting it again through Steam", name = g.name.clone()));
@@ -550,6 +565,10 @@ impl Extension for Library {
             _ => {}
         }
         if let client::Event::DownloadFinished { app_id, result } = event {
+            self.builds.remove(app_id);
+            if result.is_ok() && let Some(ids) = &mut self.license_rechecks {
+                ids.remove(app_id);
+            }
             {
                 self.seen_finished.insert(*app_id);
                 match result {
@@ -3030,11 +3049,19 @@ impl Library {
     /// `repair`: re-download every file that doesn't match Steam's, not only
     /// what changed (after a failed verify).
     fn queue_download(&mut self, ctx: &mut Ctx, id: AppId, library: Option<std::path::PathBuf>, platform: String, repair: bool) {
+        let request = self.install_request(ctx, id, library, platform, repair);
+        ctx.send(Command::Install(request));
+        ctx.toast(t!("Added to downloads"));
+    }
+
+    /// What installing or updating `id` sends: the game's own settings
+    /// (branch, language, DLC) on top of where it lives.
+    fn install_request(&self, ctx: &Ctx, id: AppId, library: Option<std::path::PathBuf>, platform: String, repair: bool) -> client::download::InstallRequest {
         let s = self.games.get(&id).cloned().unwrap_or_default();
         let library = library.or_else(|| ctx.local.libraries.first().cloned()).unwrap_or_else(|| ctx.local.steam_root.clone());
         let steam_root = if ctx.local.steam_root.as_os_str().is_empty() { library.clone() } else { ctx.local.steam_root.clone() };
         let language = if s.language.is_empty() { i18n::language().steam_name().to_string() } else { s.language.clone() };
-        ctx.send(Command::Install(client::download::InstallRequest {
+        client::download::InstallRequest {
             app_id: id,
             library,
             steam_root,
@@ -3044,8 +3071,7 @@ impl Library {
             add_dlc: s.enabled_dlc.iter().copied().collect(),
             platform,
             repair,
-        }));
-        ctx.toast(t!("Added to downloads"));
+        }
     }
 
     fn add_shortcut(&mut self, ctx: &mut Ctx, id: AppId, g: &InstalledGame) {
@@ -3596,21 +3622,74 @@ impl Library {
         self.drm_notice(ui, &t, ctx);
     }
 
-    /// Is a newer build of the installed version out? (Cached: it reads the
-    /// game's manifest from disk.)
+    /// The newest build of `branch` Steam lists for the game (0: unknown).
+    fn latest_build(ctx: &Ctx, app_id: AppId, branch: &str) -> u64 {
+        ctx.state.apps.as_ref().and_then(|a| a.get(&app_id)).and_then(|o| o.branches.iter().find(|b| b.name == branch)).map(|b| b.build_id).unwrap_or(0)
+    }
+
+    /// Would an update download or remove anything for this account? Steam
+    /// bumps a build number for depots other regions or licenses use too.
+    fn content_changed(&self, ctx: &Ctx, g: &InstalledGame, branch: &str) -> bool {
+        let Some(apps) = ctx.state.apps.as_ref() else { return true };
+        let mut request = self.install_request(ctx, g.app_id, Some(g.library.clone()), String::new(), false);
+        request.branch = branch.to_string();
+        client::download::content_changed(apps, &request, ctx.state.steam_id)
+    }
+
+    /// Is there an update of the installed version that changes files? A
+    /// newer build that changes none of this account's content isn't one.
+    /// (Cached: it reads the game's manifest from disk.)
     fn needs_update(&mut self, ctx: &Ctx, g: &InstalledGame) -> bool {
         if g.state == model::InstallState::UpdateRequired {
             return true;
         }
         let now = std::time::Instant::now();
-        let stale = self.builds.get(&g.app_id).is_none_or(|(t, _, _)| now.duration_since(*t).as_secs() > 10);
+        let stale = self.builds.get(&g.app_id).is_none_or(|(t, _)| now.duration_since(*t).as_secs() > 10);
         if stale {
             let (build, branch) = local::manage::installed_build(g);
-            self.builds.insert(g.app_id, (now, build, branch));
+            let latest = Self::latest_build(ctx, g.app_id, &branch);
+            let recheck = self.license_rechecks.as_ref().is_some_and(|ids| ids.contains(&g.app_id));
+            let changed = build != 0 && latest != 0 && (latest != build || recheck) && self.content_changed(ctx, g, &branch);
+            self.builds.insert(g.app_id, (now, changed));
         }
-        let (_, build, branch) = &self.builds[&g.app_id];
-        let latest = ctx.state.apps.as_ref().and_then(|a| a.get(&g.app_id)).and_then(|o| o.branches.iter().find(|b| &b.name == branch)).map(|b| b.build_id).unwrap_or(0);
-        *build != 0 && latest != 0 && latest != *build
+        self.builds[&g.app_id].1
+    }
+
+    /// A newer build that changes nothing for this account needs no download:
+    /// note its number in the game's manifest, like a finished update would,
+    /// so Steam and the game see the build they expect. Only forward, and
+    /// only from a library resolved online for the current account.
+    fn record_quiet_builds(&mut self, ctx: &mut Ctx) {
+        if self.license_rechecks.is_none() || ctx.state.link != client::Link::Online || ctx.state.apps.is_none() {
+            return;
+        }
+        let games: Vec<InstalledGame> = ctx.local.games.iter().filter(|g| g.state == model::InstallState::Installed).cloned().collect();
+        let mut wrote = false;
+        for g in games {
+            let id = g.app_id;
+            let busy = ctx.state.downloads.get(&id).is_some_and(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed))
+                || ctx.state.download_queue.contains(&id)
+                || ctx.state.playing == Some(id)
+                || ctx.state.launching == Some(id)
+                || self.uninstalling.contains_key(&id)
+                || ctx.state.moving.contains_key(&id);
+            if busy {
+                continue;
+            }
+            let (build, branch) = local::manage::installed_build(&g);
+            let latest = Self::latest_build(ctx, id, &branch);
+            if build == 0 || latest <= build || self.content_changed(ctx, &g, &branch) {
+                continue;
+            }
+            match client::download::record_build(&g.library, id, latest) {
+                Ok(()) => wrote = true,
+                Err(e) => tracing::warn!("couldn't note build {latest} for {id}: {e}"),
+            }
+        }
+        if wrote {
+            self.builds.clear();
+            ctx.act(extensions::Action::ReloadLocal);
+        }
     }
 
     fn launch_args_for(&self, id: AppId) -> client::LaunchArgs {
@@ -5345,6 +5424,57 @@ impl crate::theme_renderer::LibraryHost for Library {
 #[cfg(test)]
 mod themed_library_tests {
     use super::*;
+
+    #[test]
+    fn quiet_build_waits_for_steam_and_rechecks_new_access() {
+        use client::Event;
+        let mut library = Library::default();
+        let (tx, _commands) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let theme = Theme::default();
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let mut state = client::State::default();
+        let mut local = local::LocalState::default();
+        let root = std::env::temp_dir().join(format!("aurora-quiet-{}", std::process::id()));
+        let dir = root.join("steamapps");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("appmanifest_620.acf");
+        let text = "AppState {\r\n\t\"buildid\" \"5\" \"LastOwner\" \"123\"\r\n InstalledDepots { 621 { manifest 10 } } }";
+        std::fs::write(&path, text).unwrap();
+        local.games.push(InstalledGame {
+            app_id: 620, name: "Test".into(), install_dir: dir.join("common/Test"), library: root.clone(),
+            size_on_disk: 0, last_updated: None, last_update_bytes: None, last_played: None,
+            playtime_minutes: None, state: model::InstallState::Installed,
+        });
+        let apps = |gid| Event::Apps(vec![model::OwnedApp {
+            app_id: 620,
+            branches: vec![model::Branch { name: "public".into(), build_id: 77, ..Default::default() }],
+            depots: vec![model::DepotInfo { id: 621, manifests: vec![("public".into(), gid, 1)], ..Default::default() }],
+            ..Default::default()
+        }]);
+        let mut send = |event| {
+            state.apply(&event);
+            let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            library.on_event(&event, &mut ctx);
+            library.needs_update(&ctx, &local.games[0])
+        };
+        assert!(!send(apps(10)));
+        send(Event::GameStopped { app_id: 620 });
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        assert!(send(apps(11)));
+        assert!(send(Event::AppsResolved { recheck: HashSet::new() }));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        send(apps(10));
+        assert!(!send(Event::AppsResolved { recheck: HashSet::new() }));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text.replace("\"5\"", "\"77\""));
+        send(Event::Licenses { count: 2 });
+        send(apps(11));
+        assert!(send(Event::AppsResolved { recheck: HashSet::from([620]) }));
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
 
     #[test]
     fn game_page_requests_family_again_after_account_switch() {
