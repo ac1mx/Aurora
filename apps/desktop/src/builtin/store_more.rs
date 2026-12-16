@@ -434,7 +434,7 @@ impl Store {
                 let te = child.add(
                     egui::TextEdit::singleline(text)
                         .font(w::font_semibold(12.5))
-                        .align(Align2::CENTER_TOP)
+                        .align(Align2::CENTER_CENTER)
                         .desired_width(num.width()),
                 );
                 w::autofocus(&te, *fresh);
