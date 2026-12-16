@@ -116,7 +116,7 @@ pub fn web_action(url: &str) -> Option<extensions::Action> {
 /// on Steam), like a browser. Call it before drawing the page: its widgets
 /// are added after, so they keep their own clicks and menus.
 pub fn page_url_menu(ui: &mut egui::Ui, url: &str) {
-    let resp = ui.interact(ui.max_rect(), ui.id().with("aurora-page-url-menu"), egui::Sense::click());
+    let resp = ui.interact(ui.max_rect(), ui.scope_id().with("aurora-page-url-menu"), egui::Sense::click());
     resp.context_menu(|ui| {
         if ui.button(format!("{}  {}", ui::icons::COPY, i18n::t!("Copy page URL"))).clicked() {
             ui.ctx().copy_text(url.to_string());

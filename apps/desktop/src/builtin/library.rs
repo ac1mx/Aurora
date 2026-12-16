@@ -3668,7 +3668,7 @@ impl Library {
         let steam_root = local::find_steam_root();
         let mut close = ui.input(|i| i.key_pressed(egui::Key::Escape));
         let mut play = false;
-        ui::widgets::modal(ui.ctx(), egui::Id::new(("drm-notice", id))).show(ui.ctx(), |ui| {
+        ui::widgets::modal(ui.ctx(), egui::Id::unique(("drm-notice", id))).show(ui.ctx(), |ui| {
             ui.set_width(480.0);
             ui.label(w::text(icons::SHIELD, 28.0, t.accent));
             ui.label(w::text_bold(t!("Before {name} starts", name = name), 20.0, t.text));
