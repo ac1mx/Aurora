@@ -540,9 +540,16 @@ fn parse_cloud(info: &vdf::Obj) -> Option<model::CloudConfig> {
             s.iter()
                 .filter_map(|(_, v)| {
                     let o = v.as_obj()?;
-                    // Skip rules for other systems.
+                    // Skip rules for other systems (keep Windows rules on Linux for Proton).
                     let platforms: Vec<String> = o.obj("platforms").map(|p| p.iter().filter_map(|(_, v)| v.as_str().map(|s| s.to_lowercase())).collect()).unwrap_or_default();
-                    if !platforms.is_empty() && !platforms.iter().any(|p| p == "windows" || p == "all") {
+                    let want = platforms.is_empty()
+                        || platforms.iter().any(|p| {
+                            p == "all"
+                                || p == "windows"
+                                || (cfg!(target_os = "linux") && p == "linux")
+                                || (cfg!(target_os = "macos") && p == "macos")
+                        });
+                    if !want {
                         return None;
                     }
                     Some(model::SaveRule {
@@ -555,7 +562,49 @@ fn parse_cloud(info: &vdf::Obj) -> Option<model::CloudConfig> {
                 .collect()
         })
         .unwrap_or_default();
-    (quota > 0 || !save_files.is_empty()).then_some(model::CloudConfig { quota, max_files: ufs.u64("maxnumfiles").unwrap_or(0) as u32, save_files })
+    let root_overrides: Vec<model::RootOverride> = ufs
+        .obj("rootoverrides")
+        .map(|ro| {
+            ro.iter()
+                .filter_map(|(_, v)| {
+                    let o = v.as_obj()?;
+                    let root = o.str("root").unwrap_or_default().to_string();
+                    let use_instead = o.str("useinstead").unwrap_or_default().to_string();
+                    if root.is_empty() || use_instead.is_empty() {
+                        return None;
+                    }
+                    let path_transforms = o
+                        .obj("pathtransforms")
+                        .map(|pt| {
+                            pt.iter()
+                                .filter_map(|(_, tv)| {
+                                    let to = tv.as_obj()?;
+                                    Some(model::PathTransform {
+                                        find: to.str("find").unwrap_or_default().to_string(),
+                                        replace: to.str("replace").unwrap_or_default().to_string(),
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Some(model::RootOverride {
+                        root,
+                        os: o.str("os").unwrap_or_default().to_string(),
+                        os_compare: o.str("oscompare").unwrap_or("=").to_string(),
+                        use_instead,
+                        add_path: o.str("addpath").unwrap_or_default().to_string(),
+                        path_transforms,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    (quota > 0 || !save_files.is_empty()).then_some(model::CloudConfig {
+        quota,
+        max_files: ufs.u64("maxnumfiles").unwrap_or(0) as u32,
+        save_files,
+        root_overrides,
+    })
 }
 
 fn parse_depots(info: &vdf::Obj) -> Vec<model::DepotInfo> {
@@ -679,6 +728,44 @@ mod tests {
         assert!(!d(431966).is_global_realm());
         assert_eq!(d(431967).realm, "steamglobal");
         assert!(d(431967).is_global_realm());
+    }
+
+    #[test]
+    fn parses_cloud_root_overrides_and_linux_rules() {
+        let text = r#""appinfo" { "appid" "367520" "common" { "name" "Hollow Knight" "type" "Game" }
+            "ufs" {
+                "quota" "10000000"
+                "maxnumfiles" "100"
+                "savefiles" {
+                    "0" { "root" "WinAppDataLocalLow" "path" "Team Cherry/Hollow Knight" "pattern" "*.dat" }
+                    "1" { "root" "LinuxXdgConfigHome" "path" "extra" "pattern" "*.sav" "platforms" { "1" "Linux" } }
+                }
+                "rootoverrides" {
+                    "0" {
+                        "root" "WinAppDataLocalLow"
+                        "os" "Linux"
+                        "oscompare" "="
+                        "useinstead" "LinuxXdgConfigHome"
+                        "pathtransforms" {
+                            "0" { "find" "Team Cherry/Hollow Knight" "replace" "unity3d/Team Cherry/Hollow Knight" }
+                        }
+                    }
+                }
+            } }"#;
+        let app = super::parse_app(367520, text).unwrap();
+        let cloud = app.cloud.unwrap();
+        assert_eq!(cloud.quota, 10_000_000);
+        assert_eq!(cloud.root_overrides.len(), 1);
+        assert_eq!(cloud.root_overrides[0].root, "WinAppDataLocalLow");
+        assert_eq!(cloud.root_overrides[0].os, "Linux");
+        assert_eq!(cloud.root_overrides[0].use_instead, "LinuxXdgConfigHome");
+        assert_eq!(cloud.root_overrides[0].path_transforms[0].find, "Team Cherry/Hollow Knight");
+        assert_eq!(cloud.root_overrides[0].path_transforms[0].replace, "unity3d/Team Cherry/Hollow Knight");
+        if cfg!(target_os = "linux") {
+            assert_eq!(cloud.save_files.len(), 2);
+        } else {
+            assert_eq!(cloud.save_files.len(), 1);
+        }
     }
 }
 
