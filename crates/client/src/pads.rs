@@ -1559,9 +1559,12 @@ mod platform {
                     note: None,
                 };
             }
+            // Fast polling only while something consumes it: the in-game feed or
+            // a live virtual pad. Merely watching for a pad to translate is slow.
+            let vpad_live = virtual_on && pads.iter().any(|o| o.vpad.is_some());
             let interval = if pads.is_empty() {
                 if game_active { 16 } else { 100 }
-            } else if game_active || virtual_on {
+            } else if game_active || vpad_live {
                 2
             } else {
                 12
