@@ -13,10 +13,10 @@ pub struct Output {
     client: IAudioClient,
     render: IAudioRenderClient,
     clock: IAudioClock,
-    volume: IAudioStreamVolume,
     event: HANDLE,
     buffer: u32,
     freq: u64,
+    volume: f32,
 
     pub channels: u16,
 }
@@ -46,10 +46,9 @@ impl Output {
             client.SetEventHandle(event)?;
             let render: IAudioRenderClient = client.GetService()?;
             let clock: IAudioClock = client.GetService()?;
-            let volume: IAudioStreamVolume = client.GetService()?;
             let buffer = client.GetBufferSize()?;
             let freq = clock.GetFrequency()?.max(1);
-            Ok(Self { client, render, clock, volume, event, buffer, freq, channels })
+            Ok(Self { client, render, clock, event, buffer, freq, volume: 1.0, channels })
         }
     }
 
@@ -63,15 +62,19 @@ impl Output {
         unsafe { self.client.GetCurrentPadding() }
     }
 
-    /// Write interleaved samples (a whole number of frames).
+    /// Write interleaved samples (a whole number of frames), scaled by the
+    /// current stream volume.
     pub fn write(&self, samples: &[f32]) -> Result<()> {
-        let frames = (samples.len() / self.channels as usize) as u32;
+        let ch = self.channels.max(1) as usize;
+        let frames = (samples.len() / ch) as u32;
         if frames == 0 {
             return Ok(());
         }
+        let count = frames as usize * ch;
         unsafe {
             let p = self.render.GetBuffer(frames)? as *mut f32;
-            std::ptr::copy_nonoverlapping(samples.as_ptr(), p, frames as usize * self.channels as usize);
+            let dst = std::slice::from_raw_parts_mut(p, count);
+            crate::engine::copy_scaled(dst, &samples[..count], self.volume);
             self.render.ReleaseBuffer(frames, 0)
         }
     }
@@ -99,9 +102,12 @@ impl Output {
         }
     }
 
-    pub fn set_volume(&self, v: f32) -> Result<()> {
-        let all = vec![v.clamp(0.0, 1.0); self.channels as usize];
-        unsafe { self.volume.SetAllVolumes(&all) }
+    /// Set linear gain (`0.0..=1.0`). Applied in software when writing PCM
+    /// frames so volume and mute work reliably with `AUTOCONVERTPCM` and
+    /// multi-channel / spatial-audio endpoints on Windows.
+    pub fn set_volume(&mut self, v: f32) -> Result<()> {
+        self.volume = crate::engine::clamp_gain(v);
+        Ok(())
     }
 
     /// Wait until the device wants more data (or the timeout passes).

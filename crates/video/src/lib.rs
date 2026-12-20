@@ -544,10 +544,12 @@ impl Player {
         self.sh.lock().muted
     }
     pub fn set_volume(&mut self, v: f32) {
-        self.sh.lock().volume = v.clamp(0.0, 1.0);
+        self.sh.lock().volume = engine::clamp_gain(v);
+        self.sh.notify();
     }
     pub fn set_muted(&mut self, m: bool) {
         self.sh.lock().muted = m;
+        self.sh.notify();
     }
     pub fn set_looping(&mut self, l: bool) {
         self.sh.lock().looping = l;

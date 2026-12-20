@@ -250,7 +250,7 @@ pub fn audio_thread(sh: Arc<Shared>) {
             if !st.paused && !st.auto_paused && now.duration_since(st.last_poll) > UNSEEN {
                 st.auto_paused = true;
             }
-            let vol = if st.muted { 0.0 } else { st.volume * st.volume };
+            let vol = effective_gain(st.volume, st.muted);
             (st.epoch, st.target, !st.paused && !st.auto_paused, vol, st.has_frame || st.video_eos)
         };
         if g != epoch {
@@ -396,5 +396,76 @@ pub fn audio_thread(sh: Arc<Shared>) {
             let st = sh.lock();
             drop(sh.wait(st, if want { 20 } else { 100 }));
         }
+    }
+}
+
+/// Clamp a linear gain or volume to `0.0..=1.0`, treating non-finite values as silence.
+pub(crate) fn clamp_gain(v: f32) -> f32 {
+    if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
+}
+
+/// Effective linear amplitude gain for a player's `(volume, muted)` state.
+/// Uses a quadratic curve so the slider feels perceptual, and returns `0.0` when muted.
+pub(crate) fn effective_gain(volume: f32, muted: bool) -> f32 {
+    if muted {
+        return 0.0;
+    }
+    let v = clamp_gain(volume);
+    v * v
+}
+
+/// Copy `src` into `dst` (up to the shorter slice length), scaling each PCM sample by `gain`.
+pub(crate) fn copy_scaled(dst: &mut [f32], src: &[f32], gain: f32) {
+    let n = dst.len().min(src.len());
+    let g = clamp_gain(gain);
+    if g == 0.0 {
+        dst[..n].fill(0.0);
+    } else if g == 1.0 {
+        dst[..n].copy_from_slice(&src[..n]);
+    } else {
+        for (d, &s) in dst[..n].iter_mut().zip(&src[..n]) {
+            *d = s * g;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_gain_respects_mute_curve_and_bounds() {
+        assert_eq!(effective_gain(0.7, true), 0.0);
+        assert_eq!(effective_gain(1.0, true), 0.0);
+        assert_eq!(effective_gain(0.0, false), 0.0);
+        assert!((effective_gain(0.5, false) - 0.25).abs() < 1e-6);
+        assert!((effective_gain(0.7, false) - 0.49).abs() < 1e-6);
+        assert_eq!(effective_gain(1.0, false), 1.0);
+        assert_eq!(effective_gain(2.5, false), 1.0);
+        assert_eq!(effective_gain(-0.5, false), 0.0);
+        assert_eq!(effective_gain(f32::NAN, false), 0.0);
+        assert_eq!(effective_gain(f32::INFINITY, false), 0.0);
+    }
+
+    #[test]
+    fn copy_scaled_handles_mute_attenuation_unity_and_non_finite() {
+        let src = [-1.0_f32, -0.5, 0.25, 0.8];
+        let mut dst = [9.0_f32; 4];
+
+        copy_scaled(&mut dst, &src, 0.0);
+        assert_eq!(dst, [0.0, 0.0, 0.0, 0.0]);
+
+        copy_scaled(&mut dst, &src, 0.25);
+        assert_eq!(dst, [-0.25, -0.125, 0.0625, 0.2]);
+
+        copy_scaled(&mut dst, &src, 1.0);
+        assert_eq!(dst, src);
+
+        // Non-finite gain or samples must never leak NaN when muted.
+        let bad = [f32::NAN, f32::INFINITY, -0.5, 0.5];
+        copy_scaled(&mut dst, &bad, 0.0);
+        assert_eq!(dst, [0.0, 0.0, 0.0, 0.0]);
+        copy_scaled(&mut dst, &src, f32::NAN);
+        assert_eq!(dst, [0.0, 0.0, 0.0, 0.0]);
     }
 }

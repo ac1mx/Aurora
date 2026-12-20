@@ -116,11 +116,11 @@ impl Output {
 
     pub fn write(&mut self, samples: &[f32]) -> Result<()> {
         if !self.running {
-            self.held.extend(samples.iter().map(|s| s * self.volume));
+            self.held.extend_from_slice(samples);
             return Ok(());
         }
-        self.scratch.clear();
-        self.scratch.extend(samples.iter().map(|s| s * self.volume));
+        self.scratch.resize(samples.len(), 0.0);
+        crate::engine::copy_scaled(&mut self.scratch, samples, self.volume);
         self.send()
     }
 
@@ -149,11 +149,10 @@ impl Output {
     /// Send what was held; the server plays once enough is buffered.
     pub fn start(&mut self) -> Result<()> {
         self.running = true;
-        self.scratch = std::mem::take(&mut self.held);
-        let r = self.send();
-        self.held = std::mem::take(&mut self.scratch);
+        self.scratch.resize(self.held.len(), 0.0);
+        crate::engine::copy_scaled(&mut self.scratch, &self.held, self.volume);
         self.held.clear();
-        r
+        self.send()
     }
 
     /// Later writes wait for [`start`](Self::start); what the server already
@@ -175,7 +174,7 @@ impl Output {
     }
 
     pub fn set_volume(&mut self, v: f32) -> Result<()> {
-        self.volume = v.clamp(0.0, 1.0);
+        self.volume = crate::engine::clamp_gain(v);
         Ok(())
     }
 
