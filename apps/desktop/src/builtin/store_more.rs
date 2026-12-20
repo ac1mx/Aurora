@@ -99,7 +99,8 @@ impl Store {
 
     pub(super) fn browse_page(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         let mut f = self.filters.clone();
-        f.hidden_descriptors = self.hidden.iter().copied().collect();
+        // The AI pseudo descriptors are filtered client-side below, not by Steam.
+        f.hidden_descriptors = self.hidden.iter().copied().filter(|d| !store::browse::is_pseudo_descriptor(*d)).collect();
         if self.query.as_ref().is_none_or(|(key, page, _)| *key != f || *page != self.browse_page) {
             let (api, ff, start) = (self.api.clone(), f.clone(), self.browse_page * 48);
             let slot = self.fetch(async move { api.query(&ff, start, 48).await.map(std::sync::Arc::new) });
@@ -120,6 +121,8 @@ impl Store {
                         let (items, total) = result.as_ref();
                         let owned = |id: &AppId| ctx.state.owns_app(*id);
                         let items: Vec<_> = items.iter().filter(|i| !self.hide_owned || !owned(&i.app_id)).collect();
+                        // Steam's query can't exclude AI games: filter client-side (unknown = shown until known).
+                        let items: Vec<_> = if self.ai_filter_on() { items.into_iter().filter(|i| self.safe(i.app_id) != Some(false)).collect() } else { items };
                         ui.label(w::text(t!("{n} results", n = total), 13.5, t.text_dim));
                         ui.add_space(8.0);
                         for it in &items {

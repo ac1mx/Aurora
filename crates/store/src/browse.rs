@@ -10,6 +10,23 @@ use std::collections::HashMap;
 const API: &str = "https://api.steampowered.com";
 const VIDEO: &str = "https://video.akamai.steamstatic.com/store_trailers";
 const IMAGES: &str = "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps";
+const STORE: &str = "https://store.steampowered.com";
+
+/// Pseudo content descriptor: the developer filled in Steam's "AI Generated
+/// Content Disclosure". Never sent to Steam; only used for local filtering.
+pub const AI_DISCLOSED: u32 = 1001;
+/// Pseudo content descriptor: flagged by the AI Check curators for AI
+/// content the store page doesn't disclose (or describes inaccurately).
+pub const AI_FLAGGED: u32 = 1002;
+/// Steam curators that review games for AI-generated content. Their
+/// "Not Recommended" reviews mark undisclosed or misdescribed AI use.
+/// steamcommunity.com/groups/AI_Check (a curator holds at most 2000 reviews).
+pub const AI_CHECK_CURATORS: [u32; 2] = [45255963, 45505925];
+
+/// True for descriptor ids that exist only in Aurora.
+pub fn is_pseudo_descriptor(id: u32) -> bool {
+    id == AI_DISCLOSED || id == AI_FLAGGED
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct Reviews {
@@ -38,6 +55,8 @@ pub struct BrowseInfo {
     pub tags: Vec<u32>,
     pub trailers: Vec<Trailer>,
     pub content_descriptors: Vec<u32>,
+    /// The developer's "AI Generated Content Disclosure" text, if any.
+    pub ai_notes: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -54,15 +73,44 @@ pub struct NewsItem {
 
 impl StoreClient {
     /// Review summary, tags and trailers for a batch of apps.
-    pub async fn browse(&self, ids: &[AppId]) -> Result<Vec<BrowseInfo>> {
+    /// `ai_notes`: also ask for the developer's AI disclosure (a much larger answer).
+    pub async fn browse(&self, ids: &[AppId], ai_notes: bool) -> Result<Vec<BrowseInfo>> {
         let input = serde_json::json!({
             "ids": ids.iter().map(|id| serde_json::json!({ "appid": id })).collect::<Vec<_>>(),
             "context": { "language": self.language, "country_code": self.country.to_uppercase() },
-            "data_request": { "include_reviews": true, "include_tag_count": 12, "include_trailers": true }
+            "data_request": { "include_reviews": true, "include_tag_count": 12, "include_trailers": true, "include_extra_details": ai_notes }
         });
         let req = self.http.get(format!("{API}/IStoreBrowseService/GetItems/v1/")).query(&[("input_json", input.to_string())]);
         let resp: Envelope<RawItems> = self.cached_json(req, crate::DETAILS_FOR).await?;
         Ok(resp.response.store_items.into_iter().map(BrowseInfo::from).collect())
+    }
+
+    /// App ids the AI Check curators flag as "Not Recommended" for AI content
+    /// that the store page doesn't disclose, from all their curator pages.
+    pub async fn ai_flagged(&self) -> Result<std::collections::BTreeSet<AppId>> {
+        let mut out = std::collections::BTreeSet::new();
+        for clan in AI_CHECK_CURATORS {
+            let mut start = 0u32;
+            // `curations=1` lists only the Not Recommended reviews (~1 page each).
+            for _ in 0..20 {
+                let url = format!(
+                    "{STORE}/curator/{clan}/ajaxgetfilteredrecommendations/render/?query=&start={start}&count=100&tagids=&sort=recent&app_types=&curations=1&reset=false"
+                );
+                let page: RawCuratorPage =
+                    self.http.get(url).timeout(std::time::Duration::from_secs(20)).send().await?.error_for_status()?.json().await?;
+                let (flagged, seen) = parse_curator_page(&page.results_html);
+                // A partial list would silently replace the full one: fail instead.
+                if page.success != 1 || (start == 0 && seen == 0 && page.total_count > 0) {
+                    return Err(crate::Error::Unexpected(format!("curator {clan} page {start}: success {}, {seen} reviews", page.success)));
+                }
+                out.extend(flagged);
+                start += seen;
+                if seen == 0 || start >= page.total_count {
+                    break;
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Localized names for all store tags.
@@ -161,6 +209,35 @@ fn strip_bbcode(s: &str) -> String {
 }
 
 #[derive(Deserialize)]
+struct RawCuratorPage {
+    #[serde(default)]
+    success: i32,
+    #[serde(default)]
+    results_html: String,
+    #[serde(default)]
+    total_count: u32,
+}
+
+/// Parses one page of curator recommendations: the app ids reviewed as
+/// "Not Recommended", and how many reviews the page held.
+fn parse_curator_page(html: &str) -> (Vec<AppId>, u32) {
+    let mut flagged = Vec::new();
+    let mut seen = 0;
+    // Each review is a `recommendation` block: capsule (data-ds-appid) then
+    // the verdict class (`color_not_recommended`, `color_informational`, ...).
+    for block in html.split("class=\"recommendation\"").skip(1) {
+        let Some(id) = block.split("data-ds-appid=\"").nth(1).and_then(|r| r.split('"').next()).and_then(|v| v.parse::<AppId>().ok()) else {
+            continue;
+        };
+        seen += 1;
+        if block.contains("color_not_recommended") {
+            flagged.push(id);
+        }
+    }
+    (flagged, seen)
+}
+
+#[derive(Deserialize)]
 struct Envelope<T> {
     response: T,
 }
@@ -181,6 +258,12 @@ struct RawItem {
     trailers: Option<RawTrailers>,
     #[serde(default)]
     content_descriptorids: Vec<u32>,
+    extra_details: Option<RawExtraDetails>,
+}
+
+#[derive(Deserialize)]
+struct RawExtraDetails {
+    content_survey_ai_notes: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -247,6 +330,7 @@ impl From<RawItem> for BrowseInfo {
                 hls: t.adaptive_trailers.iter().find(|a| a.encoding == "hls_h264").map(|a| format!("{VIDEO}/{}", a.cdn_path)),
             })
             .collect();
+        let ai_notes = r.extra_details.and_then(|e| e.content_survey_ai_notes).map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
         BrowseInfo {
             app_id: r.appid,
             reviews: r.reviews.and_then(|r| r.summary_filtered).filter(|s| s.review_count > 0).map(|s| Reviews {
@@ -258,6 +342,7 @@ impl From<RawItem> for BrowseInfo {
             tags: r.tagids,
             trailers,
             content_descriptors: r.content_descriptorids,
+            ai_notes,
         }
     }
 }
@@ -307,7 +392,22 @@ struct RawNewsItem {
 
 #[cfg(test)]
 mod tests {
-    use super::{RawTag, parse_tags};
+    use super::{BrowseInfo, RawItem, RawTag, parse_curator_page, parse_tags};
+
+    #[test]
+    fn reads_ai_disclosure() {
+        let with: RawItem = serde_json::from_str(r#"{"appid":1,"extra_details":{"content_survey_ai_notes":" Voices are generated. "}}"#).unwrap();
+        let blank: RawItem = serde_json::from_str(r#"{"appid":2,"extra_details":{"content_survey_ai_notes":" "}}"#).unwrap();
+        assert_eq!(BrowseInfo::from(with).ai_notes.as_deref(), Some("Voices are generated."));
+        assert_eq!(BrowseInfo::from(blank).ai_notes, None);
+    }
+
+    #[test]
+    fn curator_page_keeps_only_not_recommended() {
+        let html = r#"<div class="recommendation" ><a data-ds-appid="10" data-ds-itemkey="App_10"></a><a data-ds-appid="10"></a><span class="color_not_recommended">x</span></div>
+<div class="recommendation" ><a data-ds-appid="20"></a><span class="color_informational">y</span></div>"#;
+        assert_eq!(parse_curator_page(html), (vec![10], 2));
+    }
 
     #[test]
     fn strips_bbcode() {

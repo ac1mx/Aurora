@@ -173,10 +173,10 @@ impl Store {
                 });
         });
 
-        if !self.allowed.contains(&id) && self.details_mature(id) {
-            self.mature_gate(ui, t, id);
-        } else {
-            self.app_page(ui, t, ctx, id);
+        match if self.allowed.contains(&id) { Some(false) } else { self.gated(id) } {
+            Some(true) => self.mature_gate(ui, t, id),
+            Some(false) => self.app_page(ui, t, ctx, id),
+            None => w::loading(ui, t, t!("Loading game…")),
         }
     }
 
