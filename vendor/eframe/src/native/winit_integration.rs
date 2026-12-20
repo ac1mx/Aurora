@@ -237,3 +237,144 @@ pub(crate) fn on_accesskit_window_event(
         }
     }
 }
+
+/// Build a synthetic primary-button release for `viewport_id` using that
+/// viewport's own pointer state.
+pub(crate) fn primary_release_event(
+    egui_ctx: &egui::Context,
+    viewport_id: ViewportId,
+) -> egui::Event {
+    let (pos, modifiers) = egui_ctx.input_for(viewport_id, |i| {
+        (
+            i.pointer.latest_pos().unwrap_or(egui::Pos2::ZERO),
+            i.modifiers,
+        )
+    });
+    egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers,
+    }
+}
+
+/// Build release events for any pointer buttons `egui` still thinks are down
+/// in `viewport_id`.
+pub(crate) fn stuck_pointer_release_events(
+    egui_ctx: &egui::Context,
+    viewport_id: ViewportId,
+) -> Vec<egui::Event> {
+    const BUTTONS: [egui::PointerButton; 5] = [
+        egui::PointerButton::Primary,
+        egui::PointerButton::Secondary,
+        egui::PointerButton::Middle,
+        egui::PointerButton::Extra1,
+        egui::PointerButton::Extra2,
+    ];
+    let (pos, modifiers, down) = egui_ctx.input_for(viewport_id, |i| {
+        (
+            i.pointer.latest_pos().unwrap_or(egui::Pos2::ZERO),
+            i.modifiers,
+            BUTTONS.map(|b| i.pointer.button_down(b)),
+        )
+    });
+    BUTTONS
+        .into_iter()
+        .zip(down)
+        .filter_map(|(button, is_down)| {
+            is_down.then_some(egui::Event::PointerButton {
+                pos,
+                button,
+                pressed: false,
+                modifiers,
+            })
+        })
+        .collect()
+}
+
+/// Synthesize a primary-button release after `StartDrag` / `BeginResize` hands
+/// pointer tracking over to the compositor/WM, which otherwise swallows the OS
+/// mouse-up and leaves egui thinking the button is still held (emilk/egui#7959).
+pub(crate) fn release_primary_after_wm_drag(
+    egui_ctx: &egui::Context,
+    egui_winit: &mut egui_winit::State,
+    viewport_id: ViewportId,
+) {
+    let event = primary_release_event(egui_ctx, viewport_id);
+    egui_winit.egui_input_mut().events.push(event);
+    egui_ctx.request_repaint_of(viewport_id);
+}
+
+/// Release any pointer buttons egui still thinks are pressed when the window
+/// loses focus, so focus theft mid-click cannot leave a drag stuck.
+pub(crate) fn release_stuck_pointer_buttons(
+    egui_ctx: &egui::Context,
+    egui_winit: &mut egui_winit::State,
+    viewport_id: ViewportId,
+) {
+    let events = stuck_pointer_release_events(egui_ctx, viewport_id);
+    if !events.is_empty() {
+        egui_winit.egui_input_mut().events.extend(events);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pointer_release_helpers_read_target_viewport_not_root() {
+        let ctx = egui::Context::default();
+        let child_id = ViewportId::from_hash_of("friends-child");
+        let root_pos = egui::pos2(12.0, 34.0);
+        let child_pos = egui::pos2(240.0, 180.0);
+
+        let root_out = ctx.run_ui(
+            egui::RawInput {
+                viewport_id: ViewportId::ROOT,
+                events: vec![egui::Event::PointerMoved(root_pos)],
+                ..Default::default()
+            },
+            |_| {},
+        );
+        let _ = root_out.textures_delta;
+
+        let child_out = ctx.run_ui(
+            egui::RawInput {
+                viewport_id: child_id,
+                events: vec![
+                    egui::Event::PointerMoved(child_pos),
+                    egui::Event::PointerButton {
+                        pos: child_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |_| {},
+        );
+        let _ = child_out.textures_delta;
+
+        assert!(stuck_pointer_release_events(&ctx, ViewportId::ROOT).is_empty());
+        assert_eq!(
+            stuck_pointer_release_events(&ctx, child_id),
+            vec![egui::Event::PointerButton {
+                pos: child_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        );
+        assert_eq!(
+            primary_release_event(&ctx, child_id),
+            egui::Event::PointerButton {
+                pos: child_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }
+        );
+    }
+}

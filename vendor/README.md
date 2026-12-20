@@ -23,6 +23,14 @@ the in-game overlay responsive on Wayland.
   dropping that viewport (so `eglDestroySurface` is not deferred past
   `wl_surface_destroy` on Wayland), and recover from `BadSurface` on
   `swap_buffers` by dropping and recreating the surface instead of exiting.
+- `native/winit_integration.rs`, `native/glow_integration.rs`,
+  `native/wgpu_integration.rs`: after `ViewportCommand::StartDrag` or
+  `ViewportCommand::BeginResize` hands pointer tracking to the window manager
+  / compositor (which swallows the OS mouse-up, emilk/egui#7959), inject a
+  synthetic primary-button release so egui doesn't stay stuck with the mouse
+  down (which forced users to click twice on the titlebar, edges, or UI). Also
+  release any pointer buttons egui still considers pressed when
+  `WindowEvent::Focused(false)` arrives.
 
 ## epaint
 

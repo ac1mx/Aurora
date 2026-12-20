@@ -968,6 +968,8 @@ impl WgpuWinitRunning<'_> {
             shared.resized_viewport = None;
         }
 
+        let mut lost_focus = false;
+
         match event {
             winit::event::WindowEvent::Focused(focused) => {
                 let focused = if cfg!(target_os = "macos")
@@ -983,6 +985,7 @@ impl WgpuWinitRunning<'_> {
                     *focused
                 };
 
+                lost_focus = !focused;
                 shared.focused_viewport = focused.then_some(viewport_id).flatten();
             }
 
@@ -1062,11 +1065,19 @@ impl WgpuWinitRunning<'_> {
         let event_response = viewport_id
             .and_then(|viewport_id| {
                 let viewport = shared.viewports.get_mut(&viewport_id)?;
-                Some(integration.on_window_event(
+                let response = integration.on_window_event(
                     viewport.window.as_deref()?,
                     viewport.egui_winit.as_mut()?,
                     event,
-                ))
+                );
+                if lost_focus {
+                    super::winit_integration::release_stuck_pointer_buttons(
+                        &integration.egui_ctx,
+                        viewport.egui_winit.as_mut()?,
+                        viewport_id,
+                    );
+                }
+                Some(response)
             })
             .unwrap_or_default();
 
@@ -1103,6 +1114,12 @@ impl Viewport {
         self.deferred_commands.append(&mut commands);
 
         if let Some(window) = self.window.as_ref() {
+            let started_wm_drag = self.deferred_commands.iter().any(|cmd| {
+                matches!(
+                    cmd,
+                    egui::ViewportCommand::StartDrag | egui::ViewportCommand::BeginResize(_)
+                )
+            });
             egui_winit::process_viewport_commands(
                 egui_ctx,
                 &mut self.info,
@@ -1110,6 +1127,13 @@ impl Viewport {
                 window,
                 &mut self.actions_requested,
             );
+            if started_wm_drag && let Some(egui_winit) = &mut self.egui_winit {
+                super::winit_integration::release_primary_after_wm_drag(
+                    egui_ctx,
+                    egui_winit,
+                    self.ids.this,
+                );
+            }
         }
     }
 

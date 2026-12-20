@@ -231,6 +231,12 @@ impl Viewport {
         self.deferred_commands.append(&mut commands);
 
         if let Some(window) = &self.window {
+            let started_wm_drag = self.deferred_commands.iter().any(|cmd| {
+                matches!(
+                    cmd,
+                    egui::ViewportCommand::StartDrag | egui::ViewportCommand::BeginResize(_)
+                )
+            });
             egui_winit::process_viewport_commands(
                 egui_ctx,
                 &mut self.info,
@@ -238,6 +244,13 @@ impl Viewport {
                 window,
                 &mut self.actions_requested,
             );
+            if started_wm_drag && let Some(egui_winit) = &mut self.egui_winit {
+                super::winit_integration::release_primary_after_wm_drag(
+                    egui_ctx,
+                    egui_winit,
+                    self.ids.this,
+                );
+            }
         }
     }
 }
@@ -1291,6 +1304,7 @@ impl GlowWinitRunning<'_> {
         //
         // See: https://github.com/emilk/egui/issues/903
         let mut repaint_asap = false;
+        let mut lost_focus = false;
 
         match event {
             winit::event::WindowEvent::Focused(focused) => {
@@ -1307,6 +1321,7 @@ impl GlowWinitRunning<'_> {
                     *focused
                 };
 
+                lost_focus = !focused;
                 glutin.focused_viewport = focused.then_some(viewport_id).flatten();
             }
 
@@ -1392,6 +1407,13 @@ impl GlowWinitRunning<'_> {
                     (&viewport.window, &mut viewport.egui_winit)
                 {
                     event_response = self.integration.on_window_event(window, egui_winit, event);
+                    if lost_focus {
+                        super::winit_integration::release_stuck_pointer_buttons(
+                            &self.integration.egui_ctx,
+                            egui_winit,
+                            viewport_id,
+                        );
+                    }
                 }
             } else {
                 log::trace!("Ignoring event: no viewport for {viewport_id:?}");
