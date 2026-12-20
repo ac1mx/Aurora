@@ -182,7 +182,7 @@ pub fn install_zip(zip_path: &Path, themes_dir: &Path) -> Result<ThemeMeta, Erro
             }
         }
         // Re-validate the extracted staged manifest and layout before publishing.
-        let staged_manifest_text = crate::read_bounded_text(&tmp_dir.join("theme.toml"), MAX_TOML_BYTES)?;
+        let staged_manifest_text = crate::read_bounded_text(&tmp_dir, &tmp_dir.join("theme.toml"), MAX_TOML_BYTES)?;
         let staged_manifest = ThemeManifest::parse(&staged_manifest_text)?;
         if staged_manifest.meta.id != manifest.meta.id {
             return Err(Error::InvalidManifest("staged theme id mismatch".into()));
@@ -191,7 +191,7 @@ pub fn install_zip(zip_path: &Path, themes_dir: &Path) -> Result<ThemeMeta, Erro
         if let Some(staged_layout_path) = crate::manifest::safe_rel_path(&tmp_dir, staged_layout_rel)
             && staged_layout_path.is_file()
         {
-            let staged_layout_text = crate::read_bounded_text(&staged_layout_path, MAX_TOML_BYTES)?;
+            let staged_layout_text = crate::read_bounded_text(&tmp_dir, &staged_layout_path, MAX_TOML_BYTES)?;
             LayoutTree::parse(&staged_layout_text).map_err(Error::InvalidLayout)?;
         }
         Ok(())
@@ -217,14 +217,14 @@ pub fn install_folder(src_dir: &Path, themes_dir: &Path) -> Result<ThemeMeta, Er
     if !manifest_path.is_file() {
         return Err(Error::MissingManifest);
     }
-    let manifest_text = crate::read_bounded_text(&manifest_path, MAX_TOML_BYTES)?;
+    let manifest_text = crate::read_bounded_text(src_dir, &manifest_path, MAX_TOML_BYTES)?;
     let manifest = ThemeManifest::parse(&manifest_text)?;
 
     let layout_rel = manifest.layout_file.as_deref().unwrap_or("layout.toml");
     let layout_path = crate::manifest::safe_rel_path(src_dir, layout_rel)
         .ok_or_else(|| Error::UnsafePath(layout_rel.to_string()))?;
     if layout_path.is_file() {
-        let layout_text = crate::read_bounded_text(&layout_path, MAX_TOML_BYTES)?;
+        let layout_text = crate::read_bounded_text(src_dir, &layout_path, MAX_TOML_BYTES)?;
         LayoutTree::parse(&layout_text).map_err(Error::InvalidLayout)?;
     }
 
@@ -336,7 +336,7 @@ fn copy_dir_safe(
             fs::create_dir_all(&target)?;
             copy_dir_safe(&entry.path(), &target, depth + 1, entry_count, file_count, total_bytes)?;
         } else if file_type.is_file() {
-            let src_file = match crate::open_regular_no_symlinks(&entry.path()) {
+            let src_file = match crate::open_regular_no_symlinks(src, &entry.path()) {
                 Ok(f) => f,
                 Err(Error::UnsafePath(_)) => continue,
                 Err(e) => return Err(e),

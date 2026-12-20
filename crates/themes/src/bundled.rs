@@ -330,7 +330,7 @@ fn sync_bundled_list(
                     continue;
                 }
 
-                let Ok(raw) = crate::read_bounded_text(&manifest_path, MAX_TOML_BYTES) else {
+                let Ok(raw) = crate::read_bounded_text(&dir, &manifest_path, MAX_TOML_BYTES) else {
                     continue;
                 };
                 let Ok(installed_manifest) = ThemeManifest::parse(&raw) else {
