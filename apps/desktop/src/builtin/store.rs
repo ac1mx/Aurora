@@ -841,6 +841,55 @@ fn pad_margin(ui: &Ui, max: f32) -> f32 {
     ((ui.available_width() - max) / 2.0).max(28.0)
 }
 
+const SUBNAV_ITEM_SPACING: f32 = 6.0;
+const SUBNAV_SEARCH_LEADING_SPACE: f32 = 4.0;
+const SUBNAV_RIGHT_GAP: f32 = 8.0;
+const SUBNAV_MIN_SEARCH_W: f32 = 120.0;
+const SUBNAV_SAVED_TAB_MIN_SEARCH_W: f32 = 150.0;
+const SUBNAV_MAX_SEARCH_W: f32 = 320.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SubnavMiddleLayout {
+    /// Whether the saved search shortcut tab fits on the primary row alongside the search box.
+    show_saved_tab_inline: bool,
+    /// Width of the search box on the primary row, or `None` when it wraps to a second row.
+    inline_search_width: Option<f32>,
+}
+
+/// Decides how the optional saved-search tab and the Store search field fit into
+/// the remaining width between the left navigation tabs and the right-aligned
+/// Wishlist/Cart tabs.
+///
+/// The search box always takes priority over the saved-search tab, never exceeds
+/// the space available before the right-aligned tabs, and wraps to a second row
+/// instead of disappearing when the primary row is too narrow.
+fn plan_subnav_middle(available_width: f32, right_tabs_width: f32, saved_tab_width: Option<f32>) -> SubnavMiddleLayout {
+    let middle_space = (available_width - right_tabs_width - SUBNAV_RIGHT_GAP).max(0.0);
+
+    if let Some(tab_w) = saved_tab_width {
+        let after_tab = middle_space - tab_w - SUBNAV_ITEM_SPACING - SUBNAV_SEARCH_LEADING_SPACE;
+        if after_tab >= SUBNAV_SAVED_TAB_MIN_SEARCH_W {
+            return SubnavMiddleLayout {
+                show_saved_tab_inline: true,
+                inline_search_width: Some(after_tab.min(SUBNAV_MAX_SEARCH_W)),
+            };
+        }
+    }
+
+    let search_space = middle_space - SUBNAV_SEARCH_LEADING_SPACE;
+    if search_space >= SUBNAV_MIN_SEARCH_W {
+        SubnavMiddleLayout {
+            show_saved_tab_inline: false,
+            inline_search_width: Some(search_space.min(SUBNAV_MAX_SEARCH_W)),
+        }
+    } else {
+        SubnavMiddleLayout {
+            show_saved_tab_inline: false,
+            inline_search_width: None,
+        }
+    }
+}
+
 impl Store {
     fn front_data(&self) -> Option<Result<Arc<StoreFront>, String>> {
         match &*self.front.as_ref()?.lock().unwrap() {
@@ -850,82 +899,113 @@ impl Store {
         }
     }
 
-    /// Single-line Store bar: Home, Browse dropdown (filters + lists), Discovery queue,
+    /// Store bar: Home, Browse dropdown (filters + lists), Discovery queue,
     /// search-as-you-type search box, and Wishlist & Cart on the right.
+    /// Wraps the search box onto a second row if the primary row is too narrow.
     fn subnav(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         let width = ui.available_width();
         let (bar, _) = ui.allocate_exact_size(vec2(width, 36.0), Sense::hover());
-        let mut row = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(Layout::left_to_right(Align::Center)));
-        let ui = &mut row;
-        ui.spacing_mut().item_spacing.x = 6.0;
-
-        if w::nav_tab_icon(ui, t, Some(icons::SPARKLE), t!("Featured"), self.view == View::Home, 34.0).clicked() {
-            self.open(View::Home);
-        }
-        let in_browse = matches!(self.view, View::Browse | View::Section(_));
-        let browse_btn = w::nav_tab_icon(ui, t, Some(icons::SLIDERS), &format!("{}  {}", t!("Browse|store"), icons::CARET_DOWN), in_browse, 34.0);
-        egui::Popup::from_toggle_button_response(&browse_btn).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).width(230.0).show(|ui| {
-            w::menu_spacing(ui);
-            if w::menu_item(ui, t, icons::SLIDERS, t!("All games, with filters")).clicked() {
-                self.open(View::Browse);
-                ui.close();
-            }
-            let front = self.front_data().and_then(Result::ok);
-            for s in front.as_deref().into_iter().flat_map(|(_, sections)| sections) {
-                let icon = match s.id.as_str() {
-                    "specials" => icons::TAG,
-                    "top_sellers" => icons::FIRE,
-                    "new_releases" => icons::STAR,
-                    _ => icons::CALENDAR,
-                };
-                if w::menu_item(ui, t, icon, &i18n::tr_dyn(&s.title)).clicked() {
-                    self.open(View::Section(s.id.clone()));
-                    ui.close();
-                }
-            }
-        });
-        if ctx.state.steam_id != 0
-            && w::nav_tab_icon(ui, t, Some(icons::STACK), t!("Discovery queue"), matches!(self.view, View::Discovery(_)), 34.0).clicked()
-        {
-            self.open(View::Discovery(0));
-        }
-        if w::nav_tab_icon(ui, t, Some(icons::GIFT), t!("Points Shop"), self.view == View::Points, 34.0).clicked() {
-            self.open(View::Points);
-        }
-        if let Some((q, _)) = &self.search {
-            let q = q.clone();
+        let tab_w = |lbl: &str| ui.painter().layout_no_wrap(lbl.to_string(), w::font_medium(13.0), t.text).size().x + 48.0;
+        let saved_tab = self.search.as_ref().map(|(q, _)| {
             let (label, view) = match q.split_once(':') {
                 Some((kind, name)) if kind == "developer" || kind == "publisher" => (name.to_string(), View::Creator(kind.to_string(), name.to_string())),
                 _ => (format!("“{q}”"), View::Search(q.clone())),
             };
-            if ui.available_width() > 540.0 && w::nav_tab_icon(ui, t, Some(icons::SEARCH), &label, self.view == view, 34.0).clicked() {
-                self.open(view);
-            }
-        }
-
+            let w = tab_w(&label);
+            (label, view, w)
+        });
         let cart = ctx.state.cart.as_ref().map(|c| c.len()).unwrap_or(0);
         let wish = self.wishlist_entries(ctx).map(|w| w.len()).unwrap_or(0);
         let cart_label = format!("{} ({cart})", t!("Cart"));
         let wish_label = format!("{} ({wish})", t!("Wishlist"));
-        let tab_w = |lbl: &str| ui.painter().layout_no_wrap(lbl.to_string(), w::font_medium(13.0), t.text).size().x + 48.0;
-        let right_reserve = tab_w(&cart_label) + if ctx.state.steam_id != 0 { tab_w(&wish_label) + 6.0 } else { 0.0 } + 16.0;
-        let search_w = (ui.available_width() - right_reserve).clamp(150.0, 320.0);
-        if ui.available_width() > right_reserve + 90.0 {
-            ui.add_space(4.0);
-            self.search_box(ui, t, ctx, search_w);
+        let right_tabs_w = tab_w(&cart_label) + if ctx.state.steam_id != 0 { tab_w(&wish_label) + SUBNAV_ITEM_SPACING } else { 0.0 };
+
+        let mut search_wrapped = false;
+        {
+            let mut row = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(Layout::left_to_right(Align::Center)));
+            let ui = &mut row;
+            ui.spacing_mut().item_spacing.x = SUBNAV_ITEM_SPACING;
+
+            if w::nav_tab_icon(ui, t, Some(icons::SPARKLE), t!("Featured"), self.view == View::Home, 34.0).clicked() {
+                self.open(View::Home);
+            }
+            let in_browse = matches!(self.view, View::Browse | View::Section(_));
+            let browse_btn = w::nav_tab_icon(ui, t, Some(icons::SLIDERS), &format!("{}  {}", t!("Browse|store"), icons::CARET_DOWN), in_browse, 34.0);
+            egui::Popup::from_toggle_button_response(&browse_btn).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).width(230.0).show(|ui| {
+                w::menu_spacing(ui);
+                if w::menu_item(ui, t, icons::SLIDERS, t!("All games, with filters")).clicked() {
+                    self.open(View::Browse);
+                    ui.close();
+                }
+                let front = self.front_data().and_then(Result::ok);
+                for s in front.as_deref().into_iter().flat_map(|(_, sections)| sections) {
+                    let icon = match s.id.as_str() {
+                        "specials" => icons::TAG,
+                        "top_sellers" => icons::FIRE,
+                        "new_releases" => icons::STAR,
+                        _ => icons::CALENDAR,
+                    };
+                    if w::menu_item(ui, t, icon, &i18n::tr_dyn(&s.title)).clicked() {
+                        self.open(View::Section(s.id.clone()));
+                        ui.close();
+                    }
+                }
+            });
+            if ctx.state.steam_id != 0
+                && w::nav_tab_icon(ui, t, Some(icons::STACK), t!("Discovery queue"), matches!(self.view, View::Discovery(_)), 34.0).clicked()
+            {
+                self.open(View::Discovery(0));
+            }
+            if w::nav_tab_icon(ui, t, Some(icons::GIFT), t!("Points Shop"), self.view == View::Points, 34.0).clicked() {
+                self.open(View::Points);
+            }
+
+            let layout = plan_subnav_middle(ui.available_width(), right_tabs_w, saved_tab.as_ref().map(|(_, _, w)| *w));
+            if layout.show_saved_tab_inline {
+                if let Some((label, view, _)) = &saved_tab {
+                    if w::nav_tab_icon(ui, t, Some(icons::SEARCH), label, self.view == *view, 34.0).clicked() {
+                        self.open(view.clone());
+                    }
+                }
+            }
+            if let Some(search_w) = layout.inline_search_width {
+                ui.add_space(SUBNAV_SEARCH_LEADING_SPACE);
+                self.search_box(ui, t, ctx, search_w);
+            } else {
+                search_wrapped = true;
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = SUBNAV_ITEM_SPACING;
+                if w::nav_tab_icon(ui, t, Some(icons::CART), &cart_label, self.view == View::Cart, 34.0).clicked() {
+                    self.open(View::Cart);
+                }
+                if ctx.state.steam_id != 0
+                    && w::nav_tab_icon(ui, t, Some(icons::HEART), &wish_label, self.view == View::Wishlist, 34.0).clicked()
+                {
+                    self.open(View::Wishlist);
+                }
+            });
         }
 
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            if w::nav_tab_icon(ui, t, Some(icons::CART), &cart_label, self.view == View::Cart, 34.0).clicked() {
-                self.open(View::Cart);
-            }
-            if ctx.state.steam_id != 0
-                && w::nav_tab_icon(ui, t, Some(icons::HEART), &wish_label, self.view == View::Wishlist, 34.0).clicked()
-            {
-                self.open(View::Wishlist);
-            }
-        });
+        if search_wrapped {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = SUBNAV_ITEM_SPACING;
+                let row_w = ui.available_width();
+                if let Some((label, view, tab_w)) = &saved_tab {
+                    let after_tab = row_w - *tab_w - SUBNAV_ITEM_SPACING;
+                    if after_tab >= SUBNAV_SAVED_TAB_MIN_SEARCH_W {
+                        if w::nav_tab_icon(ui, t, Some(icons::SEARCH), label, self.view == *view, 34.0).clicked() {
+                            self.open(view.clone());
+                        }
+                        self.search_box(ui, t, ctx, after_tab.min(SUBNAV_MAX_SEARCH_W));
+                        return;
+                    }
+                }
+                self.search_box(ui, t, ctx, row_w.min(SUBNAV_MAX_SEARCH_W));
+            });
+        }
     }
 
     fn home(&mut self, ui: &mut Ui, t: &Theme, state: &client::State) {
@@ -2036,13 +2116,94 @@ pub(super) fn query_card(q: store::query::QueryItem) -> Item {
 
 #[cfg(test)]
 mod tests {
-    use super::{View, view_arg};
+    use super::{
+        SUBNAV_ITEM_SPACING, SUBNAV_MAX_SEARCH_W, SUBNAV_MIN_SEARCH_W, SUBNAV_RIGHT_GAP,
+        SUBNAV_SEARCH_LEADING_SPACE, SubnavMiddleLayout, View, plan_subnav_middle, view_arg,
+    };
 
     #[test]
     fn encodes_discovery_routes() {
         assert_eq!(view_arg(&View::Discovery(0)).as_deref(), Some("discovery"));
         assert_eq!(view_arg(&View::Discovery(4)).as_deref(), Some("discovery/4"));
         assert_eq!(view_arg(&View::Browse).as_deref(), Some("browse"));
+    }
+
+    #[test]
+    fn subnav_shows_saved_tab_and_search_when_both_fit() {
+        let layout = plan_subnav_middle(700.0, 236.0, Some(155.0));
+        assert_eq!(
+            layout,
+            SubnavMiddleLayout {
+                show_saved_tab_inline: true,
+                inline_search_width: Some(291.0),
+            }
+        );
+    }
+
+    #[test]
+    fn subnav_drops_saved_tab_before_squeezing_or_overlapping_search() {
+        // Reproduces Spanish locale with Friends closed and a saved search term:
+        // previously the saved tab rendered, leaving ~111 px, and search_w clamped up
+        // to 150 px and overlapped Wishlist.
+        let layout = plan_subnav_middle(586.0, 306.0, Some(155.0));
+        assert_eq!(
+            layout,
+            SubnavMiddleLayout {
+                show_saved_tab_inline: false,
+                inline_search_width: Some(268.0),
+            }
+        );
+
+        // Reproduces Friends open where the saved tab previously starved the search box
+        // below the show threshold so it disappeared completely.
+        let friends_open = plan_subnav_middle(540.0, 306.0, Some(155.0));
+        assert_eq!(
+            friends_open,
+            SubnavMiddleLayout {
+                show_saved_tab_inline: false,
+                inline_search_width: Some(222.0),
+            }
+        );
+    }
+
+    #[test]
+    fn subnav_wraps_search_to_second_row_when_primary_row_is_too_narrow() {
+        let layout = plan_subnav_middle(400.0, 306.0, Some(155.0));
+        assert_eq!(
+            layout,
+            SubnavMiddleLayout {
+                show_saved_tab_inline: false,
+                inline_search_width: None,
+            }
+        );
+    }
+
+    #[test]
+    fn subnav_inline_layout_never_overlaps_right_tabs() {
+        for available in (200..=1000).step_by(17) {
+            for right in [120.0_f32, 236.0, 306.0, 360.0] {
+                for saved in [None, Some(90.0_f32), Some(155.0), Some(320.0)] {
+                    let avail = available as f32;
+                    let layout = plan_subnav_middle(avail, right, saved);
+                    if let Some(search_w) = layout.inline_search_width {
+                        assert!(search_w >= SUBNAV_MIN_SEARCH_W);
+                        assert!(search_w <= SUBNAV_MAX_SEARCH_W);
+                        let saved_w = if layout.show_saved_tab_inline {
+                            saved.unwrap() + SUBNAV_ITEM_SPACING
+                        } else {
+                            0.0
+                        };
+                        let consumed = saved_w + SUBNAV_SEARCH_LEADING_SPACE + search_w;
+                        assert!(
+                            consumed + SUBNAV_RIGHT_GAP <= avail - right + 1e-3,
+                            "overlap for avail={avail}, right={right}, saved={saved:?}: consumed={consumed}"
+                        );
+                    } else {
+                        assert!(!layout.show_saved_tab_inline);
+                    }
+                }
+            }
+        }
     }
 }
 
