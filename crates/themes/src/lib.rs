@@ -759,6 +759,8 @@ mod tests {
         assert!(matches!(old.library[0], Node::LibraryList { group_by: LibraryGrouping::Installed, .. }));
         let recent = LayoutTree::parse("[[library]]\ntype = 'library_list'\ngroup_by = 'last_played'").unwrap();
         assert!(matches!(recent.library[0], Node::LibraryList { group_by: LibraryGrouping::LastPlayed, .. }));
+        let flat = LayoutTree::parse("[[library]]\ntype = 'library_list'\ngroup_by = 'none'").unwrap();
+        assert!(matches!(flat.library[0], Node::LibraryList { group_by: LibraryGrouping::None, .. }));
         assert!(LayoutTree::parse("[[library]]\ntype = 'library_list'\ngroup_by = 'typo'").is_err());
     }
 

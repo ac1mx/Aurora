@@ -2716,3 +2716,7 @@
 "Keyboard touchpad haptics" = "Vibración táctil de los paneles en el teclado"
 "Subtle vibration when moving across on-screen keyboard keys with touchpads." = "Vibración sutil al desplazarse por las teclas del teclado en pantalla con los paneles táctiles."
 "Imported launch options from Steam" = "Opciones de lanzamiento importadas desde Steam"
+"Sidebar grouping" = "Agrupación de la barra lateral"
+"How games are grouped in the library sidebar. Theme default follows the active theme." = "Cómo se agrupan los juegos en la barra lateral. Por defecto sigue el tema activo."
+"Theme default" = "Por defecto del tema"
+"Alphabetical (flat)" = "Alfabético (lista única)"

@@ -166,6 +166,8 @@ struct Saved {
     collapsed_groups: BTreeSet<String>,
     /// Themed sidebar sorted by recent activity (Steam's clock button).
     recent_order: bool,
+    /// Optional user override for sidebar grouping (None = follow active theme).
+    sidebar_grouping: Option<themes::LibraryGrouping>,
     /// Collections as Steam last had them, for the account they belong to:
     /// the base of the three-way merge at sign-in.
     collections_base: Option<(u64, client::collections::Collections)>,
@@ -363,6 +365,10 @@ pub struct Library {
     family_loading: bool,
     /// Sidebar grouped by recent activity instead of the theme's grouping.
     recent_order: bool,
+    /// Optional user override for sidebar grouping (None = follow active theme).
+    sidebar_grouping: Option<themes::LibraryGrouping>,
+    /// Last `group_by` requested by the active theme (used by the sidebar clock toggle).
+    last_theme_grouping: themes::LibraryGrouping,
     /// Backfilled `steam_app_id` from `shortcuts.vdf` for legacy non-Steam games.
     shortcuts_backfilled: bool,
 }
@@ -665,6 +671,24 @@ impl Extension for Library {
         let mut show = !self.hide_collections;
         super::settings::switch(ui, &t, t!("Show collections"), t!("Collection groups and the new collection button in the library sidebar, and the Add to collection menu on games."), &mut show);
         self.hide_collections = !show;
+        egui::Frame::new().fill(t.surface).corner_radius(t.corner_small()).inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(w::text_medium(t!("Sidebar grouping"), 14.0, t.text));
+            ui.add(egui::Label::new(w::text(t!("How games are grouped in the library sidebar. Theme default follows the active theme."), 12.5, t.text_dim)).wrap());
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                for (choice, label) in [
+                    (None, t!("Theme default")),
+                    (Some(themes::LibraryGrouping::Installed), t!("Installed")),
+                    (Some(themes::LibraryGrouping::LastPlayed), t!("Recent activity")),
+                    (Some(themes::LibraryGrouping::None), t!("Alphabetical (flat)")),
+                ] {
+                    if w::chip(ui, &t, label, self.sidebar_grouping == choice).clicked() {
+                        self.set_sidebar_grouping(choice);
+                    }
+                }
+            });
+        });
         if let Some(flags) = &self.flags {
             let mut f = *flags.lock().unwrap();
             super::settings::switch(ui, &t, t!("Show What's new"), t!("Show recent news from the games you play on the library home."), &mut f.show_whats_new);
@@ -709,6 +733,7 @@ impl Extension for Library {
             hide_collections: self.hide_collections,
             collapsed_groups: self.collapsed_groups.clone(),
             recent_order: self.recent_order,
+            sidebar_grouping: self.sidebar_grouping,
             collections_base: self.collections_base.clone(),
             through_steam: self.through_steam,
             pending_shortcuts: self.shortcut_after_install.clone(),
@@ -735,6 +760,7 @@ impl Extension for Library {
         self.hide_collections = saved.hide_collections;
         self.collapsed_groups = saved.collapsed_groups;
         self.recent_order = saved.recent_order;
+        self.sidebar_grouping = saved.sidebar_grouping.or_else(|| saved.recent_order.then_some(themes::LibraryGrouping::LastPlayed));
         self.collections_base = saved.collections_base;
         self.through_steam = saved.through_steam;
         client::launch_through_steam(self.through_steam);
@@ -1436,6 +1462,36 @@ impl Library {
         }
     }
 
+    fn effective_sidebar_grouping(&self, theme_default: themes::LibraryGrouping) -> themes::LibraryGrouping {
+        if let Some(override_group) = self.sidebar_grouping {
+            override_group
+        } else if self.recent_order {
+            themes::LibraryGrouping::LastPlayed
+        } else {
+            theme_default
+        }
+    }
+
+    fn set_sidebar_grouping(&mut self, grouping: Option<themes::LibraryGrouping>) {
+        self.sidebar_grouping = grouping;
+        self.recent_order = matches!(grouping, Some(themes::LibraryGrouping::LastPlayed));
+    }
+
+    fn toggle_recent_order(&mut self) {
+        let currently_recent = self.effective_sidebar_grouping(self.last_theme_grouping) == themes::LibraryGrouping::LastPlayed;
+        if currently_recent {
+            self.recent_order = false;
+            self.sidebar_grouping = if self.last_theme_grouping == themes::LibraryGrouping::LastPlayed {
+                Some(themes::LibraryGrouping::None)
+            } else {
+                None
+            };
+        } else {
+            self.recent_order = true;
+            self.sidebar_grouping = Some(themes::LibraryGrouping::LastPlayed);
+        }
+    }
+
     fn sidebar_groups<'a>(
         &self,
         items: &'a [Entry<'a>],
@@ -1489,6 +1545,18 @@ impl Library {
                 collection: None,
                 games: favs,
             });
+        }
+        if group_by == themes::LibraryGrouping::None {
+            let rest: Vec<&Entry> = items.iter().filter(|e| !self.favorites.contains(&e.app_id)).collect();
+            if !rest.is_empty() {
+                groups.push(SidebarGroup {
+                    key: "sys:all".into(),
+                    label: rest_label.to_string(),
+                    collection: None,
+                    games: rest,
+                });
+            }
+            return groups;
         }
         if group_by == themes::LibraryGrouping::LastPlayed {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -1811,7 +1879,10 @@ impl Library {
         ui.add_space(8.0);
         let items = self.filtered(ctx);
         let searching = !self.search.trim().is_empty();
-        let groups = self.sidebar_groups(&items, ctx, themes::LibraryGrouping::Installed, t!("Not installed"), !self.hide_collections);
+        self.last_theme_grouping = themes::LibraryGrouping::Installed;
+        let group_by = self.effective_sidebar_grouping(themes::LibraryGrouping::Installed);
+        let rest_label = if group_by == themes::LibraryGrouping::None { t!("All games") } else { t!("Not installed") };
+        let groups = self.sidebar_groups(&items, ctx, group_by, rest_label, !self.hide_collections);
         let mut all_keys: Vec<String> = groups.iter().map(|g| g.key.clone()).collect();
         if !self.custom.is_empty() {
             all_keys.push("sys:non_steam".into());
@@ -4815,7 +4886,7 @@ impl crate::theme_renderer::LibraryHost for Library {
                         w::mix(t.text_dim, t.text, dhover),
                     );
                     let dresp = dresp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                    egui::Popup::menu(&dresp).width(200.0).show(|ui| {
+                    egui::Popup::menu(&dresp).width(220.0).show(|ui| {
                         if w::menu_item(ui, t, icons::BOOKS, t!("Games and Software")).clicked() {
                             self.filter = Filter::All;
                         }
@@ -4827,10 +4898,24 @@ impl crate::theme_renderer::LibraryHost for Library {
                                 self.filter = Filter::Collection(i);
                             }
                         }
+                        ui.separator();
+                        ui.label(w::text_medium(t!("Sidebar grouping"), 11.0, t.text_faint));
+                        for (choice, icon, label) in [
+                            (None, icons::PALETTE, t!("Theme default")),
+                            (Some(themes::LibraryGrouping::Installed), icons::PLAY, t!("Installed")),
+                            (Some(themes::LibraryGrouping::LastPlayed), icons::CLOCK, t!("Recent activity")),
+                            (Some(themes::LibraryGrouping::None), icons::LIST, t!("Alphabetical (flat)")),
+                        ] {
+                            let active = self.sidebar_grouping == choice;
+                            let text = if active { format!("• {label}") } else { label.to_string() };
+                            if w::menu_item(ui, t, icon, &text).clicked() {
+                                self.set_sidebar_grouping(choice);
+                            }
+                        }
                     });
 
                     let installed_on = self.filter == Filter::Installed;
-                    let recent_on = self.recent_order;
+                    let recent_on = self.effective_sidebar_grouping(self.last_theme_grouping) == themes::LibraryGrouping::LastPlayed;
                     let circle_toggle = |ui: &mut Ui, icon: &str, tip: &str, active: bool| -> bool {
                         let (r, resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
                         let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.08);
@@ -4843,7 +4928,7 @@ impl crate::theme_renderer::LibraryHost for Library {
                     }
                     // Like Steam: sorts the list by recent activity; the filter stays.
                     if circle_toggle(ui, icons::CLOCK, t!("Sort by recent activity"), recent_on) {
-                        self.recent_order = !recent_on;
+                        self.toggle_recent_order();
                     }
                 });
             }
@@ -4887,7 +4972,8 @@ impl crate::theme_renderer::LibraryHost for Library {
         if self.hide_collections && matches!(self.filter, Filter::Collection(_)) {
             self.filter = Filter::All;
         }
-        let group_by = if self.recent_order { themes::LibraryGrouping::LastPlayed } else { group_by };
+        self.last_theme_grouping = group_by;
+        let group_by = self.effective_sidebar_grouping(group_by);
         let items = self.filtered(ctx);
         let searching = !self.search.trim().is_empty();
         let groups = self.sidebar_groups(&items, ctx, group_by, t!("All games"), !self.hide_collections && group_headers);
@@ -5742,6 +5828,43 @@ mod themed_library_tests {
         let fallback = lib.sidebar_groups_with_history(&items, None, themes::LibraryGrouping::Installed, "Not installed", false);
         let fallback_labels: Vec<&str> = fallback.iter().map(|g| g.label.as_str()).collect();
         assert_eq!(fallback_labels, vec!["Favorites", "Not installed"]);
+
+        // LibraryGrouping::None merges all non-favorite games into a single flat group.
+        let flat = lib.sidebar_groups_with_history(&items, None, themes::LibraryGrouping::None, "All games", true);
+        let flat_summary: Vec<(&str, Vec<AppId>)> = flat.iter().map(|g| (g.label.as_str(), g.games.iter().map(|e| e.app_id).collect())).collect();
+        assert_eq!(flat_summary, vec![
+            ("Favorites", vec![10]),
+            ("All games", vec![20, 30, 40]),
+        ]);
+    }
+
+    #[test]
+    fn sidebar_grouping_override_and_clock_toggle_work_with_any_theme_default() {
+        let mut lib = Library::default();
+        // Theme defaulting to LastPlayed (e.g. steam-replica): clock toggle switches to flat None and back.
+        lib.last_theme_grouping = themes::LibraryGrouping::LastPlayed;
+        assert_eq!(lib.effective_sidebar_grouping(themes::LibraryGrouping::LastPlayed), themes::LibraryGrouping::LastPlayed);
+        lib.toggle_recent_order();
+        assert_eq!(lib.effective_sidebar_grouping(themes::LibraryGrouping::LastPlayed), themes::LibraryGrouping::None);
+        lib.toggle_recent_order();
+        assert_eq!(lib.effective_sidebar_grouping(themes::LibraryGrouping::LastPlayed), themes::LibraryGrouping::LastPlayed);
+
+        // Theme defaulting to Installed: clock toggle switches to LastPlayed and back to Installed.
+        lib.set_sidebar_grouping(None);
+        lib.last_theme_grouping = themes::LibraryGrouping::Installed;
+        assert_eq!(lib.effective_sidebar_grouping(themes::LibraryGrouping::Installed), themes::LibraryGrouping::Installed);
+        lib.toggle_recent_order();
+        assert_eq!(lib.effective_sidebar_grouping(themes::LibraryGrouping::Installed), themes::LibraryGrouping::LastPlayed);
+        lib.toggle_recent_order();
+        assert_eq!(lib.effective_sidebar_grouping(themes::LibraryGrouping::Installed), themes::LibraryGrouping::Installed);
+
+        // Explicit grouping persists across save/load.
+        lib.set_sidebar_grouping(Some(themes::LibraryGrouping::None));
+        let json = lib.save().expect("save library state");
+        let mut restored = Library::default();
+        restored.load(&json);
+        assert_eq!(restored.sidebar_grouping, Some(themes::LibraryGrouping::None));
+        assert_eq!(restored.effective_sidebar_grouping(themes::LibraryGrouping::LastPlayed), themes::LibraryGrouping::None);
     }
 
     #[test]

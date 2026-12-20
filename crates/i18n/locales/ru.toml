@@ -2825,3 +2825,7 @@
 "Keyboard touchpad haptics" = "Тактильный отклик трекпадов на клавиатуре"
 "Subtle vibration when moving across on-screen keyboard keys with touchpads." = "Лёгкая вибрация при перемещении по клавишам экранной клавиатуры с помощью трекпадов."
 "Imported launch options from Steam" = "Параметры запуска импортированы из Steam"
+"Sidebar grouping" = "Группировка боковой панели"
+"How games are grouped in the library sidebar. Theme default follows the active theme." = "Как игры группируются на боковой панели. По умолчанию используется настройка активной темы."
+"Theme default" = "По умолчанию темы"
+"Alphabetical (flat)" = "По алфавиту (единый список)"

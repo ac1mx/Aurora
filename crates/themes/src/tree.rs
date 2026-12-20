@@ -380,6 +380,7 @@ pub enum LibraryGrouping {
     #[default]
     Installed,
     LastPlayed,
+    None,
 }
 
 fn default_true() -> bool {
