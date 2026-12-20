@@ -76,6 +76,29 @@ pub(crate) fn owned_packages(list: CMsgClientLicenseList, me: model::SteamId) ->
     Ok(packages.into_iter().collect())
 }
 
+/// When the signed-in account acquired each package it owns: the newest
+/// creation time among the licenses [`owned_packages`] keeps, in Unix seconds.
+/// Steam sends zero for some licenses; those packages get no time.
+pub(crate) fn acquisition_times(list: &CMsgClientLicenseList, me: model::SteamId) -> BTreeMap<u32, u64> {
+    let account = model::steam_id_to_account(me);
+    let mut times = BTreeMap::new();
+    for license in &list.licenses {
+        let Some(package_id) = license.package_id else { continue };
+        if license.owner_id.is_some_and(|owner| owner != 0 && owner != account)
+            || license.license_type == Some(NO_LICENSE)
+            || license.flags() & INELIGIBLE_FLAGS != 0
+        {
+            continue;
+        }
+        let created = u64::from(license.time_created());
+        if created == 0 {
+            continue;
+        }
+        times.entry(package_id).and_modify(|t: &mut u64| *t = (*t).max(created)).or_insert(created);
+    }
+    times
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -121,6 +144,21 @@ mod tests {
             License { license_type: Some(1), ..license(8, Some(42), REGION_FLAG) },
         ];
         assert_eq!(owned_packages(list(licenses), ME).unwrap(), [(0, 0), (5, 99), (6, 0), (7, 0), (8, 0)]);
+    }
+
+    #[test]
+    fn acquisition_times_come_from_kept_licenses_only() {
+        let at = |l: License, t: u32| License { time_created: Some(t), ..l };
+        let licenses = vec![
+            at(license(1, Some(42), 0), 100),
+            at(license(1, Some(42), 0), 300),
+            at(license(1, Some(17), 0), 900),
+            at(license(2, Some(42), EXPIRED), 500),
+            at(license(3, None, 0), 0),
+            at(license(4, None, 0), 200),
+        ];
+        let times = acquisition_times(&list(licenses), ME);
+        assert_eq!(times, BTreeMap::from([(1, 300), (4, 200)]));
     }
 
     #[test]

@@ -1505,7 +1505,7 @@ impl Library {
         use_collections: bool,
     ) -> Vec<SidebarGroup<'a>> {
         let history = if group_by == themes::LibraryGrouping::LastPlayed {
-            Some(themed_recent_games(ctx).into_iter().map(|g| (g.0, g.2)).collect())
+            Some(library_activity_times(ctx))
         } else {
             None
         };
@@ -1521,34 +1521,37 @@ impl Library {
         use_collections: bool,
     ) -> Vec<SidebarGroup<'a>> {
         let mut groups: Vec<SidebarGroup<'a>> = Vec::new();
-        if let Filter::Collection(i) = self.filter {
-            let (key, label) = self
-                .collections
-                .get(i)
-                .map(|c| (collection_key(c), c.name.clone()))
-                .unwrap_or_else(|| (format!("col-idx:{i}"), String::new()));
-            groups.push(SidebarGroup { key, label, collection: Some(i), games: items.iter().collect() });
-            return groups;
-        }
-        if self.filter == Filter::Favorites {
-            if !items.is_empty() {
+        let activity_order = group_by == themes::LibraryGrouping::LastPlayed;
+        if !activity_order {
+            if let Filter::Collection(i) = self.filter {
+                let (key, label) = self
+                    .collections
+                    .get(i)
+                    .map(|c| (collection_key(c), c.name.clone()))
+                    .unwrap_or_else(|| (format!("col-idx:{i}"), String::new()));
+                groups.push(SidebarGroup { key, label, collection: Some(i), games: items.iter().collect() });
+                return groups;
+            }
+            if self.filter == Filter::Favorites {
+                if !items.is_empty() {
+                    groups.push(SidebarGroup {
+                        key: "sys:favorites".into(),
+                        label: t!("Favorites").to_string(),
+                        collection: None,
+                        games: items.iter().collect(),
+                    });
+                }
+                return groups;
+            }
+            let favs: Vec<&Entry> = items.iter().filter(|e| self.favorites.contains(&e.app_id)).collect();
+            if !favs.is_empty() {
                 groups.push(SidebarGroup {
                     key: "sys:favorites".into(),
                     label: t!("Favorites").to_string(),
                     collection: None,
-                    games: items.iter().collect(),
+                    games: favs,
                 });
             }
-            return groups;
-        }
-        let favs: Vec<&Entry> = items.iter().filter(|e| self.favorites.contains(&e.app_id)).collect();
-        if !favs.is_empty() {
-            groups.push(SidebarGroup {
-                key: "sys:favorites".into(),
-                label: t!("Favorites").to_string(),
-                collection: None,
-                games: favs,
-            });
         }
         if group_by == themes::LibraryGrouping::None {
             let rest: Vec<&Entry> = items.iter().filter(|e| !self.favorites.contains(&e.app_id)).collect();
@@ -1562,18 +1565,18 @@ impl Library {
             }
             return groups;
         }
-        if group_by == themes::LibraryGrouping::LastPlayed {
+        if activity_order {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
             let year = ui::calendar_date(now).0;
-            let mut dated: BTreeMap<PlayedGroup, Vec<&Entry>> = BTreeMap::new();
-            for e in items.iter().filter(|e| !self.favorites.contains(&e.app_id)) {
-                let played = history.and_then(|h| h.get(&e.app_id).copied());
-                dated.entry(played_group(played, now)).or_default().push(e);
+            let mut dated: BTreeMap<ActivityGroup, Vec<&Entry>> = BTreeMap::new();
+            for e in items.iter() {
+                let activity = history.and_then(|h| h.get(&e.app_id).copied());
+                dated.entry(activity_group(activity, now)).or_default().push(e);
             }
             for (group, mut games) in dated {
                 games.sort_by_key(|e| (std::cmp::Reverse(history.and_then(|h| h.get(&e.app_id).copied()).unwrap_or(0)), e.name));
                 let label = group.label(year);
-                groups.push(SidebarGroup { key: format!("played:{label}"), label, collection: None, games });
+                groups.push(SidebarGroup { key: format!("activity:{label}"), label, collection: None, games });
             }
             return groups;
         }
@@ -1782,6 +1785,10 @@ impl Library {
         }
     }
 
+    fn toggle_ready_to_play(&mut self) {
+        self.filter = if self.filter == Filter::Installed { Filter::All } else { Filter::Installed };
+    }
+
     fn sidebar(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         ui.horizontal(|ui| {
             let home = home_button(
@@ -1811,10 +1818,17 @@ impl Library {
             ui.add_space(4.0);
         }
         let width = ui.available_width() - 6.0;
-        w::search(ui, t, &mut self.search, t!("Search games"), width);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let search_width = (width - 38.0).max(80.0);
+            w::search(ui, t, &mut self.search, t!("Search games"), search_width);
+            if w::icon_button(ui, t, icons::CLOCK, t!("Sort by recent activity"), self.effective_sidebar_grouping(themes::LibraryGrouping::Installed) == themes::LibraryGrouping::LastPlayed, 0).clicked() {
+                self.toggle_recent_order();
+            }
+        });
         ui.add_space(6.0);
-        // The chips fill the search box's width (the Filters + Collections row
-        // below aligns its split with the Installed / ★ split above).
+        // The chips fill the sidebar width; the Filters + Collections row
+        // below aligns its split with the Installed / ★ split above.
         let chips = [(Filter::All, t!("All")), (Filter::Installed, t!("Installed")), (Filter::Favorites, icons::STAR), (Filter::Playing, t!("Played"))];
         let gap = 6.0;
         // Collections (only when turned on in Settings → Library).
@@ -4435,29 +4449,62 @@ fn themed_recent_games(ctx: &Ctx) -> Vec<(AppId, String, u64)> {
     merge_recent_games(account, local)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum PlayedGroup {
-    Recent,
-    Month(std::cmp::Reverse<(i64, u32)>),
-    Never,
+fn merge_activity_times(
+    account: impl IntoIterator<Item = (AppId, u64)>,
+    local: impl IntoIterator<Item = (AppId, u64)>,
+    acquired: impl IntoIterator<Item = (AppId, u64)>,
+) -> BTreeMap<AppId, u64> {
+    let mut times: BTreeMap<AppId, u64> = BTreeMap::new();
+    for (id, time) in account.into_iter().chain(local).chain(acquired).filter(|(_, time)| *time > 0) {
+        times.entry(id).and_modify(|known| *known = (*known).max(time)).or_insert(time);
+    }
+    times
 }
 
-fn played_group(time: Option<u64>, now: u64) -> PlayedGroup {
+/// Steam's library activity: playing a game counts, and so does acquiring it.
+fn library_activity_times(ctx: &Ctx) -> BTreeMap<AppId, u64> {
+    let account = ctx.state.player_games.get(&ctx.state.steam_id)
+        .and_then(|r| r.as_ref().ok()).into_iter().flatten()
+        .filter_map(|g| Some((g.app_id, g.last_played?)));
+    let local = ctx.local.games.iter()
+        .filter_map(|g| Some((g.app_id, g.last_played?)));
+    let acquired = ctx.state.apps.as_ref().into_iter().flat_map(|apps| apps.values())
+        .filter_map(|app| Some((app.app_id, app.acquired_at?)));
+    merge_activity_times(account, local, acquired)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ActivityGroup {
+    Recent,
+    Month(std::cmp::Reverse<(i64, u32)>),
+    Year(std::cmp::Reverse<i64>),
+    NoActivity,
+}
+
+fn activity_group(time: Option<u64>, now: u64) -> ActivityGroup {
     match time.filter(|t| *t > 0) {
-        None => PlayedGroup::Never,
-        Some(time) if now.saturating_sub(time) < 14 * 86_400 => PlayedGroup::Recent,
+        None => ActivityGroup::NoActivity,
+        Some(time) if time >= now || now - time < 14 * 86_400 => ActivityGroup::Recent,
         Some(time) => {
             let (year, month, _) = ui::calendar_date(time);
-            PlayedGroup::Month(std::cmp::Reverse((year, month)))
+            let (now_year, now_month, _) = ui::calendar_date(now);
+            let month_index = year * 12 + i64::from(month);
+            let now_index = now_year * 12 + i64::from(now_month);
+            if now_index - month_index < 12 {
+                ActivityGroup::Month(std::cmp::Reverse((year, month)))
+            } else {
+                ActivityGroup::Year(std::cmp::Reverse(year))
+            }
         }
     }
 }
 
-impl PlayedGroup {
+impl ActivityGroup {
     fn label(self, current_year: i64) -> String {
         match self {
             Self::Recent => t!("Recent").to_string(),
-            Self::Never => t!("Never played").to_string(),
+            Self::NoActivity => t!("No recorded activity").to_string(),
+            Self::Year(std::cmp::Reverse(year)) => year.to_string(),
             Self::Month(std::cmp::Reverse((year, month))) => {
                 let months = [t!("January"), t!("February"), t!("March"), t!("April"), t!("May"), t!("June"), t!("July"), t!("August"), t!("September"), t!("October"), t!("November"), t!("December")];
                 let name = months[(month - 1) as usize];
@@ -4931,12 +4978,12 @@ impl crate::theme_renderer::LibraryHost for Library {
                         ui.painter().text(r.center(), Align2::CENTER_CENTER, icon, w::font(11.5), fg);
                         resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
                     };
-                    if circle_toggle(ui, icons::PLAY, t!("Ready to play"), installed_on) {
-                        self.filter = if installed_on { Filter::All } else { Filter::Installed };
-                    }
-                    // Like Steam: sorts the list by recent activity; the filter stays.
+                    // Steam's order beside search: recent activity, then ready to play.
                     if circle_toggle(ui, icons::CLOCK, t!("Sort by recent activity"), recent_on) {
                         self.toggle_recent_order();
+                    }
+                    if circle_toggle(ui, icons::PLAY, t!("Ready to play"), installed_on) {
+                        self.toggle_ready_to_play();
                     }
                 });
             }
@@ -5744,15 +5791,89 @@ mod themed_library_tests {
     fn sidebar_date_groups_cover_recent_months_years_and_missing_history() {
         // 20 November 2026, UTC.
         let now = 1_795_132_800;
-        assert_eq!(played_group(Some(now - 1), now), PlayedGroup::Recent);
-        assert_eq!(played_group(Some(now - 14 * 86_400), now), PlayedGroup::Month(std::cmp::Reverse((2026, 11))));
-        assert_eq!(played_group(Some(1_791_504_000), now), PlayedGroup::Month(std::cmp::Reverse((2026, 10))));
-        assert_eq!(played_group(Some(1_767_139_200), now), PlayedGroup::Month(std::cmp::Reverse((2025, 12))));
-        assert_eq!(played_group(None, now), PlayedGroup::Never);
-        assert_eq!(played_group(Some(0), now), PlayedGroup::Never);
-        let mut groups = vec![PlayedGroup::Never, played_group(Some(1_767_139_200), now), PlayedGroup::Recent, played_group(Some(1_791_504_000), now)];
+        assert_eq!(activity_group(Some(now - 1), now), ActivityGroup::Recent);
+        assert_eq!(activity_group(Some(now - 14 * 86_400), now), ActivityGroup::Month(std::cmp::Reverse((2026, 11))));
+        assert_eq!(activity_group(Some(1_791_504_000), now), ActivityGroup::Month(std::cmp::Reverse((2026, 10))));
+        // December 2025 is inside the trailing twelve calendar months; November 2025 is not.
+        assert_eq!(activity_group(Some(1_764_547_200), now), ActivityGroup::Month(std::cmp::Reverse((2025, 12))));
+        assert_eq!(activity_group(Some(1_764_460_800), now), ActivityGroup::Year(std::cmp::Reverse(2025)));
+        assert_eq!(activity_group(Some(1_704_067_200), now), ActivityGroup::Year(std::cmp::Reverse(2024)));
+        assert_eq!(activity_group(None, now), ActivityGroup::NoActivity);
+        assert_eq!(activity_group(Some(0), now), ActivityGroup::NoActivity);
+        let mut groups = vec![
+            ActivityGroup::NoActivity,
+            activity_group(Some(1_704_067_200), now),
+            ActivityGroup::Recent,
+            activity_group(Some(1_791_504_000), now),
+            activity_group(Some(1_764_547_200), now),
+        ];
         groups.sort();
-        assert_eq!(groups, vec![PlayedGroup::Recent, PlayedGroup::Month(std::cmp::Reverse((2026, 10))), PlayedGroup::Month(std::cmp::Reverse((2025, 12))), PlayedGroup::Never]);
+        assert_eq!(groups, vec![
+            ActivityGroup::Recent,
+            ActivityGroup::Month(std::cmp::Reverse((2026, 10))),
+            ActivityGroup::Month(std::cmp::Reverse((2025, 12))),
+            ActivityGroup::Year(std::cmp::Reverse(2024)),
+            ActivityGroup::NoActivity,
+        ]);
+        assert_eq!(ActivityGroup::Year(std::cmp::Reverse(2025)).label(2026), "2025");
+        assert_eq!(ActivityGroup::NoActivity.label(2026), "No recorded activity");
+    }
+
+    #[test]
+    fn library_activity_prefers_the_newest_play_or_acquisition_time() {
+        let merged = merge_activity_times(
+            [(1, 100), (2, 500), (5, 100)],
+            [(1, 200), (3, 250), (5, 0)],
+            [(1, 150), (2, 400), (4, 400), (5, 300)],
+        );
+        assert_eq!(merged.get(&1), Some(&200), "local play is newer than purchase");
+        assert_eq!(merged.get(&2), Some(&500), "account play is newer than purchase");
+        assert_eq!(merged.get(&3), Some(&250), "local play still counts by itself");
+        assert_eq!(merged.get(&4), Some(&400), "a purchase-only game counts as activity");
+        assert_eq!(merged.get(&5), Some(&300), "zero play time does not erase the acquisition time");
+    }
+
+    #[test]
+    fn purchase_only_games_appear_in_activity_groups_newest_first() {
+        let lib = Library::default();
+        // 1 December 2024 and 1 January 2024 are both in the 2024 year bucket;
+        // 1 June 2023 is in the older 2023 bucket.
+        let mut history = merge_activity_times([], [], [(10, 1_733_011_200), (11, 1_704_067_200), (12, 1_685_577_600)]);
+        history.insert(14, 0);
+        let items = vec![
+            Entry { app_id: 11, name: "Older in year", installed: None, owned: None },
+            Entry { app_id: 10, name: "Newer in year", installed: None, owned: None },
+            Entry { app_id: 12, name: "Previous year", installed: None, owned: None },
+            Entry { app_id: 13, name: "No history", installed: None, owned: None },
+            Entry { app_id: 14, name: "Zero history", installed: None, owned: None },
+        ];
+        let groups = lib.sidebar_groups_with_history(&items, Some(&history), themes::LibraryGrouping::LastPlayed, "Not installed", true);
+        let summary: Vec<(&str, Vec<AppId>)> = groups.iter().map(|g| (g.label.as_str(), g.games.iter().map(|e| e.app_id).collect())).collect();
+        assert_eq!(summary, vec![
+            ("2024", vec![10, 11]),
+            ("2023", vec![12]),
+            ("No recorded activity", vec![13, 14]),
+        ]);
+    }
+
+    #[test]
+    fn recent_activity_mode_supersedes_collection_and_favorites_grouping() {
+        let mut lib = Library::default();
+        lib.favorites.insert(10);
+        lib.collections = vec![Collection { name: "Valve".into(), games: [10, 11].into_iter().collect(), steam_id: Some("uc-valve".into()) }];
+        let history = BTreeMap::from([(10, 1_733_011_200), (11, 1_704_067_200), (12, 1_685_577_600)]);
+        let items = vec![
+            Entry { app_id: 10, name: "Portal 2", installed: None, owned: None },
+            Entry { app_id: 11, name: "Half-Life 2", installed: None, owned: None },
+            Entry { app_id: 12, name: "Team Fortress 2", installed: None, owned: None },
+        ];
+        for filter in [Filter::All, Filter::Collection(0), Filter::Favorites] {
+            lib.filter = filter;
+            let groups = lib.sidebar_groups_with_history(&items, Some(&history), themes::LibraryGrouping::LastPlayed, "Not installed", true);
+            let labels: Vec<&str> = groups.iter().map(|g| g.label.as_str()).collect();
+            assert_eq!(labels, vec!["2024", "2023"]);
+            assert!(groups.iter().all(|g| g.collection.is_none()));
+        }
     }
 
     #[test]

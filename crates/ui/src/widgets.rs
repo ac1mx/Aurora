@@ -1224,7 +1224,8 @@ pub fn search_sized(ui: &mut Ui, t: &Theme, value: &mut String, hint: &str, widt
     ui.painter().text(rect.left_center() + vec2(15.0, 0.0), Align2::CENTER_CENTER, crate::icons::SEARCH, font(14.0), t.text_faint);
     let clear_w = if value.is_empty() { 0.0 } else { 26.0 };
     let field = Rect::from_min_max(pos2(rect.left() + 30.0, rect.top()), pos2(rect.right() - 12.0 - clear_w, rect.bottom()));
-    let resp = ui.put(
+    // A child, so the narrower field doesn't pull the cursor back inside the box.
+    let resp = ui.new_child(egui::UiBuilder::new().max_rect(field)).put(
         field,
         egui::TextEdit::singleline(value)
             .hint_text(text(hint, 13.5, t.text_faint))
@@ -1668,6 +1669,23 @@ pub fn markup_label(ui: &mut Ui, text: &str, size: f32, color: Color32) -> Respo
 
 #[cfg(test)]
 mod markup_tests {
+
+    #[test]
+    fn search_leaves_the_cursor_after_its_box() {
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let theme = crate::Theme::aurora();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            ui.horizontal(|ui| {
+                for mut value in [String::new(), "portal".to_string()] {
+                    let left = ui.cursor().left();
+                    super::search(ui, &theme, &mut value, "Search", 200.0);
+                    assert!(ui.cursor().left() >= left + 200.0);
+                }
+            });
+        });
+        output.textures_delta.clear();
+    }
 
     #[test]
     fn animation_decoder_slots_are_bounded_and_reusable() {

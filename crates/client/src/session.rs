@@ -2128,6 +2128,7 @@ impl Online {
         match p.emsg {
             emsg::CLIENT_LICENSE_LIST => {
                 let list: CMsgClientLicenseList = p.body()?;
+                let acquired = crate::license::acquisition_times(&list, self.me);
                 let licenses = match crate::license::owned_packages(list, self.me) {
                     Ok(licenses) => licenses,
                     Err(e) => {
@@ -2140,7 +2141,7 @@ impl Online {
                 sink(Event::Licenses { count: licenses.len() });
                 let (conn, tx, me) = (self.conn.clone(), apps_tx.clone(), self.me);
                 tokio::spawn(async move {
-                    let result = if licenses.is_empty() { Ok(Vec::new()) } else { pics::resolve(&conn, &licenses, me).await };
+                    let result = if licenses.is_empty() { Ok(Vec::new()) } else { pics::resolve(&conn, &licenses, &acquired, me).await };
                     let _ = tx.send((stamp, result));
                 });
             }

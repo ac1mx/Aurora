@@ -244,7 +244,7 @@ size = 2
 
 [[library.children]]
 type = "library_list"
-group_by = "last_played"
+group_by = "installed"
 row_height = 25
 icon_size = 20
 group_headers = true
