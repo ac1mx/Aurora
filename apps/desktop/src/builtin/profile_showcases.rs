@@ -419,7 +419,7 @@ fn page_stats(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, list: &[model::PageStat]) {
         ui.spacing_mut().item_spacing.x = 48.0;
         for s in list {
             let r = ui.scope(|ui| stat(ui, t, &s.value, &s.label, t.text)).response;
-            let mut resp = ui.interact(r.rect, ui.id().with(("page_stat", &s.label)), if s.url.is_empty() { Sense::hover() } else { Sense::click() });
+            let mut resp = ui.interact(r.rect, ui.scope_id().with(("page_stat", &s.label)), if s.url.is_empty() { Sense::hover() } else { Sense::click() });
             if !s.tooltip.is_empty() {
                 resp = resp.on_hover_text(&s.tooltip);
             }

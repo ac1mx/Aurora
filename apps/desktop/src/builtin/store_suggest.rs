@@ -139,7 +139,7 @@ pub(crate) fn suggestion_popup(ctx: &egui::Context, t: &Theme, anchor: Rect, que
     let width = anchor.width().max(380.0).min((screen.width() - 16.0).max(200.0));
     let x = anchor.left().min(screen.right() - width - 8.0).max(screen.left() + 8.0);
     let mut clicked = None;
-    let area = egui::Area::new(egui::Id::new("store-suggestions"))
+    let area = egui::Area::new(egui::Id::unique("store-suggestions"))
         .order(egui::Order::Foreground)
         .fixed_pos(pos2(x, anchor.bottom() + 6.0))
         .show(ctx, |ui| {

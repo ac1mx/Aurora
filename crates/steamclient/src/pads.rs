@@ -68,18 +68,6 @@ unsafe extern "system" {
     fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
     fn RtlCaptureStackBackTrace(skip: u32, count: u32, frames: *mut *mut c_void, hash: *mut u32) -> u16;
 }
-#[cfg(not(windows))]
-mod non_windows {
-    #![allow(non_snake_case)]
-    use std::ffi::c_void;
-
-    pub unsafe fn LoadLibraryW(_: *const u16) -> *mut c_void { std::ptr::null_mut() }
-    pub unsafe fn GetModuleHandleW(_: *const u16) -> *mut c_void { std::ptr::null_mut() }
-    pub unsafe fn GetModuleFileNameW(_: *mut c_void, _: *mut u16, _: u32) -> u32 { 0 }
-    pub unsafe fn GetProcAddress(_: *mut c_void, _: *const u8) -> *mut c_void { std::ptr::null_mut() }
-}
-#[cfg(not(windows))]
-use non_windows::*;
 
 const ERROR_SUCCESS: u32 = 0;
 const NOT_CONNECTED: u32 = 1167;

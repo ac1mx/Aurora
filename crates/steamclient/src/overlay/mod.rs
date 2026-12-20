@@ -67,8 +67,10 @@ static OVERLAY_MODS: AtomicU8 = AtomicU8::new(wire::MOD_SHIFT);
 static OVERLAY_VK: AtomicU32 = AtomicU32::new(0x09); // VK_TAB
 static SHOT_MODS: AtomicU8 = AtomicU8::new(0);
 static SHOT_VK: AtomicU32 = AtomicU32::new(0x7B); // VK_F12
+#[cfg(windows)]
 static HOTKEYS_INIT: std::sync::Once = std::sync::Once::new();
 
+#[cfg(windows)]
 fn init_hotkeys() {
     HOTKEYS_INIT.call_once(|| {
         let ov = util::parse_hotkey_env(std::env::var("AURORA_OVERLAY_HOTKEY").ok().as_deref(), (wire::MOD_SHIFT, 0x09));
@@ -210,6 +212,7 @@ fn resized(size: (u32, u32)) {
 
 /// GameOverlayActivated_t, so games pause or show their cursor like they do
 /// for Steam's overlay.
+#[cfg(windows)]
 fn post_activated(open: bool, by_user: bool) {
     const GAME_OVERLAY_ACTIVATED: i32 = 331;
     let mut g = crate::state::lock();

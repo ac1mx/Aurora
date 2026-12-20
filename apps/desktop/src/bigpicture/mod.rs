@@ -254,8 +254,6 @@ pub struct BigPicture {
     pub(crate) bar_hide: f32,
     /// When the screenshot viewer last changed picture, and which way.
     shot_since: (f64, f32),
-    /// The on-screen key pressed last, and when (it pops).
-    pub(crate) key_pop: Option<(Id, f64)>,
     /// Mouse wheel turned in the screenshot viewer, not yet a flip.
     shot_wheel: f32,
     /// Chat: whose conversation is open, whether it sticks to the newest

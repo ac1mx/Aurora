@@ -434,7 +434,7 @@ impl Store {
                 let te = child.add(
                     egui::TextEdit::singleline(text)
                         .font(w::font_semibold(12.5))
-                        .horizontal_align(Align::Center)
+                        .align(Align2::CENTER_CENTER)
                         .desired_width(num.width()),
                 );
                 w::autofocus(&te, *fresh);
@@ -671,7 +671,7 @@ impl Store {
         let final_to = if target > from_rank { target.saturating_sub(1) } else { target };
 
         // Draw accent drop line across the row column.
-        let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("wish-drop-line")));
+        let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("wish-drop-line")));
         let x0 = first_rect.left();
         let x1 = first_rect.right();
         p.line_segment([pos2(x0, line_y), pos2(x1, line_y)], Stroke::new(2.0, t.accent));

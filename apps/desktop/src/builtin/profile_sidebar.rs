@@ -266,7 +266,7 @@ impl Profile {
                         } else { html.clone() }
                     } else { html.clone() };
                     if ui::steam_text::show(ui, t, &html, ui::steam_text::Mode::Markup, 12.5, t.text_dim).is_some() {
-                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("mutual-friends", id)), true));
+                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique(("mutual-friends", id)), true));
                     }
                     ui.add_space(4.0);
                 }
@@ -277,10 +277,10 @@ impl Profile {
                 }
             }
         });
-        let open_id = egui::Id::new(("mutual-friends", id));
+        let open_id = egui::Id::unique(("mutual-friends", id));
         if ui.ctx().data(|d| d.get_temp::<bool>(open_id).unwrap_or(false)) {
             let mut close = false;
-            let modal = w::modal(ui.ctx(), egui::Id::new(("mutual-friends-modal", id))).show(ui.ctx(), |ui| {
+            let modal = w::modal(ui.ctx(), egui::Id::unique(("mutual-friends-modal", id))).show(ui.ctx(), |ui| {
                 ui.set_width(ui.available_width().min(820.0));
                 ui.horizontal(|ui| {
                     ui.label(w::text_bold(t!("Friends in Common"), 20.0, t.text));

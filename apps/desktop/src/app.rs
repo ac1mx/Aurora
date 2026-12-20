@@ -1020,7 +1020,7 @@ impl SteamApp {
         let mut play = false;
         let mut use_official = false;
         let mut cancel = false;
-        let modal = w::modal(ctx, egui::Id::new(("anti-cheat-launch", app_id))).show(ctx, |ui| {
+        let modal = w::modal(ctx, egui::Id::unique(("anti-cheat-launch", app_id))).show(ctx, |ui| {
             ui.set_width(500.0);
             ui.label(w::text(icons::WARNING, 28.0, theme.danger));
             ui.label(w::text_bold(t!("Play anti-cheat games at your own risk"), 20.0, theme.text));
