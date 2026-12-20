@@ -365,6 +365,7 @@
 
 # --- Downloads ---
 "Up next ({n})" = "В очереди ({n})"
+"Download all" = "Скачать всё"
 "Everything is up to date" = "Всё обновлено"
 "Updates show up here when a game needs one." = "Здесь появятся игры, которым нужно обновление."
 "Downloading" = "Загружается"
@@ -433,6 +434,7 @@
 
 # --- Time and sizes ---
 "{n} min" = "{n} мин"
+"{n} h" = "{n} ч"
 "{n} hrs" = "{n} ч"
 "B" = "Б"
 "KB" = "КБ"
@@ -2853,3 +2855,4 @@
 "This game's store page discloses generative AI, which you chose to hide." = "На странице этой игры в магазине заявлено использование генеративного ИИ, которое вы скрыли."
 "Hidden by your store preferences" = "Скрыто настройками магазина"
 "{n} results hidden by your store preferences." = "Результатов, скрытых настройками магазина: {n}."
+"Check for game updates" = "Проверять обновления игр"
