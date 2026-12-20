@@ -1009,7 +1009,7 @@ impl SteamApp {
         sync_texture(ctx, &mut self.logo_tex, logo_path.as_deref(), egui::TextureWrapMode::ClampToEdge, "theme-logo");
     }
 
-    fn anti_cheat_notice(&mut self, ctx: &egui::Context) {
+    fn anti_cheat_notice(&mut self, ctx: &egui::Context, actions: &mut Vec<extensions::Action>) {
         use i18n::t;
         use ui::{icons, widgets as w};
 
@@ -1018,9 +1018,10 @@ impl SteamApp {
         let name = self.state.app_name(app_id).unwrap_or_default();
         let theme = &self.prefs.theme;
         let mut play = false;
+        let mut use_official = false;
         let mut cancel = false;
         let modal = w::modal(ctx, egui::Id::new(("anti-cheat-launch", app_id))).show(ctx, |ui| {
-            ui.set_width(480.0);
+            ui.set_width(500.0);
             ui.label(w::text(icons::WARNING, 28.0, theme.danger));
             ui.label(w::text_bold(t!("Play anti-cheat games at your own risk"), 20.0, theme.text));
             ui.add_space(6.0);
@@ -1033,25 +1034,51 @@ impl SteamApp {
                 ui.add_space(6.0);
             }
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let button = w::button(ui, theme, None, t!("Cancel"), w::Kind::Secondary, w::Size::Md);
                 w::autofocus(&button, true);
                 cancel = button.clicked();
+                use_official = w::button(ui, theme, Some(icons::PLAY), t!("Start through official Steam"), w::Kind::Primary, w::Size::Md).clicked();
                 play = w::button(ui, theme, Some(icons::PLAY), t!("Continue"), w::Kind::Danger, w::Size::Md).clicked();
             });
         });
-        if !play && !cancel && !modal.should_close() {
+        if !play && !use_official && !cancel && !modal.should_close() {
             return;
         }
         let notice = self.anti_cheat_notices.pop_front().unwrap();
+        let launching = play || use_official;
         if let Some(popup) = self.launch_popup.as_mut().filter(|popup| popup.app_id == app_id) {
-            if play {
+            if launching {
                 popup.since = ctx.input(|i| i.time);
             } else {
                 self.launch_popup = None;
             }
         }
-        if play {
+        if use_official {
+            let env = extensions::Env {
+                state: &self.state,
+                local: &self.local,
+                theme: &self.prefs.theme,
+                zoom: self.prefs.zoom,
+                client: &self.client,
+                actions,
+            };
+            if self
+                .registry
+                .with_ext::<crate::builtin::library::Library, _>("library", env, |lib, _| {
+                    lib.set_game_launch_route(app_id, client::LaunchRoute::OfficialSteam);
+                })
+                .is_none()
+            {
+                client::set_app_launch_route(app_id, client::LaunchRoute::OfficialSteam);
+            }
+            let AntiCheatNotice { app_id, install_dir, args, skip_cloud } = notice;
+            self.client.send(if skip_cloud {
+                Command::LaunchWithoutCloud { app_id, install_dir, args }
+            } else {
+                Command::Launch { app_id, install_dir, args }
+            });
+        } else if play {
             self.prefs.anti_cheat_acknowledged.insert(app_id);
             client::acknowledge_anti_cheat(app_id);
             let AntiCheatNotice { app_id, install_dir, args, skip_cloud } = notice;
@@ -1789,7 +1816,7 @@ impl eframe::App for SteamApp {
         };
         if signed_in {
             self.registry.with_ext::<crate::builtin::library::Library, _>("library", env, |lib, cx| lib.background_dialogs(ui, cx));
-            self.anti_cheat_notice(&ctx);
+            self.anti_cheat_notice(&ctx, &mut actions);
         }
         let env = Env {
             state: &self.state, local: &self.local, theme: &self.prefs.theme,

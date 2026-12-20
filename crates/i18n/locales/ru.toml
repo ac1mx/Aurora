@@ -2829,3 +2829,8 @@
 "How games are grouped in the library sidebar. Theme default follows the active theme." = "Как игры группируются на боковой панели. По умолчанию используется настройка активной темы."
 "Theme default" = "По умолчанию темы"
 "Alphabetical (flat)" = "По алфавиту (единый список)"
+"Launch route" = "Способ запуска"
+"Choose whether this game starts through the windowless Steam host or the official Steam client." = "Выберите, запускать ли эту игру через фоновый хост Steam без окна или через официальный клиент Steam."
+"Official Steam client" = "Официальный клиент Steam"
+"Windowless Steam host" = "Фоновый хост Steam без окна"
+"Start through official Steam" = "Запустить через официальный Steam"

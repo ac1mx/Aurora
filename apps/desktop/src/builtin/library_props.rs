@@ -472,6 +472,36 @@ impl Library {
         if imported {
             ctx.toast(t!("Imported launch options from Steam"));
         }
+        let s = self.settings_mut(app);
+        section(
+            ui,
+            t,
+            t!("Launch route"),
+            t!("Choose whether this game starts through the windowless Steam host or the official Steam client."),
+            |ui| {
+                let label = |route: client::LaunchRoute| match route {
+                    client::LaunchRoute::Auto => t!("Auto"),
+                    client::LaunchRoute::OfficialSteam => t!("Official Steam client"),
+                    client::LaunchRoute::WindowlessHost => t!("Windowless Steam host"),
+                };
+                let before = s.launch_route;
+                egui::ComboBox::from_id_salt(("game-launch-route", app))
+                    .selected_text(label(s.launch_route))
+                    .width(240.0)
+                    .show_ui(ui, |ui| {
+                        for route in [
+                            client::LaunchRoute::Auto,
+                            client::LaunchRoute::OfficialSteam,
+                            client::LaunchRoute::WindowlessHost,
+                        ] {
+                            ui.selectable_value(&mut s.launch_route, route, label(route));
+                        }
+                    });
+                if s.launch_route != before {
+                    client::set_app_launch_route(app, s.launch_route);
+                }
+            },
+        );
         section(ui, t, t!("In-game overlay"), t!("Open friends and chat with Shift+Tab while playing."), |ui| {
             if ui.add(crate::builtin::settings::toggle(&mut s.overlay_on)).changed() {
                 client::set_app_overlay(app, s.overlay_on);

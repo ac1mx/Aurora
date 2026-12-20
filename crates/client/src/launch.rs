@@ -9,6 +9,19 @@ use std::process::{Child, Command};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+/// Per-game launch route override.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchRoute {
+    /// Follow Aurora's automatic detection and global preference.
+    #[default]
+    Auto,
+    /// Always start this game through the official Steam client.
+    OfficialSteam,
+    /// Prefer Aurora's windowless Steam host, ignoring the global official-client preference.
+    WindowlessHost,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchMode {
     /// Steam features come from Aurora's own steamclient.
@@ -39,10 +52,31 @@ pub(crate) fn mode_for_launch(app: &OwnedApp, install_dir: &Path, controller: u8
 }
 
 pub(crate) fn mode_with_host(app: &OwnedApp, install_dir: &Path, controller: u8, host_ready: bool) -> LaunchMode {
-    #[cfg(not(windows))]
-    let force_official = prefer_official();
-    #[cfg(windows)]
-    let force_official = false;
+    mode_with_options(app, install_dir, controller, host_ready, app_launch_route(app.app_id), prefer_official())
+}
+
+pub(crate) fn mode_with_options(
+    app: &OwnedApp,
+    install_dir: &Path,
+    controller: u8,
+    host_ready: bool,
+    route: LaunchRoute,
+    global_prefer_official: bool,
+) -> LaunchMode {
+    let force_official = match route {
+        LaunchRoute::Auto => {
+            #[cfg(not(windows))]
+            {
+                global_prefer_official
+            }
+            #[cfg(windows)]
+            {
+                false
+            }
+        }
+        LaunchRoute::OfficialSteam => true,
+        LaunchRoute::WindowlessHost => false,
+    };
 
     let executable = launch_exe(app, install_dir).filter(|path| path.is_file());
     let use_host = host_ready && !force_official && executable.is_some();
@@ -90,7 +124,12 @@ pub(crate) fn mode_with_host(app: &OwnedApp, install_dir: &Path, controller: u8,
         };
     }
     #[cfg(windows)]
-    return windows_mode(app, install_dir);
+    {
+        if force_official {
+            return LaunchMode::OfficialSteam { anti_cheat: "Steam".into() };
+        }
+        return windows_mode(app, install_dir);
+    }
 }
 
 /// Whether this launch actively needs controller translation / Steam Input
@@ -2638,6 +2677,38 @@ fn prefer_official() -> bool {
     PREFER_OFFICIAL.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static APP_LAUNCH_ROUTES: Mutex<std::collections::BTreeMap<AppId, LaunchRoute>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// Replace all per-game launch route overrides (used when loading saved library settings).
+pub fn set_app_launch_routes(routes: std::collections::BTreeMap<AppId, LaunchRoute>) {
+    let filtered: std::collections::BTreeMap<AppId, LaunchRoute> =
+        routes.into_iter().filter(|(_, route)| *route != LaunchRoute::Auto).collect();
+    let mut map = APP_LAUNCH_ROUTES.lock().unwrap();
+    if *map != filtered {
+        *map = filtered;
+        drop(map);
+        *MODE_CACHE.lock().unwrap() = None;
+    }
+}
+
+/// Set the launch route override for a single game.
+pub fn set_app_launch_route(app: AppId, route: LaunchRoute) {
+    let mut map = APP_LAUNCH_ROUTES.lock().unwrap();
+    let changed = match route {
+        LaunchRoute::Auto => map.remove(&app).is_some(),
+        override_route => map.insert(app, override_route) != Some(override_route),
+    };
+    drop(map);
+    if changed {
+        *MODE_CACHE.lock().unwrap() = None;
+    }
+}
+
+/// The launch route override for a single game (`LaunchRoute::Auto` by default).
+pub fn app_launch_route(app: AppId) -> LaunchRoute {
+    APP_LAUNCH_ROUTES.lock().unwrap().get(&app).copied().unwrap_or(LaunchRoute::Auto)
+}
+
 static ANTI_CHEAT_ACKNOWLEDGED: Mutex<std::collections::BTreeSet<AppId>> = Mutex::new(std::collections::BTreeSet::new());
 
 pub fn set_anti_cheat_acknowledged(apps: std::collections::BTreeSet<AppId>) {
@@ -3698,6 +3769,120 @@ mod tests {
         app.app_id += 1;
         assert!(needs_anti_cheat_warning(&app, &dir, &host));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn per_game_launch_route_matrix() {
+        let dir = std::env::temp_dir().join(format!("aurora-launch-route-matrix-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (executable, os) = if cfg!(windows) { ("game.exe", "windows") } else { ("game", "linux") };
+        std::fs::write(dir.join(executable), b"").unwrap();
+        let regular = OwnedApp {
+            app_id: 4_000_000_231,
+            launch: vec![model::LaunchOption {
+                executable: executable.into(),
+                os_list: os.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut vac = regular.clone();
+        vac.app_id = 4_000_000_232;
+        vac.categories.push(CATEGORY_VAC);
+
+        let expected_official_regular = if cfg!(windows) {
+            LaunchMode::OfficialSteam { anti_cheat: "Steam".into() }
+        } else {
+            LaunchMode::OfficialSteam { anti_cheat: "Steam for Linux".into() }
+        };
+        let expected_official_vac = LaunchMode::OfficialSteam { anti_cheat: "Valve Anti-Cheat".into() };
+        let expected_host = LaunchMode::HeadlessHost { steam_drm: false };
+
+        // Auto + global_prefer_official=false + host_ready=true -> HeadlessHost
+        assert_eq!(mode_with_options(&regular, &dir, 2, true, LaunchRoute::Auto, false), expected_host);
+        assert_eq!(mode_with_options(&vac, &dir, 2, true, LaunchRoute::Auto, false), expected_host);
+
+        // Auto + global_prefer_official=true + host_ready=true -> OfficialSteam on non-Windows, HeadlessHost on Windows
+        if cfg!(windows) {
+            assert_eq!(mode_with_options(&regular, &dir, 2, true, LaunchRoute::Auto, true), expected_host);
+            assert_eq!(mode_with_options(&vac, &dir, 2, true, LaunchRoute::Auto, true), expected_host);
+        } else {
+            assert_eq!(mode_with_options(&regular, &dir, 2, true, LaunchRoute::Auto, true), expected_official_regular);
+            assert_eq!(mode_with_options(&vac, &dir, 2, true, LaunchRoute::Auto, true), expected_official_vac);
+        }
+
+        // Auto + host_ready=false -> VAC falls back to OfficialSteam; regular is not HeadlessHost
+        assert_eq!(mode_with_options(&vac, &dir, 2, false, LaunchRoute::Auto, false), expected_official_vac);
+        assert_eq!(mode_with_options(&vac, &dir, 2, false, LaunchRoute::Auto, true), expected_official_vac);
+        assert!(!matches!(
+            mode_with_options(&regular, &dir, 2, false, LaunchRoute::Auto, false),
+            LaunchMode::HeadlessHost { .. }
+        ));
+
+        // OfficialSteam -> always OfficialSteam regardless of global_prefer_official or host_ready
+        for global_prefer in [false, true] {
+            for host_ready in [false, true] {
+                assert_eq!(
+                    mode_with_options(&regular, &dir, 2, host_ready, LaunchRoute::OfficialSteam, global_prefer),
+                    expected_official_regular,
+                    "regular OfficialSteam (global={global_prefer}, host={host_ready})"
+                );
+                assert_eq!(
+                    mode_with_options(&vac, &dir, 2, host_ready, LaunchRoute::OfficialSteam, global_prefer),
+                    expected_official_vac,
+                    "vac OfficialSteam (global={global_prefer}, host={host_ready})"
+                );
+            }
+        }
+
+        // WindowlessHost + host_ready=true -> HeadlessHost even when global_prefer_official=true
+        for global_prefer in [false, true] {
+            assert_eq!(
+                mode_with_options(&regular, &dir, 2, true, LaunchRoute::WindowlessHost, global_prefer),
+                expected_host,
+                "regular WindowlessHost (global={global_prefer})"
+            );
+            assert_eq!(
+                mode_with_options(&vac, &dir, 2, true, LaunchRoute::WindowlessHost, global_prefer),
+                expected_host,
+                "vac WindowlessHost (global={global_prefer})"
+            );
+        }
+
+        // WindowlessHost + host_ready=false -> falls back cleanly (not forced to official by global flag)
+        assert_eq!(mode_with_options(&vac, &dir, 2, false, LaunchRoute::WindowlessHost, true), expected_official_vac);
+        assert!(!matches!(
+            mode_with_options(&regular, &dir, 2, false, LaunchRoute::WindowlessHost, true),
+            LaunchMode::HeadlessHost { .. } | LaunchMode::OfficialSteam { .. }
+        ));
+
+        // Integration through set_app_launch_route + mode_with_host
+        set_app_launch_route(vac.app_id, LaunchRoute::OfficialSteam);
+        assert_eq!(app_launch_route(vac.app_id), LaunchRoute::OfficialSteam);
+        assert_eq!(mode_with_host(&vac, &dir, 2, true), expected_official_vac);
+        assert!(!needs_anti_cheat_warning(&vac, &dir, &mode_with_host(&vac, &dir, 2, true)));
+
+        set_app_launch_route(vac.app_id, LaunchRoute::WindowlessHost);
+        assert_eq!(app_launch_route(vac.app_id), LaunchRoute::WindowlessHost);
+        assert_eq!(mode_with_host(&vac, &dir, 2, true), expected_host);
+
+        set_app_launch_route(vac.app_id, LaunchRoute::Auto);
+        assert_eq!(app_launch_route(vac.app_id), LaunchRoute::Auto);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn launch_route_serde_roundtrip() {
+        assert_eq!(LaunchRoute::default(), LaunchRoute::Auto);
+        for (route, json) in [
+            (LaunchRoute::Auto, "\"auto\""),
+            (LaunchRoute::OfficialSteam, "\"official_steam\""),
+            (LaunchRoute::WindowlessHost, "\"windowless_host\""),
+        ] {
+            assert_eq!(serde_json::to_string(&route).unwrap(), json);
+            assert_eq!(serde_json::from_str::<LaunchRoute>(json).unwrap(), route);
+        }
     }
 
     /// A minimal PE file with the given section names.

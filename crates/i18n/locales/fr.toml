@@ -2720,3 +2720,8 @@
 "How games are grouped in the library sidebar. Theme default follows the active theme." = "Comment les jeux sont regroupés dans la barre latérale. Par défaut suit le thème actif."
 "Theme default" = "Par défaut du thème"
 "Alphabetical (flat)" = "Alphabétique (liste unique)"
+"Launch route" = "Mode de lancement"
+"Choose whether this game starts through the windowless Steam host or the official Steam client." = "Choisissez si ce jeu démarre via l’hôte Steam sans fenêtre ou le client Steam officiel."
+"Official Steam client" = "Client Steam officiel"
+"Windowless Steam host" = "Hôte Steam sans fenêtre"
+"Start through official Steam" = "Lancer via Steam officiel"

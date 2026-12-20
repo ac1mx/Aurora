@@ -47,6 +47,8 @@ struct GameSettings {
     notes: String,
     /// Steam Cloud turned off for this game (on by default, like Steam).
     cloud_off: bool,
+    /// Per-game launch route override (default: Auto).
+    launch_route: client::LaunchRoute,
 }
 
 impl Default for GameSettings {
@@ -65,6 +67,7 @@ impl Default for GameSettings {
             language: String::new(),
             notes: String::new(),
             cloud_off: false,
+            launch_route: client::LaunchRoute::Auto,
         }
     }
 }
@@ -766,6 +769,7 @@ impl Extension for Library {
         client::launch_through_steam(self.through_steam);
         self.sync_controller_overrides();
         self.sync_overlay_overrides();
+        self.sync_launch_routes();
         self.shortcut_after_install = saved.pending_shortcuts;
     }
 }
@@ -2777,7 +2781,7 @@ impl Library {
                             if let Some(mode) = mode {
                                 let (mode, why) = match mode {
                                     client::LaunchMode::Aurora => (t!("Aurora"), t!("Achievements, cloud saves and friends work through Aurora.").to_string()),
-                                    client::LaunchMode::OfficialSteam { anti_cheat } => (if anti_cheat == client::STEAM_DRM { t!("Runs through Steam (Steam DRM)") } else if cfg!(windows) { t!("Runs through Steam (anti-cheat)") } else { t!("Runs through Steam") }, t!("Uses {name}: starts through the official Steam client, which opens in the background.", name = anti_cheat)),
+                                    client::LaunchMode::OfficialSteam { anti_cheat } => (if anti_cheat == client::STEAM_DRM { t!("Runs through Steam (Steam DRM)") } else if cfg!(windows) && anti_cheat != "Steam" { t!("Runs through Steam (anti-cheat)") } else { t!("Runs through Steam") }, t!("Uses {name}: starts through the official Steam client, which opens in the background.", name = anti_cheat)),
                                     client::LaunchMode::HeadlessHost { .. } => (t!("Your Steam (no window)"), t!("Starts a limited, windowless instance of your own installed Steam in the background, with no store or friends. It signs in and closes when the game does.").to_string()),
                                     client::LaunchMode::NoSteam { reason } => (t!("Starts without Steam"), i18n::tr_dyn(&reason)),
                                 };
@@ -2950,6 +2954,7 @@ impl Library {
         }
         #[cfg(not(windows))]
         proton_submenu(ui, t, ctx, id);
+        self.launch_route_submenu(ui, t, id);
         if item(ui, icons::INFO, t!("Get help with this game"), t.text) {
             ctx.navigate("support", Some(format!("game:{id}")));
         }
@@ -5911,6 +5916,33 @@ mod themed_library_tests {
         assert!(!restored.collapsed_groups.contains(&key));
         assert!(restored.filter == Filter::Collection(0));
     }
+
+    #[test]
+    fn game_settings_launch_route_serde_backwards_compat() {
+        // Existing configs without `launch_route` deserialize cleanly to Auto.
+        let legacy: GameSettings = serde_json::from_str(r#"{"args":"-novid","overlay_on":false}"#).unwrap();
+        assert_eq!(legacy.args, "-novid");
+        assert!(!legacy.overlay_on);
+        assert_eq!(legacy.launch_route, client::LaunchRoute::Auto);
+
+        // Saving and reloading a non-default per-game route preserves it and syncs to client.
+        let app_id: AppId = 4_000_000_241;
+        let mut lib = Library::default();
+        lib.set_game_launch_route(app_id, client::LaunchRoute::OfficialSteam);
+        assert_eq!(client::app_launch_route(app_id), client::LaunchRoute::OfficialSteam);
+
+        let saved = lib.save().expect("save");
+        client::set_app_launch_route(app_id, client::LaunchRoute::Auto);
+        assert_eq!(client::app_launch_route(app_id), client::LaunchRoute::Auto);
+
+        let mut restored = Library::default();
+        restored.load(&saved);
+        assert_eq!(restored.games.get(&app_id).map(|g| g.launch_route), Some(client::LaunchRoute::OfficialSteam));
+        assert_eq!(client::app_launch_route(app_id), client::LaunchRoute::OfficialSteam);
+
+        // Clean up global static state.
+        client::set_app_launch_route(app_id, client::LaunchRoute::Auto);
+    }
 }
 
 /// What installing a game needs (for Big Picture's install screen).
@@ -6019,6 +6051,41 @@ impl Library {
             .map(|(id, _)| *id)
             .collect();
         client::set_overlay_disabled_apps(disabled);
+    }
+
+    fn sync_launch_routes(&self) {
+        let routes: BTreeMap<AppId, client::LaunchRoute> = self
+            .games
+            .iter()
+            .filter(|(_, s)| s.launch_route != client::LaunchRoute::Auto)
+            .map(|(id, s)| (*id, s.launch_route))
+            .collect();
+        client::set_app_launch_routes(routes);
+    }
+
+    pub(crate) fn set_game_launch_route(&mut self, id: AppId, route: client::LaunchRoute) {
+        self.games.entry(id).or_default().launch_route = route;
+        client::set_app_launch_route(id, route);
+    }
+
+    fn launch_route_submenu(&mut self, ui: &mut Ui, t: &Theme, id: AppId) {
+        let current = self.games.get(&id).map_or(client::LaunchRoute::Auto, |s| s.launch_route);
+        let row = w::submenu_item(ui, t, icons::PLAY, t!("Launch route"));
+        SubMenu::new().show(ui, &row, |ui| {
+            ui.set_min_width(220.0);
+            w::menu_spacing(ui);
+            let check = |on: bool| if on { icons::CHECK } else { "" };
+            for (route, label) in [
+                (client::LaunchRoute::Auto, t!("Auto")),
+                (client::LaunchRoute::OfficialSteam, t!("Official Steam client")),
+                (client::LaunchRoute::WindowlessHost, t!("Windowless Steam host")),
+            ] {
+                if w::menu_item(ui, t, check(current == route), label).clicked() {
+                    self.set_game_launch_route(id, route);
+                    ui.close();
+                }
+            }
+        });
     }
 
     pub(crate) fn set_game_overlay(&mut self, id: AppId, enabled: bool) {
