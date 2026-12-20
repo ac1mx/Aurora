@@ -121,7 +121,7 @@ pub fn art_tile(ui: &mut Ui, t: &Theme, rect: Rect, urls: &[&str], title: &str, 
     let r = 10.0 * s;
     let shown = grow(rect, 1.0 + 0.07 * hit.glow);
     shadow(ui.painter(), shown, r, s, 0.35 + 0.65 * hit.glow, Color32::from_black_alpha(200));
-    if !w::paint_cover_first(ui, shown, urls, radius(r)) {
+    if !w::paint_capsule_first(ui, shown, urls, radius(r)) {
         // Loading, or no art at all: the name on a gradient (like the library's tiles).
         title_card(ui.painter(), t, shown, title, s);
     }

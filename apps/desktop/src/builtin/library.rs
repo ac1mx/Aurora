@@ -2408,7 +2408,8 @@ impl Library {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = gap;
                             for e in row {
-                                let r = w::game_tile(ui, t, &art::capsule(e.app_id), &art::header(e.app_id), e.name, e.installed.is_some(), size);
+                                let capsule = art::capsule(e.app_id);
+                                let r = w::game_tile(ui, t, &capsule, &art::header(e.app_id), e.name, e.installed.is_some(), size);
                                 let x_rect = Rect::from_min_size(pos2(r.rect.right() - 28.0, r.rect.top() + 6.0), vec2(22.0, 22.0));
                                 let pointer_in_x = ui.ctx().pointer_latest_pos().is_some_and(|p| x_rect.contains(p));
                                 let show_x = self.dragging_game.is_none() && (r.hovered() || pointer_in_x);
@@ -2595,7 +2596,8 @@ impl Library {
                             let installed = ctx.local.games.iter().any(|g| g.app_id == *id);
                             ui.vertical(|ui| {
                                 ui.set_width(size.x);
-                                let r = w::game_tile(ui, t, &art::capsule(*id), &art::header(*id), name, installed, size);
+                                let capsule = art::capsule(*id);
+                                let r = w::game_tile(ui, t, &capsule, &art::header(*id), name, installed, size);
                                 self.game_menu(t, ctx, &r, *id, installed, ctx.state.playing == Some(*id));
                                 if r.clicked() {
                                     self.selected = Some(*id);
@@ -2644,7 +2646,8 @@ impl Library {
                             ui.vertical(|ui| {
                                 ui.set_width(size.x);
                                 ui.spacing_mut().item_spacing.y = 6.0;
-                                let r = w::game_tile(ui, t, &art::capsule(e.app_id), &art::header(e.app_id), e.name, e.installed.is_some(), size);
+                                let capsule = art::capsule(e.app_id);
+                                let r = w::game_tile(ui, t, &capsule, &art::header(e.app_id), e.name, e.installed.is_some(), size);
                                 self.game_menu(t, ctx, &r, e.app_id, e.installed.is_some(), ctx.state.playing == Some(e.app_id));
                                 if r.clicked() {
                                     self.selected = Some(e.app_id);
@@ -4268,7 +4271,7 @@ fn paint_collection_collage(ui: &Ui, t: &Theme, rect: Rect, games: &[AppId], rad
     for (idx, cell) in cells.into_iter().enumerate() {
         let Some(&id) = games.get(idx).or_else(|| games.first()) else { continue };
         let cell_radius = if games.len() == 1 { radius } else { CornerRadius::ZERO };
-        w::paint_cover_first(ui, cell, &[&art::capsule(id), &art::header(id)], cell_radius);
+        w::paint_capsule_first(ui, cell, &[&art::capsule(id), &art::header(id)], cell_radius);
     }
 }
 
@@ -4396,7 +4399,7 @@ fn themed_game_tile(
     let img = rect.expand(hover * 2.5);
     // Subtle resting drop shadow + deeper hover shadow, like Steam's capsules.
     ui.painter().rect_filled(img.translate(vec2(0.0, 3.0 + 4.0 * hover)), r, Color32::from_black_alpha((55.0 + 60.0 * hover) as u8));
-    if !w::paint_cover_first(ui, img, &[url, fallback_url], r) {
+    if !w::paint_capsule_first(ui, img, &[url, fallback_url], r) {
         w::placeholder(ui, t, img, title, r);
     }
     if !installed {
@@ -5390,7 +5393,8 @@ impl crate::theme_renderer::LibraryHost for Library {
             let fitted_size = vec2(capsule_width, capsule_height);
             for (id, name, _) in account_recent.iter().skip(skip) {
                 let installed = ctx.local.games.iter().any(|g| g.app_id == *id);
-                let r = themed_game_tile(ui, t, &art::capsule(*id), &art::header(*id), name, installed, fitted_size, card_radius);
+                let capsule = art::capsule(*id);
+                let r = themed_game_tile(ui, t, &capsule, &art::header(*id), name, installed, fitted_size, card_radius);
                 self.game_menu(t, ctx, &r, *id, installed, ctx.state.playing == Some(*id));
                 if r.clicked() {
                     self.selected = Some(*id);
@@ -5494,10 +5498,11 @@ impl crate::theme_renderer::LibraryHost for Library {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = actual_gap;
                 for e in row {
+                    let capsule = art::capsule(e.app_id);
                     let (primary, fallback) = if is_banner {
-                        (art::header(e.app_id), art::capsule(e.app_id))
+                        (art::header(e.app_id), capsule)
                     } else {
-                        (art::capsule(e.app_id), art::header(e.app_id))
+                        (capsule, art::header(e.app_id))
                     };
                     let r = themed_game_tile(ui, t, &primary, &fallback, e.name, e.installed.is_some(), size, card_radius);
                     self.game_menu(t, ctx, &r, e.app_id, e.installed.is_some(), ctx.state.playing == Some(e.app_id));
