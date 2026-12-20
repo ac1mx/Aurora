@@ -10,11 +10,17 @@ use model::{
 pub fn events(local: &local::LocalState) -> Vec<Event> {
     const BASE: u64 = 76561197960265728;
     let me = BASE + 1;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let app = |id, name: &str| OwnedApp { app_id: id, name: name.into(), kind: "game".into(), launch: vec![], icon: None, parent: None, ..Default::default() };
     let mut apps: Vec<OwnedApp> = local.games.iter().map(|g| app(g.app_id, &g.name)).collect();
     for (id, name) in [(440, "Team Fortress 2"), (570, "Dota 2"), (620, "Portal 2"), (730, "Counter-Strike 2"), (1145360, "Hades"), (413150, "Stardew Valley"), (292030, "The Witcher 3: Wild Hunt"), (1203220, "永劫无间 NARAKA"), (1938090, "コール オブ デューティ")] {
         if !apps.iter().any(|a| a.app_id == id) {
             apps.push(app(id, name));
+        }
+    }
+    for (id, days_ago) in [(440, 5), (570, 35), (620, 100), (730, 220), (1145360, 500), (413150, 550), (292030, 900), (1203220, 20)] {
+        if let Some(app) = apps.iter_mut().find(|a| a.app_id == id) {
+            app.acquired_at = Some(now.saturating_sub(days_ago * 86_400));
         }
     }
     // Windows and Linux builds, so the install dialog offers the choice
@@ -47,7 +53,6 @@ pub fn events(local: &local::LocalState) -> Vec<Event> {
         }))
         .collect();
 
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let ferris = BASE + 100;
     let chat = [
         (ferris, "hey, portal 2 co-op tonight?", 600),
