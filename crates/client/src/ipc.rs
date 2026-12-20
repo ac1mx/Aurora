@@ -12,7 +12,7 @@
 #[path = "../../steamclient/src/protocol.rs"]
 pub mod protocol;
 
-use model::AppId;
+use model::{AppId, SteamId};
 use net::Connection;
 use protocol::{Achievement, GameEvent, Reply, Request, Stat, Stats};
 use std::collections::HashMap;
@@ -515,10 +515,27 @@ pub async fn store_stats(conn: &Connection, app_id: AppId, me: u64, stats: &[(u3
     }
 }
 
+/// Build the CM header and payload for `ClientRichPresenceUpload`.
+///
+/// Steam's CM routes rich presence updates using `routing_appid` in the
+/// protobuf header and pushes immediate updates to `steamid_broadcast`.
+fn build_rich_presence_upload(
+    app_id: AppId,
+    pairs: &[(String, String)],
+    broadcast: &[SteamId],
+) -> (proto::CMsgProtoBufHeader, proto::CMsgClientRichPresenceUpload) {
+    let header = proto::CMsgProtoBufHeader { routing_appid: Some(app_id), ..Default::default() };
+    let body = proto::CMsgClientRichPresenceUpload {
+        rich_presence_kv: Some(rich_presence_kv(pairs)),
+        steamid_broadcast: broadcast.to_vec(),
+    };
+    (header, body)
+}
+
 /// Send the game's rich presence (shown to friends: "In a match", …).
-pub fn rich_presence(conn: &Connection, pairs: &[(String, String)]) {
-    let msg = proto::CMsgClientRichPresenceUpload { rich_presence_kv: Some(rich_presence_kv(pairs)), steamid_broadcast: vec![] };
-    let _ = conn.send(EMSG_RICH_PRESENCE_UPLOAD, &msg);
+pub fn rich_presence(conn: &Connection, app_id: AppId, pairs: &[(String, String)], broadcast: &[SteamId]) {
+    let (header, msg) = build_rich_presence_upload(app_id, pairs, broadcast);
+    let _ = conn.send_with(EMSG_RICH_PRESENCE_UPLOAD, header, &msg);
 }
 
 /// Binary KeyValues `"RP" { key value … }`.
@@ -1429,6 +1446,31 @@ mod tests {
         let b = rich_presence_kv(&[("status".into(), "In menu".into())]);
         let parsed = vdf::binary::parse(&b).unwrap();
         assert_eq!(parsed.obj("RP").and_then(|o| o.str("status")), Some("In menu"));
+    }
+
+    #[test]
+    fn rich_presence_upload_sets_routing_appid_and_broadcast() {
+        let pairs = vec![
+            ("steam_display".into(), "#Status_InMatch".into()),
+            ("status".into(), "In a match".into()),
+            ("connect".into(), "+connect_lobby 12345".into()),
+        ];
+        let friends = [76561198000000001u64, 76561198000000002u64];
+        let (header, body) = build_rich_presence_upload(730, &pairs, &friends);
+        assert_eq!(header.routing_appid, Some(730));
+        assert_eq!(body.steamid_broadcast, friends);
+        let parsed = vdf::binary::parse(body.rich_presence_kv()).unwrap();
+        let rp = parsed.obj("RP").expect("RP root object");
+        assert_eq!(rp.str("steam_display"), Some("#Status_InMatch"));
+        assert_eq!(rp.str("status"), Some("In a match"));
+        assert_eq!(rp.str("connect"), Some("+connect_lobby 12345"));
+
+        // Clearing rich presence still routes to the app with an empty RP object.
+        let (clear_hdr, clear_body) = build_rich_presence_upload(730, &[], &friends);
+        assert_eq!(clear_hdr.routing_appid, Some(730));
+        assert_eq!(clear_body.steamid_broadcast, friends);
+        let cleared = vdf::binary::parse(clear_body.rich_presence_kv()).unwrap();
+        assert!(cleared.obj("RP").is_some());
     }
 
     #[test]

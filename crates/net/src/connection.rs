@@ -119,6 +119,24 @@ impl Connection {
         }
     }
 
+    /// In-memory connection that returns every encoded wire packet on the
+    /// receiver, for unit tests in downstream crates.
+    #[doc(hidden)]
+    pub fn loopback() -> (Connection, mpsc::UnboundedReceiver<Vec<u8>>) {
+        let (out, rx) = mpsc::unbounded_channel();
+        let conn = Connection {
+            inner: Arc::new(Inner {
+                endpoint: "loopback".into(),
+                out,
+                jobs: Mutex::new(HashMap::new()),
+                next_job: AtomicU64::new(1),
+                steam_id: AtomicU64::new(0),
+                session_id: AtomicI32::new(0),
+            }),
+        };
+        (conn, rx)
+    }
+
     pub fn endpoint(&self) -> &str {
         &self.inner.endpoint
     }

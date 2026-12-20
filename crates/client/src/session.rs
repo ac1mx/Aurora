@@ -506,7 +506,13 @@ struct Online {
     /// Installed games that aren't in the library (a free game never claimed,
     /// say), with their public info, so they can still be started.
     unlicensed: HashMap<AppId, OwnedApp>,
-    playing: Option<AppId>,
+    /// Games Aurora reports as playing on its own CM session (`(app_id, pid)`),
+    /// in launch order. Excludes `HeadlessHost` and `OfficialSteam` launches.
+    playing: Vec<(AppId, u32)>,
+    /// Latest rich presence KV pairs per app (re-sent on CM reconnect / unblock).
+    rich_presence: HashMap<AppId, Vec<(String, String)>>,
+    /// Steam told us another session holds the playing lock (`ClientPlayingSessionState`).
+    playing_blocked: bool,
     /// Process ids of games we started.
     running: HashMap<AppId, u32>,
     /// Per-game stop flags to cancel launch waits or post-exit grace immediately.
@@ -664,7 +670,9 @@ async fn online(
         personas: HashMap::new(),
         apps: HashMap::new(),
         unlicensed: HashMap::new(),
-        playing: None,
+        playing: Vec::new(),
+        rich_presence: HashMap::new(),
+        playing_blocked: false,
         running: HashMap::new(),
         stop_flags: HashMap::new(),
         cell_id: info.cell_id,
@@ -1123,7 +1131,7 @@ async fn online(
                 Some(Command::CloudSync { app_id, install_dir, mode, keep_local, keep_cloud, then_launch }) => {
                     if let Some(Err(e)) = then_launch.as_ref().map(|a| launch::safe_connect_args(&a.connect)) {
                         sink(Event::Error(e));
-                    } else if mode != crate::cloud::Mode::Check && st.playing == Some(app_id) {
+                    } else if mode != crate::cloud::Mode::Check && st.is_playing(app_id) {
                         sink(Event::Error("Close the game before syncing Steam Cloud.".into()));
                     } else if let Some(target) = st.cloud_target_any(app_id, &install_dir) {
                         let Ok(guard) = cloud_lock(st.me, app_id).try_lock_owned() else {
@@ -1149,7 +1157,7 @@ async fn online(
                     }
                 }
                 Some(Command::CloudDelete { app_id, install_dir, names }) => {
-                    if st.playing == Some(app_id) {
+                    if st.is_playing(app_id) {
                         sink(Event::Error("Close the game before deleting Steam Cloud files.".into()));
                     } else if let Some(target) = st.cloud_target_any(app_id, &install_dir) {
                         let Ok(guard) = cloud_lock(st.me, app_id).try_lock_owned() else {
@@ -1938,9 +1946,13 @@ async fn online(
                         }
                     }
                 }
-                if st.playing == Some(app_id) {
-                    st.playing = None;
-                    let _ = games_played(&conn, None);
+                let had_rp = st.rich_presence.remove(&app_id).is_some_and(|p| !p.is_empty());
+                if st.remove_playing(app_id) && st.link == Link::Online && !st.playing_blocked {
+                    if had_rp && !st.playing.is_empty() {
+                        let broadcast = rich_presence_broadcast_targets(&st.friends, &st.personas);
+                        crate::ipc::rich_presence(&conn, app_id, &[], &broadcast);
+                    }
+                    let _ = games_played(&conn, st.me, &st.playing);
                 }
                 sink(Event::GameStopped { app_id });
                 if st.drm_relaunch.remove(&app_id) {
@@ -2053,26 +2065,48 @@ fn set_persona(conn: &Connection, s: PersonaState) -> Result<(), Error> {
     Ok(())
 }
 
+/// Build the `CMsgClientGamesPlayed` payload for `ClientGamesPlayedWithDataBlob`
+/// (EMsg 5410), including `owner_id` and `process_id` like the official client.
+fn build_games_played(me: SteamId, games: &[(AppId, u32)]) -> CMsgClientGamesPlayed {
+    let owner = model::account_id(me);
+    CMsgClientGamesPlayed {
+        games_played: games
+            .iter()
+            .map(|&(id, pid)| c_msg_client_games_played::GamePlayed {
+                game_id: Some(id as u64),
+                owner_id: (owner != 0).then_some(owner),
+                process_id: (pid != 0).then_some(pid),
+                ..Default::default()
+            })
+            .collect(),
+        client_os_type: Some(OS_TYPE_WIN11),
+        ..Default::default()
+    }
+}
+
 /// `ClientGamesPlayedWithDataBlob`: the message Steam's client sends. With the
 /// older `ClientGamesPlayed` (742) Steam marks you "In-Game" but shows no game.
-const CLIENT_GAMES_PLAYED_WITH_DATA_BLOB: u32 = 5410;
-
-fn games_played(conn: &Connection, app: Option<AppId>) -> Result<(), Error> {
-    conn.send(
-        CLIENT_GAMES_PLAYED_WITH_DATA_BLOB,
-        &CMsgClientGamesPlayed {
-            games_played: app
-                .map(|id| c_msg_client_games_played::GamePlayed {
-                    game_id: Some(id as u64),
-                    ..Default::default()
-                })
-                .into_iter()
-                .collect(),
-            client_os_type: Some(OS_TYPE_WIN11),
-            ..Default::default()
-        },
-    )?;
+fn games_played(conn: &Connection, me: SteamId, games: &[(AppId, u32)]) -> Result<(), Error> {
+    conn.send(emsg::CLIENT_GAMES_PLAYED_WITH_DATA_BLOB, &build_games_played(me, games))?;
     Ok(())
+}
+
+/// Friends who should immediately receive a rich presence broadcast: accepted
+/// friends whose state is not known to be offline.
+fn rich_presence_broadcast_targets(
+    friends: &HashMap<SteamId, Relationship>,
+    personas: &HashMap<SteamId, Persona>,
+) -> Vec<SteamId> {
+    let mut ids: Vec<SteamId> = friends
+        .iter()
+        .filter(|(id, rel)| {
+            **rel == Relationship::Friend
+                && personas.get(*id).is_none_or(|p| p.state != PersonaState::Offline)
+        })
+        .map(|(&id, _)| id)
+        .collect();
+    ids.sort_unstable();
+    ids
 }
 
 fn is_individual(id: SteamId) -> bool {
@@ -2331,6 +2365,19 @@ impl Online {
                     let pending = w.balance64_delayed.unwrap_or(w.balance_delayed() as i64);
                     self.wallet_currency = Some(w.currency());
                     sink(Event::Wallet { balance, currency: w.currency(), pending });
+                }
+            }
+            emsg::CLIENT_PLAYING_SESSION_STATE => {
+                let state: CMsgClientPlayingSessionState = p.body()?;
+                let was_blocked = self.playing_blocked;
+                self.playing_blocked = state.playing_blocked();
+                tracing::debug!(
+                    "playing session state: blocked={}, playing_app={}",
+                    self.playing_blocked,
+                    state.playing_app()
+                );
+                if was_blocked && !self.playing_blocked && !self.playing.is_empty() {
+                    self.sync_playing_presence();
                 }
             }
             emsg::CLIENT_LOGGED_OFF => {
@@ -3533,12 +3580,15 @@ impl Online {
     /// A game we started ourselves: we're the one "playing" it.
     fn track(&mut self, app_id: AppId, dir: &std::path::Path, child: std::process::Child, sink: &Sink, exit_tx: &mpsc::UnboundedSender<(AppId, Option<std::path::PathBuf>)>) -> Result<(), Error> {
         let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.running.insert(app_id, child.id());
+        let pid = child.id();
+        self.running.insert(app_id, pid);
         self.stop_flags.insert(app_id, stop_flag.clone());
         self.launched_dirs.insert(app_id, dir.to_path_buf());
-        self.playing = Some(app_id);
+        self.add_playing(app_id, pid);
         if self.link == Link::Online {
-            let _ = games_played(&self.conn, Some(app_id));
+            if !self.playing_blocked {
+                let _ = games_played(&self.conn, self.me, &self.playing);
+            }
         } else {
             // Steam won't see this; keep the time here.
             self.unconnected_play.insert(app_id, (unix_now(), self.link == Link::Offline));
@@ -3670,7 +3720,15 @@ impl Online {
                 // "connect" is how friends join the game ("Invite to game").
                 let connect = pairs.iter().find(|(k, _)| k.eq_ignore_ascii_case("connect")).map(|(_, v)| v.clone()).filter(|v| !v.is_empty());
                 _sink(Event::GameConnect { app_id, connect });
-                crate::ipc::rich_presence(&conn, &pairs);
+                if pairs.is_empty() {
+                    self.rich_presence.remove(&app_id);
+                } else {
+                    self.rich_presence.insert(app_id, pairs.clone());
+                }
+                if self.link == Link::Online && !self.playing_blocked {
+                    let broadcast = rich_presence_broadcast_targets(&self.friends, &self.personas);
+                    crate::ipc::rich_presence(&conn, app_id, &pairs, &broadcast);
+                }
                 let _ = reply.send(Reply::Ok);
             }
             Request::CurrentPlayers => {
@@ -4123,6 +4181,7 @@ impl Online {
         self.generation += 1;
         self.probing = false;
         self.from_offline = false;
+        self.playing_blocked = false;
         let now = unix_now();
         for app in self.running.keys() {
             if !self.official.contains_key(app) {
@@ -4147,6 +4206,7 @@ impl Online {
         self.last_rx = std::time::Instant::now();
         self.probing = false;
         self.from_offline = false;
+        self.playing_blocked = false;
         self.me = info.steam_id;
         self.cell_id = info.cell_id;
         self.auth = crate::ipc::Auth::new(info.public_ip);
@@ -4166,13 +4226,44 @@ impl Online {
         self.send_offline_lists(sink);
     }
 
+    fn is_playing(&self, app_id: AppId) -> bool {
+        self.playing.iter().any(|&(id, _)| id == app_id)
+    }
+
+    fn add_playing(&mut self, app_id: AppId, pid: u32) {
+        if let Some(entry) = self.playing.iter_mut().find(|(id, _)| *id == app_id) {
+            entry.1 = pid;
+        } else {
+            self.playing.push((app_id, pid));
+        }
+    }
+
+    fn remove_playing(&mut self, app_id: AppId) -> bool {
+        let before = self.playing.len();
+        self.playing.retain(|&(id, _)| id != app_id);
+        self.playing.len() != before
+    }
+
+    /// Report all Aurora-tracked playing games and re-upload their cached
+    /// rich presence KV pairs when online and not blocked by another session.
+    fn sync_playing_presence(&self) {
+        if self.link != Link::Online || self.playing_blocked || self.playing.is_empty() {
+            return;
+        }
+        let _ = games_played(&self.conn, self.me, &self.playing);
+        let broadcast = rich_presence_broadcast_targets(&self.friends, &self.personas);
+        for &(app_id, _) in &self.playing {
+            if let Some(pairs) = self.rich_presence.get(&app_id).filter(|p| !p.is_empty()) {
+                crate::ipc::rich_presence(&self.conn, app_id, pairs, &broadcast);
+            }
+        }
+    }
+
     /// What a fresh connection needs: our status, the game we're in, level
     /// and notifications. Steam sends licenses, friends and personas itself.
     fn connected(&self, sink: &Sink) {
         let _ = set_persona(&self.conn, self.persona_state);
-        if let Some(app) = self.playing {
-            let _ = games_played(&self.conn, Some(app));
-        }
+        self.sync_playing_presence();
         let (conn, sink2) = (self.conn.clone(), sink.clone());
         tokio::spawn(async move {
             let r: Result<CPlayerGetGameBadgeLevelsResponse, _> = conn.call("Player.GetGameBadgeLevels#1", &CPlayerGetGameBadgeLevelsRequest { appid: Some(0) }).await;
@@ -4706,6 +4797,155 @@ mod reorder_tests {
         // When all sessions are already reported or zero-second, returns None.
         let none = super::build_disconnected_playtime_request(steam_id, &sessions[1..3]);
         assert!(none.is_none());
+    }
+
+    #[test]
+    fn build_games_played_includes_owner_pid_and_multi_game_list() {
+        let me: model::SteamId = 76561198000000123;
+        let expected_owner = model::account_id(me);
+
+        let cleared = super::build_games_played(me, &[]);
+        assert!(cleared.games_played.is_empty());
+        assert_eq!(cleared.client_os_type, Some(super::OS_TYPE_WIN11));
+
+        let msg = super::build_games_played(me, &[(730, 4242), (440, 0)]);
+        assert_eq!(msg.client_os_type, Some(super::OS_TYPE_WIN11));
+        assert_eq!(msg.games_played.len(), 2);
+        assert_eq!(msg.games_played[0].game_id, Some(730));
+        assert_eq!(msg.games_played[0].owner_id, Some(expected_owner));
+        assert_eq!(msg.games_played[0].process_id, Some(4242));
+        assert_eq!(msg.games_played[1].game_id, Some(440));
+        assert_eq!(msg.games_played[1].owner_id, Some(expected_owner));
+        assert_eq!(msg.games_played[1].process_id, None);
+    }
+
+    #[test]
+    fn rich_presence_broadcast_filters_offline_and_non_friends() {
+        use model::{Persona, PersonaState, Relationship};
+        use std::collections::HashMap;
+        let mut friends = HashMap::new();
+        friends.insert(10, Relationship::Friend);
+        friends.insert(20, Relationship::Friend);
+        friends.insert(30, Relationship::Friend);
+        friends.insert(40, Relationship::Blocked);
+        friends.insert(50, Relationship::RequestRecipient);
+
+        let mut personas = HashMap::new();
+        personas.insert(10, Persona { steam_id: 10, state: PersonaState::Online, ..Default::default() });
+        personas.insert(20, Persona { steam_id: 20, state: PersonaState::Offline, ..Default::default() });
+        // 30 has no persona yet (e.g. immediately after reconnect): still included.
+        personas.insert(40, Persona { steam_id: 40, state: PersonaState::Online, ..Default::default() });
+
+        assert_eq!(super::rich_presence_broadcast_targets(&friends, &personas), vec![10, 30]);
+    }
+
+    #[tokio::test]
+    async fn presence_resync_and_playing_session_state_unblock() {
+        use std::collections::HashMap;
+        let me: model::SteamId = 76561198000000123;
+        let friend: model::SteamId = 76561198000000999;
+        let (conn, mut rx) = net::Connection::loopback();
+        conn.set_session(me, 77);
+        let (ipc, _ipc_rx) = crate::ipc::Server::start();
+
+        let mut st = super::Online {
+            conn: conn.clone(),
+            me,
+            account: "tester".into(),
+            friends: HashMap::from([(friend, model::Relationship::Friend)]),
+            personas: HashMap::from([(friend, model::Persona { steam_id: friend, state: model::PersonaState::Online, ..Default::default() })]),
+            apps: HashMap::new(),
+            unlicensed: HashMap::new(),
+            playing: vec![(730, 1234)],
+            rich_presence: HashMap::from([(730, vec![("steam_display".into(), "#Status_Playing".into())])]),
+            playing_blocked: true,
+            running: HashMap::from([(730, 1234)]),
+            stop_flags: HashMap::new(),
+            cell_id: 0,
+            download_cell: None,
+            names_asked: Default::default(),
+            nicknames: Default::default(),
+            download_host: None,
+            steam_root: None,
+            cloud_off: Default::default(),
+            launched_dirs: HashMap::new(),
+            queue: Default::default(),
+            active_req: None,
+            downloads_restored: false,
+            apps_fresh: false,
+            license_revision: 0,
+            verifying: HashMap::new(),
+            active: None,
+            limit_kbps: 0,
+            concurrency: 16,
+            refresh_token: String::new(),
+            web: Default::default(),
+            ipc,
+            launch_tokens: HashMap::new(),
+            launch_layouts: HashMap::new(),
+            pad_users: Default::default(),
+            vpad_users: HashMap::new(),
+            official: HashMap::new(),
+            drm_relaunch: Default::default(),
+            country: String::new(),
+            wallet_currency: None,
+            auth: crate::ipc::Auth::new(0),
+            link: crate::Link::Online,
+            want_online: true,
+            from_offline: false,
+            generation: 0,
+            last_rx: std::time::Instant::now(),
+            probing: false,
+            persona_state: model::PersonaState::Online,
+            unconnected_play: HashMap::new(),
+            auto_paused: false,
+            auto_downloads: true,
+            cache_dirty: false,
+            cache_saved: std::time::Instant::now(),
+            active_groups: Default::default(),
+            shader_jobs: Default::default(),
+            prefix_setups: Default::default(),
+        };
+
+        // While blocked by another playing session, nothing is sent.
+        st.sync_playing_presence();
+        assert!(rx.try_recv().is_err());
+
+        // When Steam reports playing_blocked=false, Aurora re-sends GamesPlayed + RichPresence.
+        let (apps_tx, _apps_rx) = tokio::sync::mpsc::unbounded_channel();
+        let sink: crate::Sink = std::sync::Arc::new(|_| {});
+        let raw_unblock = net::Packet::encode(
+            net::emsg::CLIENT_PLAYING_SESSION_STATE,
+            &proto::CMsgProtoBufHeader::default(),
+            &proto::CMsgClientPlayingSessionState { playing_blocked: Some(false), playing_app: Some(0) },
+        );
+        let pkt = net::Packet::decode(&raw_unblock).unwrap().unwrap();
+        assert!(st.handle(pkt, &sink, &apps_tx).unwrap().is_none());
+        assert!(!st.playing_blocked);
+
+        let p1 = net::Packet::decode(&rx.try_recv().expect("games_played packet")).unwrap().unwrap();
+        assert_eq!(p1.emsg, net::emsg::CLIENT_GAMES_PLAYED_WITH_DATA_BLOB);
+        let gp: proto::CMsgClientGamesPlayed = p1.body().unwrap();
+        assert_eq!(gp.games_played.len(), 1);
+        assert_eq!(gp.games_played[0].game_id, Some(730));
+        assert_eq!(gp.games_played[0].process_id, Some(1234));
+        assert_eq!(gp.games_played[0].owner_id, Some(model::account_id(me)));
+
+        let p2 = net::Packet::decode(&rx.try_recv().expect("rich_presence packet")).unwrap().unwrap();
+        assert_eq!(p2.emsg, 7501);
+        assert_eq!(p2.header.routing_appid, Some(730));
+        let rp: proto::CMsgClientRichPresenceUpload = p2.body().unwrap();
+        assert_eq!(rp.steamid_broadcast, vec![friend]);
+        let parsed = vdf::binary::parse(rp.rich_presence_kv()).unwrap();
+        assert_eq!(parsed.obj("RP").and_then(|o| o.str("steam_display")), Some("#Status_Playing"));
+
+        // Multi-game tracking: removing one game keeps the other active.
+        st.add_playing(440, 5678);
+        assert!(st.is_playing(730));
+        assert!(st.is_playing(440));
+        assert!(st.remove_playing(440));
+        assert!(st.is_playing(730));
+        assert!(!st.is_playing(440));
     }
 }
 
