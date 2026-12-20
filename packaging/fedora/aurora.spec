@@ -47,6 +47,8 @@ Icon=aurora
 Terminal=false
 Categories=Game;
 StartupWMClass=SteamInRust
+StartupNotify=true
+SingleMainWindow=true
 DESKTOP
 
 %files

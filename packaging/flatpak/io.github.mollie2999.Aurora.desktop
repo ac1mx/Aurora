@@ -7,3 +7,5 @@ Icon=io.github.mollie2999.Aurora
 Terminal=false
 Categories=Game;
 StartupWMClass=SteamInRust
+StartupNotify=true
+SingleMainWindow=true
