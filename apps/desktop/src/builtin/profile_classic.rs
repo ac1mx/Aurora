@@ -8,6 +8,16 @@ use i18n::t;
 use model::{SteamId, Visibility, art};
 use ui::{Theme, icons, widgets as w};
 
+const CLASSIC_SIDE_W: f32 = 320.0;
+const CLASSIC_COL_GAP: f32 = 18.0;
+
+/// Compute `(main_w, side_w, side_offset_x)` for the classic two-column layout.
+pub(super) fn classic_columns(avail_w: f32) -> (f32, f32, f32) {
+    let side_w = CLASSIC_SIDE_W.min((avail_w * 0.35).max(0.0));
+    let main_w = (avail_w - side_w - CLASSIC_COL_GAP).max(200.0);
+    (main_w, side_w, main_w + CLASSIC_COL_GAP)
+}
+
 impl Profile {
     pub(super) fn classic_page(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, open: bool) {
         let mine = id == ctx.state.steam_id;
@@ -129,58 +139,72 @@ impl Profile {
                 ui.add_space(16.0);
 
                 // Two columns, like Steam: showcases on the left, links and
-                // friends on the right.
-                let side = 320.0;
-                let gap = 18.0;
-                let main_w = ui.available_width() - side - gap;
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    ui.allocate_ui_with_layout(vec2(main_w, 0.0), Layout::top_down(Align::Min), |ui| {
-                        ui.set_width(main_w);
-                        if persona.in_game() {
-                            let game = persona.game_name.clone().or_else(|| persona.game_app_id.and_then(|g| ctx.state.app_name(g).map(String::from))).unwrap_or_default();
-                            panel(ui, t, |ui| {
-                                ui.horizontal(|ui| {
-                                    if let Some(g) = persona.game_app_id {
-                                        let (r, _) = ui.allocate_exact_size(vec2(184.0, 69.0), Sense::hover());
-                                        w::image_or_skeleton(ui, t, r, &art::header(g), t.corner_small());
-                                    }
-                                    ui.vertical(|ui| {
-                                        ui.label(w::text_semibold(w::sentence_case(t!("CURRENTLY IN GAME")), 12.0, t.in_game));
-                                        ui.label(w::text_semibold(game, 18.0, t.text));
-                                    });
+                // friends on the right. Place each column at its own rect so
+                // wide content in the left column can never push the sidebar
+                // horizontally off-screen.
+                let col_top = ui.cursor().top();
+                let col_left = ui.cursor().left();
+                let col_w = ui.available_width();
+                let col_h = ui.available_height().max(1.0);
+                let (main_w, side, side_offset_x) = classic_columns(col_w);
+                let mut left_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(Rect::from_min_size(pos2(col_left, col_top), vec2(main_w, col_h)))
+                        .layout(Layout::top_down(Align::Min)),
+                );
+                left_ui.set_width(main_w);
+                left_ui.set_max_width(main_w);
+                {
+                    let ui = &mut left_ui;
+                    if persona.in_game() {
+                        let game = persona.game_name.clone().or_else(|| persona.game_app_id.and_then(|g| ctx.state.app_name(g).map(String::from))).unwrap_or_default();
+                        panel(ui, t, |ui| {
+                            ui.horizontal(|ui| {
+                                if let Some(g) = persona.game_app_id {
+                                    let (r, _) = ui.allocate_exact_size(vec2(184.0, 69.0), Sense::hover());
+                                    w::image_or_skeleton(ui, t, r, &art::header(g), t.corner_small());
+                                }
+                                ui.vertical(|ui| {
+                                    ui.label(w::text_semibold(w::sentence_case(t!("CURRENTLY IN GAME")), 12.0, t.in_game));
+                                    ui.label(w::text_semibold(game, 18.0, t.text));
                                 });
                             });
-                            ui.add_space(14.0);
-                        }
-                        if open {
-                            self.recent_games(ui, t, ctx, id);
-                            ui.add_space(14.0);
-                            self.showcase(ui, t, ctx, id);
-                            ui.add_space(14.0);
-                            self.most_played(ui, t, ctx, id);
-                            ui.add_space(14.0);
-                            self.comments(ui, t, ctx, id, mine);
-                        } else {
-                            panel(ui, t, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(w::text(icons::LOCK_SIMPLE, 26.0, t.text_dim));
-                                    ui.add_space(6.0);
-                                    ui.vertical(|ui| {
-                                        let title = if visibility == Visibility::FriendsOnly { t!("This profile is visible to friends only") } else { t!("This profile is private") };
-                                        ui.label(w::text_bold(title, 16.0, t.text));
-                                        ui.label(w::text(t!("Games, inventory and friends are hidden by its owner."), 13.0, t.text_dim));
-                                    });
+                        });
+                        ui.add_space(14.0);
+                    }
+                    if open {
+                        self.recent_games(ui, t, ctx, id);
+                        ui.add_space(14.0);
+                        self.showcase(ui, t, ctx, id);
+                        ui.add_space(14.0);
+                        self.most_played(ui, t, ctx, id);
+                        ui.add_space(14.0);
+                        self.comments(ui, t, ctx, id, mine);
+                    } else {
+                        panel(ui, t, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(w::text(icons::LOCK_SIMPLE, 26.0, t.text_dim));
+                                ui.add_space(6.0);
+                                ui.vertical(|ui| {
+                                    let title = if visibility == Visibility::FriendsOnly { t!("This profile is visible to friends only") } else { t!("This profile is private") };
+                                    ui.label(w::text_bold(title, 16.0, t.text));
+                                    ui.label(w::text(t!("Games, inventory and friends are hidden by its owner."), 13.0, t.text_dim));
                                 });
                             });
-                        }
-                    });
-                    ui.allocate_ui_with_layout(vec2(side, 0.0), Layout::top_down(Align::Min), |ui| {
-                        ui.set_width(side);
-                        self.badges(ui, t, ctx, id, open);
-                        self.sidebar(ui, t, ctx, id, mine, open);
-                    });
-                });
+                        });
+                    }
+                }
+                let mut right_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(Rect::from_min_size(pos2(col_left + side_offset_x, col_top), vec2(side, col_h)))
+                        .layout(Layout::top_down(Align::Min)),
+                );
+                right_ui.set_width(side);
+                right_ui.set_max_width(side);
+                self.badges(&mut right_ui, t, ctx, id, open);
+                self.sidebar(&mut right_ui, t, ctx, id, mine, open);
+                let bottom = left_ui.min_rect().bottom().max(right_ui.min_rect().bottom());
+                ui.allocate_rect(Rect::from_min_max(pos2(col_left, col_top), pos2(col_left + col_w, bottom)), Sense::hover());
             });
             ui.add_space(40.0);
         });

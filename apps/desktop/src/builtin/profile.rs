@@ -652,9 +652,9 @@ impl Profile {
                     } else {
                         t!("Comments aren't available on this profile: {reason}", reason = i18n::tr_dyn(e))
                     };
-                    ui.horizontal(|ui| {
+                    ui.horizontal_top(|ui| {
                         ui.label(w::text(icons::LOCK_SIMPLE, 16.0, t.text_faint));
-                        ui.label(w::text(why, 13.0, t.text_dim));
+                        ui.add(egui::Label::new(w::text(why, 13.0, t.text_dim)).wrap());
                     });
                     return;
                 }
@@ -1136,6 +1136,92 @@ mod tests {
         assert_eq!(super::card_set_of("https://steamcommunity.com/id/x/gamecards/570/"), Some((570, false)));
         assert_eq!(super::card_set_of("https://steamcommunity.com/profiles/1/gamecards/20920/?border=1"), Some((20920, true)));
         assert_eq!(super::card_set_of("https://steamcommunity.com/id/x/badges/13"), None);
+    }
+
+    #[test]
+    fn classic_column_math_bounds_widths() {
+        let (main_w, side_w, side_x) = super::classic::classic_columns(1180.0);
+        assert_eq!(main_w, 842.0);
+        assert_eq!(side_w, 320.0);
+        assert_eq!(side_x, 860.0);
+        assert_eq!(side_x + side_w, 1180.0);
+
+        // Narrow window clamps sidebar proportionally without negative widths.
+        let (narrow_main, narrow_side, narrow_x) = super::classic::classic_columns(500.0);
+        assert!(narrow_main >= 200.0);
+        assert!(narrow_side > 0.0 && narrow_side <= 320.0);
+        assert!((narrow_x + narrow_side - 500.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn classic_layout_columns_stay_aligned_with_long_comment_error() {
+        let flags = super::super::settings::SharedFlags::default();
+        flags.lock().unwrap().steam_profile_ui = false;
+        let mut profile = super::Profile::new(flags);
+        let egui = egui::Context::default();
+        ui::install_fonts(&egui);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let id = 76561198000000000;
+        let mut state = client::State { steam_id: id, persona_name: "Yuyears".into(), ..Default::default() };
+        state.player_games.insert(
+            id,
+            Ok(vec![
+                model::PlayerGame {
+                    app_id: 105600,
+                    name: "Terraria".into(),
+                    playtime_minutes: 355 * 60,
+                    playtime_2weeks: 19 * 60,
+                    last_played: Some(1_700_000_000),
+                    icon: None,
+                },
+                model::PlayerGame {
+                    app_id: 322330,
+                    name: "Don't Starve Together".into(),
+                    playtime_minutes: 236 * 60,
+                    playtime_2weeks: 0,
+                    last_played: Some(1_699_000_000),
+                    icon: None,
+                },
+            ]),
+        );
+        state.comments.insert(
+            id,
+            Err("error sending request for url (https://steamcommunity.com/comment/Profile/render/76561198000000000/-1/): error trying to connect: tcp connect error: A connection attempt failed".into()),
+        );
+        let local = local::LocalState::default();
+        let theme = ui::Theme::default();
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1706.0, 1018.0))),
+            ..Default::default()
+        };
+        let mut ctx = extensions::Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+        let mut output = egui.run_ui(raw, |ui| {
+            profile.page("profile", ui, &mut ctx);
+        });
+        output.textures_delta.clear();
+
+        let panel_rects: Vec<egui::Rect> = output
+            .shapes
+            .iter()
+            .map(|s| s.shape.visual_bounding_rect())
+            .filter(|r| r.width() > 200.0 && r.height() > 50.0 && r.width() < 1600.0)
+            .collect();
+        // Header spans the centered 1180px column: [263..1443].
+        let header = panel_rects.iter().find(|r| (r.width() - 1180.0).abs() < 2.0).expect("header panel");
+        // Right sidebar (~320px wide) must align flush with the header's right edge, not shift right.
+        let sidebar = panel_rects.iter().find(|r| (r.width() - 320.0).abs() < 2.0).expect("sidebar panel");
+        assert!((sidebar.max.x - header.max.x).abs() < 2.0, "sidebar right {} != header right {}", sidebar.max.x, header.max.x);
+        assert!((sidebar.min.x - (header.min.x + 860.0)).abs() < 2.0, "sidebar left {} != expected {}", sidebar.min.x, header.min.x + 860.0);
+        // No panel in the left column may overflow past the header's right edge or into the sidebar.
+        for r in &panel_rects {
+            assert!(r.max.x <= header.max.x + 2.0, "panel overflowed header right edge: {r:?}");
+            if (r.min.x - header.min.x).abs() < 2.0 && (r.width() - 1180.0).abs() > 2.0 {
+                assert!(r.max.x <= sidebar.min.x - 16.0, "left-column panel overflowed into sidebar: {r:?}");
+            }
+        }
     }
 
     #[test]
