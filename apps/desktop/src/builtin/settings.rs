@@ -105,6 +105,8 @@ pub struct AppFlags {
     /// Show the "What's new" news shelf on the library home.
     pub show_whats_new: bool,
     pub steam_profile_ui: bool,
+    /// Opt-in Windows DWM glass backdrop (Mica, Acrylic, Mica Alt).
+    pub window_backdrop: crate::backdrop::WindowBackdrop,
 }
 
 pub type SharedFlags = std::sync::Arc<std::sync::Mutex<AppFlags>>;
@@ -221,7 +223,7 @@ impl Extension for Settings {
                     Section::Downloads => downloads(ui, &t, ctx, &self.flags),
                     Section::Cloud => cloud(ui, &t, &self.flags),
                     Section::Accessibility => accessibility(ui, &t, ctx, &self.flags),
-                    Section::Appearance => appearance(ui, &t, ctx, &self.themes, &mut self.confirm_uninstall, &mut self.option_hex_bufs),
+                    Section::Appearance => appearance(ui, &t, ctx, &self.flags, &self.themes, &mut self.confirm_uninstall, &mut self.option_hex_bufs),
                     Section::Plugins => {
                         w::page_title(ui, &t, t!("Plugins"), Some(t!("Scripts you install yourself. Each one runs in a sandbox and only gets the permissions you approve.")));
                         ctx.settings_for("plugins", ui);
@@ -616,6 +618,7 @@ fn appearance(
     ui: &mut Ui,
     t: &Theme,
     ctx: &mut Ctx,
+    flags: &SharedFlags,
     themes_state: &crate::app::SharedThemeManager,
     confirm_uninstall: &mut Option<String>,
     option_hex_bufs: &mut std::collections::HashMap<String, String>,
@@ -711,6 +714,26 @@ fn appearance(
     if let Some(err) = script_error {
         ui.add_space(10.0);
         theme_warning_banner(ui, t, "theme.rhai script error", &err);
+    }
+
+    #[cfg(not(windows))]
+    let _ = flags;
+    #[cfg(windows)]
+    {
+        ui.add_space(14.0);
+        w::card(t).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(w::text_semibold(t!("Window backdrop"), 15.0, t.text));
+            ui.add_space(8.0);
+            let mut f = flags.lock().unwrap();
+            ui.horizontal_wrapped(|ui| {
+                for mode in crate::backdrop::WindowBackdrop::ALL {
+                    if w::chip(ui, t, mode.label(), f.window_backdrop == mode).clicked() {
+                        f.window_backdrop = mode;
+                    }
+                }
+            });
+        });
     }
 
     ui.add_space(16.0);
