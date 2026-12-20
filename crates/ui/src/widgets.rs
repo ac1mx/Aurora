@@ -753,6 +753,19 @@ pub fn image_or_skeleton(ui: &Ui, t: &Theme, rect: Rect, url: &str, radius: Corn
     image_or_title(ui, t, rect, url, "", radius);
 }
 
+/// Image if loaded, shimmer while loading, or nothing (returning `false`) if
+/// the image is missing/failed so callers can collapse an empty image slot.
+pub fn paint_cover_or_skeleton(ui: &Ui, t: &Theme, rect: Rect, url: &str, radius: CornerRadius) -> bool {
+    match paint_cover_state(ui, rect, url, radius) {
+        ImageState::Ready => true,
+        ImageState::Loading => {
+            skeleton(ui, t, rect, radius);
+            true
+        }
+        ImageState::Missing => false,
+    }
+}
+
 /// Image if loaded; otherwise a titled placeholder once it's known missing.
 pub fn image_or_title(ui: &Ui, t: &Theme, rect: Rect, url: &str, title: &str, radius: CornerRadius) {
     match paint_cover_state(ui, rect, url, radius) {

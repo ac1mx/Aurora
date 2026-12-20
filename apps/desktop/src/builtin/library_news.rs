@@ -32,6 +32,92 @@ pub fn date(unix: u64) -> String {
     ui::date(unix)
 }
 
+/// Non-empty thumbnail candidates for a news card in priority order (`capsule`, then `header`).
+pub(super) fn thumb_candidates<'a>(capsule: Option<&'a str>, header: Option<&'a str>) -> Vec<&'a str> {
+    let mut out = Vec::with_capacity(2);
+    for candidate in [capsule, header].into_iter().flatten() {
+        let trimmed = candidate.trim();
+        if !trimmed.is_empty() && !out.contains(&trimmed) {
+            out.push(trimmed);
+        }
+    }
+    out
+}
+
+/// Pick the first candidate URL whose probe reports it should be shown (`Ready` or `Loading`).
+/// Returns `None` when there are no candidates or every candidate failed to load.
+pub(super) fn pick_visible_thumb<'a, F>(candidates: &[&'a str], mut probe: F) -> Option<&'a str>
+where
+    F: FnMut(&'a str) -> bool,
+{
+    candidates.iter().copied().find(|&u| probe(u))
+}
+
+/// Truncate preview text to at most `max_chars` Unicode scalar values, appending `…`
+/// when truncated and snapping back to a word boundary when appropriate.
+pub(super) fn truncate_preview(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if max_chars == 0 || trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    let limit = max_chars - 1;
+    let cut_byte = trimmed.char_indices().nth(limit).map(|(i, _)| i).unwrap_or(trimmed.len());
+    let next_char = trimmed[cut_byte..].chars().next();
+    let mut prefix = &trimmed[..cut_byte];
+    if next_char.is_some_and(|c| !c.is_whitespace()) {
+        if let Some(ws) = prefix.rfind(char::is_whitespace) {
+            let before_ws = &prefix[..ws];
+            if !before_ws.trim_end().is_empty() && before_ws.chars().count() >= limit / 3 {
+                prefix = before_ws;
+            }
+        }
+    }
+    let cleaned = prefix.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':' | '-' | '–' | '—'));
+    let final_prefix = if cleaned.is_empty() { trimmed[..cut_byte].trim_end() } else { cleaned };
+    if final_prefix.ends_with('…') {
+        final_prefix.to_string()
+    } else {
+        format!("{final_prefix}…")
+    }
+}
+
+pub(super) fn summary_max_rows(avail_height: f32, line_height: f32) -> usize {
+    if avail_height <= 0.0 || line_height <= 0.0 {
+        return 1;
+    }
+    ((avail_height / line_height).floor() as usize).max(1)
+}
+
+/// Render a multi-line preview summary clamped to the available vertical space,
+/// ending with an ellipsis (`…`) if the wrapped text overflows.
+pub(super) fn paint_summary(ui: &mut Ui, t: &Theme, summary: &str, max_bottom: f32) {
+    if summary.is_empty() {
+        return;
+    }
+    let font = w::font(13.0);
+    let line_h = ui.fonts_mut(|f| f.row_height(&font));
+    let avail_h = (max_bottom - ui.cursor().top()).max(0.0);
+    if avail_h < line_h * 0.8 {
+        return;
+    }
+    let max_rows = summary_max_rows(avail_h, line_h);
+    let max_w = ui.available_width().max(16.0);
+    let mut job = egui::text::LayoutJob::simple(summary.to_string(), font, t.text_dim, max_w);
+    job.wrap.max_rows = max_rows;
+    job.wrap.overflow_character = Some('…');
+    let galley = ui.painter().layout_job(job);
+    let pos = ui.cursor().min;
+    let size = galley.size();
+    ui.painter().galley(pos, galley, t.text_dim);
+    ui.allocate_space(size);
+}
+
 impl Library {
     /// A game's news (shared, not copied: the page asks every frame).
     pub(super) fn events(&mut self, id: AppId) -> Option<Arc<Vec<GameEvent>>> {
@@ -104,17 +190,16 @@ impl Library {
             ui.painter().rect_filled(rect, t.corner(), w::mix(t.surface, t.surface_hover, hover));
             ui.painter().rect_stroke(rect, t.corner(), Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
             let img = Rect::from_min_size(rect.min + vec2(12.0, 12.0), vec2(244.0, 136.0));
-            match e.capsule.as_deref().or(e.header.as_deref()) {
-                Some(u) => w::image_or_skeleton(ui, t, img, u, t.corner_small()),
-                None => w::placeholder(ui, t, img, "", t.corner_small()),
-            }
-            let text = Rect::from_min_max(egui::pos2(img.right() + 16.0, rect.top() + 14.0), rect.max - vec2(14.0, 12.0));
+            let candidates = thumb_candidates(e.capsule.as_deref(), e.header.as_deref());
+            let has_thumb = pick_visible_thumb(&candidates, |u| w::paint_cover_or_skeleton(ui, t, img, u, t.corner_small())).is_some();
+            let text_left = if has_thumb { img.right() + 16.0 } else { rect.left() + 16.0 };
+            let text = Rect::from_min_max(egui::pos2(text_left, rect.top() + 14.0), egui::pos2(rect.right() - 14.0, rect.bottom() - 28.0));
             let mut c = ui.new_child(egui::UiBuilder::new().max_rect(text).layout(Layout::top_down(Align::Min)));
             c.label(w::text_bold(i18n::tr_dyn(e.kind.label()).to_uppercase(), 11.0, kind_color(t, e.kind)));
             c.add(egui::Label::new(w::text_bold(&e.title, 17.0, t.text)).truncate());
             c.add_space(2.0);
-            let summary: String = e.summary.chars().take(260).collect();
-            c.add(egui::Label::new(w::text(summary, 13.0, t.text_dim)).wrap());
+            let summary = truncate_preview(&e.summary, if has_thumb { 260 } else { 380 });
+            paint_summary(&mut c, t, &summary, text.bottom());
             let foot = Rect::from_min_max(egui::pos2(text.left(), rect.bottom() - 26.0), egui::pos2(text.right(), rect.bottom() - 8.0));
             let mut f = ui.new_child(egui::UiBuilder::new().max_rect(foot).layout(Layout::right_to_left(Align::Center)));
             f.label(w::text(format!("{}  {}", icons::THUMBS_UP, e.votes_up), 12.5, t.text_faint));
@@ -218,5 +303,110 @@ impl Library {
         } else if let Some(r) = &mut self.reader {
             r.index = (index as i32 + step).max(0) as usize;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_preview_leaves_short_text_unchanged() {
+        assert_eq!(truncate_preview("Patch notes are live.", 260), "Patch notes are live.");
+        assert_eq!(truncate_preview("  Trimmed text.  ", 260), "Trimmed text.");
+        assert_eq!(truncate_preview("exact", 5), "exact");
+        assert_eq!(truncate_preview("", 10), "");
+        assert_eq!(truncate_preview("anything", 0), "");
+        assert_eq!(truncate_preview("anything", 1), "…");
+    }
+
+    #[test]
+    fn truncate_preview_appends_ellipsis_at_word_boundary() {
+        let s = "To opt-in, go to Steam properties and choose the beta branch for testing.";
+        assert_eq!(truncate_preview(s, 16), "To opt-in, go…");
+        assert_eq!(truncate_preview(s, 12), "To opt-in…");
+        assert!(truncate_preview(s, 16).chars().count() <= 16);
+    }
+
+    #[test]
+    fn truncate_preview_handles_utf8_and_no_spaces() {
+        assert_eq!(truncate_preview("こんにちは世界これは長いテストです", 8), "こんにちは世界…");
+        assert_eq!(truncate_preview("🎮🚀🔥✨🎉🎊", 4), "🎮🚀🔥…");
+        assert_eq!(truncate_preview("Already ends with ellipsis… and more", 28), "Already ends with ellipsis…");
+    }
+
+    #[test]
+    fn thumb_candidates_filters_empty_and_deduplicates() {
+        assert!(thumb_candidates(None, None).is_empty());
+        assert!(thumb_candidates(Some(""), Some("   ")).is_empty());
+        assert_eq!(thumb_candidates(Some("https://a.test/cap.jpg"), None), vec!["https://a.test/cap.jpg"]);
+        assert_eq!(thumb_candidates(None, Some(" https://a.test/hdr.jpg ")), vec!["https://a.test/hdr.jpg"]);
+        assert_eq!(
+            thumb_candidates(Some("https://a.test/cap.jpg"), Some("https://a.test/cap.jpg")),
+            vec!["https://a.test/cap.jpg"]
+        );
+        assert_eq!(
+            thumb_candidates(Some("https://a.test/cap.jpg"), Some("https://a.test/hdr.jpg")),
+            vec!["https://a.test/cap.jpg", "https://a.test/hdr.jpg"]
+        );
+    }
+
+    #[test]
+    fn pick_visible_thumb_collapses_when_missing_and_falls_back() {
+        let none: Vec<&str> = thumb_candidates(None, None);
+        assert_eq!(pick_visible_thumb(&none, |_| true), None);
+
+        let both = thumb_candidates(Some("https://a.test/cap.jpg"), Some("https://a.test/hdr.jpg"));
+        // Capsule missing -> falls back to header.
+        let mut probed = Vec::new();
+        let chosen = pick_visible_thumb(&both, |u| {
+            probed.push(u);
+            u.ends_with("hdr.jpg")
+        });
+        assert_eq!(chosen, Some("https://a.test/hdr.jpg"));
+        assert_eq!(probed, vec!["https://a.test/cap.jpg", "https://a.test/hdr.jpg"]);
+
+        // Both missing -> collapses slot.
+        assert_eq!(pick_visible_thumb(&both, |_| false), None);
+
+        // Capsule ready/loading -> header is not probed.
+        let mut probed_once = Vec::new();
+        let first = pick_visible_thumb(&both, |u| {
+            probed_once.push(u);
+            true
+        });
+        assert_eq!(first, Some("https://a.test/cap.jpg"));
+        assert_eq!(probed_once, vec!["https://a.test/cap.jpg"]);
+    }
+
+    #[test]
+    fn summary_max_rows_computes_at_least_one_row() {
+        assert_eq!(summary_max_rows(60.0, 18.0), 3);
+        assert_eq!(summary_max_rows(35.0, 18.0), 1);
+        assert_eq!(summary_max_rows(0.0, 18.0), 1);
+        assert_eq!(summary_max_rows(-5.0, 18.0), 1);
+    }
+
+    #[test]
+    fn paint_summary_elides_overflowing_text_with_ellipsis() {
+        let ctx = egui::Context::default();
+        let t = Theme::default();
+        let long = "To opt-in, go to the game properties in Steam, open the Betas tab, and select the public testing branch from the dropdown menu so you can try the latest balance changes.";
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(220.0, 42.0));
+            let mut c = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Min)));
+            paint_summary(&mut c, &t, long, rect.bottom());
+        });
+        let text_shapes: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(text) => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text_shapes.len(), 1);
+        assert!(text_shapes[0].galley.elided, "overflowing news summary must be elided with an ellipsis");
+        output.textures_delta.clear();
     }
 }

@@ -3252,15 +3252,14 @@ impl Library {
                     ui.painter().rect_filled(rect, t.corner(), w::mix(t.surface, t.surface_hover, hover));
                     ui.painter().rect_stroke(rect, t.corner(), Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
                     let img = Rect::from_min_size(rect.min + vec2(12.0, 12.0), vec2(214.0, 120.0));
-                    let art_url = ev.capsule.as_deref().or(ev.header.as_deref());
-                    match art_url {
-                        Some(u) => w::image_or_skeleton(ui, t, img, u, t.corner_small()),
-                        None => {
-                            let hdr = art::header(app_id);
-                            w::image_or_skeleton(ui, t, img, &hdr, t.corner_small());
-                        }
+                    let hdr = art::header(app_id);
+                    let mut candidates = news::thumb_candidates(ev.capsule.as_deref(), ev.header.as_deref());
+                    if !candidates.contains(&hdr.as_str()) {
+                        candidates.push(&hdr);
                     }
-                    let text_rect = Rect::from_min_max(pos2(img.right() + 16.0, rect.top() + 12.0), rect.max - vec2(14.0, 12.0));
+                    let has_thumb = news::pick_visible_thumb(&candidates, |u| w::paint_cover_or_skeleton(ui, t, img, u, t.corner_small())).is_some();
+                    let text_left = if has_thumb { img.right() + 16.0 } else { rect.left() + 16.0 };
+                    let text_rect = Rect::from_min_max(pos2(text_left, rect.top() + 12.0), rect.max - vec2(14.0, 12.0));
                     let mut c = ui.new_child(egui::UiBuilder::new().max_rect(text_rect).layout(Layout::top_down(Align::Min)));
                     c.horizontal(|ui| {
                         ui.label(w::text_bold(i18n::tr_dyn(ev.kind.label()).to_uppercase(), 11.0, news::kind_color(t, ev.kind)));
@@ -3271,8 +3270,8 @@ impl Library {
                     });
                     c.add(egui::Label::new(w::text_bold(&ev.title, 16.5, t.text)).truncate());
                     c.add_space(4.0);
-                    let summary: String = ev.summary.chars().take(220).collect();
-                    c.add(egui::Label::new(w::text(summary, 13.0, t.text_dim)).wrap());
+                    let summary = news::truncate_preview(&ev.summary, if has_thumb { 220 } else { 340 });
+                    news::paint_summary(&mut c, t, &summary, text_rect.bottom());
                     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         self.reader = Some(Reader { app: app_id, index: idx });
                     }
