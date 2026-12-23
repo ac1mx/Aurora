@@ -163,6 +163,27 @@ pub fn apply_backdrop_theme(mut theme: Theme, backdrop: WindowBackdrop) -> Theme
     theme
 }
 
+/// Whether the glass theme is in use (set with the theme each time it changes).
+static GLASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_glass(on: bool) {
+    GLASS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Only the main window has the DWM backdrop. Other windows share its
+/// translucent theme, so they paint this solid base first; without it their
+/// surfaces blend with black and light themes turn grey.
+pub fn solid_base(ui: &egui::Ui, theme: &Theme) {
+    if GLASS.load(std::sync::atomic::Ordering::Relaxed) {
+        ui.painter().rect_filled(ui.max_rect(), egui::CornerRadius::ZERO, opaque(theme.bg));
+    }
+}
+
+fn opaque(color: Color32) -> Color32 {
+    let [r, g, b, _] = color.to_srgba_unmultiplied();
+    Color32::from_rgb(r, g, b)
+}
+
 #[cfg(windows)]
 mod imp {
     use super::WindowBackdrop;
@@ -364,6 +385,15 @@ mod tests {
         let translucent = Color32::from_rgba_unmultiplied(100, 150, 200, 200);
         let scaled = scale_alpha(translucent, 0.5);
         assert_eq!(scaled.to_srgba_unmultiplied()[3], 100);
+    }
+
+    #[test]
+    fn solid_base_restores_the_theme_color() {
+        let base = Theme::default();
+        let glass = apply_backdrop_theme(base.clone(), WindowBackdrop::Acrylic);
+        let (a, b) = (opaque(glass.bg), base.bg);
+        assert_eq!(a.a(), 255);
+        assert!(a.r().abs_diff(b.r()) <= 1 && a.g().abs_diff(b.g()) <= 1 && a.b().abs_diff(b.b()) <= 1, "{a:?} {b:?}");
     }
 
     #[test]

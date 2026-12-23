@@ -1007,7 +1007,9 @@ impl SteamApp {
         }
         self.synced_revision = rev;
         self.backdrop.sync(self.prefs.window_backdrop, active_theme.dark);
-        let active_theme = if self.backdrop.is_active(self.prefs.window_backdrop) {
+        let glass = self.backdrop.is_active(self.prefs.window_backdrop);
+        crate::backdrop::set_glass(glass);
+        let active_theme = if glass {
             crate::backdrop::apply_backdrop_theme(active_theme, self.prefs.window_backdrop)
         } else {
             active_theme

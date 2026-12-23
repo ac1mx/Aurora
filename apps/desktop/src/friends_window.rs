@@ -87,6 +87,7 @@ fn viewport_ui(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         app.friends_window.open = false;
     }
     let t = app.prefs.theme.clone();
+    crate::backdrop::solid_base(ui, &t);
     // No title bar row, like Steam's friends window: the window buttons
     // sit in the header (top right), and the header drags the window.
     if let Some(target) = app.friends_window.chat {

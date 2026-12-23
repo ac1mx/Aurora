@@ -146,6 +146,7 @@ impl Library {
             if ui.input(|i| i.viewport().close_requested() || (!confirming && i.key_pressed(egui::Key::Escape))) {
                 close = true;
             }
+            crate::backdrop::solid_base(ui, t);
             egui::Panel::left("props-nav")
                 .exact_size(210.0)
                 .resizable(false)
