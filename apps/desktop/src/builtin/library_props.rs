@@ -131,6 +131,35 @@ pub fn logo(app: AppId) -> String {
     custom_art(app, "logo").unwrap_or_else(|| art::logo(app))
 }
 
+/// Big Picture saves "Native" or "Default Proton" even when that is what runs
+/// without a choice; here both count as no choice. `native` is
+/// [`client::native_build`]'s answer.
+#[cfg(not(windows))]
+fn is_default_choice(saved: &str, native: Option<(bool, bool)>) -> bool {
+    match native {
+        Some((true, _)) => saved == client::NATIVE,
+        Some((false, windows)) => windows && saved == client::DEFAULT_PROTON,
+        None => false,
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod compatibility_tests {
+    use super::is_default_choice;
+
+    #[test]
+    fn choices_saved_by_big_picture_match_the_default_row() {
+        assert!(is_default_choice(client::NATIVE, Some((true, true))));
+        assert!(is_default_choice(client::NATIVE, Some((true, false))));
+        assert!(is_default_choice(client::DEFAULT_PROTON, Some((false, true))));
+        // Real overrides stay.
+        assert!(!is_default_choice(client::DEFAULT_PROTON, Some((true, true))));
+        assert!(!is_default_choice(client::NATIVE, Some((false, true))));
+        assert!(!is_default_choice("proton_10", Some((true, true))));
+        assert!(!is_default_choice(client::NATIVE, None));
+    }
+}
+
 impl Library {
     pub(super) fn properties_window(&mut self, ui: &Ui, t: &Theme, ctx: &mut Ctx) {
         let Some(app_id) = self.props.as_ref().map(|p| p.app) else { return };
@@ -551,7 +580,7 @@ impl Library {
     fn tab_compatibility(&mut self, ui: &mut Ui, t: &Theme, app: AppId, installed: Option<&InstalledGame>, owned: Option<&OwnedApp>) {
         let builds = client::proton_builds();
         let native = owned.zip(installed).and_then(|(o, g)| client::native_build(o, &g.install_dir));
-        let current = client::app_proton(app);
+        let current = client::app_proton(app).filter(|saved| !is_default_choice(saved, native));
         let default = match client::default_proton(app) {
             Some(d) => t!("Default ({tool})", tool = d),
             None => t!("Default").to_string(),
