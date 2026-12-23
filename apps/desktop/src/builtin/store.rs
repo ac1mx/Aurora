@@ -900,8 +900,9 @@ impl Extension for Store {
                     self.hidden.insert(*id);
                     if *id == AI_DISCLOSED {
                         // Cached verdicts were fetched without the AI disclosure.
-                        self.ratings.lock().unwrap().clear();
-                        self.ai_notes.lock().unwrap().clear();
+                        // New maps: a batch still running writes to the old ones.
+                        self.ratings = Default::default();
+                        self.ai_notes = Default::default();
                     }
                 }
             }
