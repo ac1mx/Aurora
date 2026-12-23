@@ -2169,6 +2169,15 @@ fn rich_presence_broadcast_targets(
     ids
 }
 
+/// Whether a friend from Steam's friends list needs their persona requested.
+/// The full list comes once per connection: ask for everyone then, since the
+/// personas we have are from before (a lost connection, the offline cache) and
+/// Steam sends a new connection no updates for friends it didn't ask about.
+/// Later changes to the list only need the friends we don't know yet.
+fn needs_persona(incremental: bool, known: Option<&Persona>) -> bool {
+    !incremental || known.is_none_or(|p| p.name.is_empty())
+}
+
 fn is_individual(id: SteamId) -> bool {
     (id >> 52) & 0xF == 1
 }
@@ -2222,8 +2231,7 @@ impl Online {
                     if rel == Relationship::None {
                         self.friends.remove(&id);
                     } else {
-                        // Unknown, or known without a name (e.g. from the offline cache).
-                        if self.personas.get(&id).is_none_or(|p| p.name.is_empty()) {
+                        if needs_persona(list.bincremental(), self.personas.get(&id)) {
                             new_ids.push(id);
                         }
                         self.friends.insert(id, rel);
@@ -4780,6 +4788,19 @@ mod tests {
         assert!(super::cloud_lock(10, 21).try_lock_owned().is_ok());
         drop(guard);
         assert!(super::cloud_lock(10, 20).try_lock_owned().is_ok());
+    }
+
+    #[test]
+    fn a_new_connection_asks_for_every_friend_again() {
+        let known = model::Persona { steam_id: 1, name: "Ferris".into(), ..Default::default() };
+        let nameless = model::Persona { steam_id: 1, ..Default::default() };
+        // The full list after a reconnect: what we know may be out of date.
+        assert!(super::needs_persona(false, Some(&known)));
+        assert!(super::needs_persona(false, None));
+        // Changes to the list: only friends we don't know yet.
+        assert!(!super::needs_persona(true, Some(&known)));
+        assert!(super::needs_persona(true, Some(&nameless)));
+        assert!(super::needs_persona(true, None));
     }
 
     #[test]
