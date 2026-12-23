@@ -42,7 +42,12 @@ pub struct Price {
     pub initial: Option<u64>,
     pub final_: Option<u64>,
     pub discount: u8,
+    /// Empty when Steam only sends ready-made text (store queries).
     pub currency: String,
+    /// The prices as Steam wrote them, when it did. Preferred over formatting
+    /// the amounts, which needs `currency`.
+    pub formatted: Option<String>,
+    pub formatted_initial: Option<String>,
 }
 
 impl Price {
@@ -53,11 +58,14 @@ impl Price {
     pub fn label(&self) -> String {
         match self.final_ {
             Some(0) | None => "Free".into(),
-            Some(c) => Self::format(c, &self.currency),
+            Some(c) => self.formatted.clone().unwrap_or_else(|| Self::format(c, &self.currency)),
         }
     }
     pub fn original_label(&self) -> Option<String> {
-        (self.discount > 0).then(|| self.initial.map(|c| Self::format(c, &self.currency))).flatten()
+        if self.discount == 0 {
+            return None;
+        }
+        self.formatted_initial.clone().or_else(|| self.initial.map(|c| Self::format(c, &self.currency)))
     }
 }
 
@@ -283,6 +291,7 @@ impl StoreClient {
                         initial: Some(p.initial),
                         final_: Some(p.final_),
                         currency: p.currency,
+                        ..Default::default()
                     })
                     .unwrap_or_default(),
             })
@@ -330,6 +339,7 @@ impl StoreClient {
                 final_: Some(p.final_),
                 discount: p.discount_percent,
                 currency: p.currency,
+                ..Default::default()
             }),
             screenshots: d
                 .screenshots
@@ -434,6 +444,7 @@ impl From<RawItem> for Item {
                 final_: i.final_price,
                 discount: i.discount_percent,
                 currency: i.currency,
+                ..Default::default()
             },
         }
     }
@@ -587,6 +598,17 @@ mod tests {
     fn discount_math() {
         assert_eq!(super::discount(2000, 1000), 50);
         assert_eq!(super::discount(0, 0), 0);
+    }
+
+    #[test]
+    fn price_labels() {
+        use super::Price;
+        // Store queries send text but no currency code.
+        let sale = Price { initial: Some(42990), final_: Some(17196), discount: 60, formatted: Some("171,96 zł".into()), formatted_initial: Some("429,90 zł".into()), ..Default::default() };
+        assert_eq!((sale.label().as_str(), sale.original_label().as_deref()), ("171,96 zł", Some("429,90 zł")));
+        let coded = Price { initial: Some(42990), final_: Some(17196), discount: 60, currency: "PLN".into(), ..Default::default() };
+        assert_eq!((coded.label().as_str(), coded.original_label().as_deref()), ("171,96zł", Some("429,90zł")));
+        assert_eq!(Price { final_: Some(0), ..Default::default() }.label(), "Free");
     }
 
     #[test]

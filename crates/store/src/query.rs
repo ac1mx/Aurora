@@ -287,7 +287,14 @@ impl From<RawItem> for QueryItem {
             name: i.name,
             header,
             capsule,
-            price: Price { initial: initial.or(final_), final_, discount, currency: String::new() },
+            price: Price {
+                initial: initial.or(final_),
+                final_,
+                discount,
+                currency: String::new(),
+                formatted: bpo.as_ref().and_then(|b| b.formatted_final_price.clone()),
+                formatted_initial: bpo.as_ref().and_then(|b| b.formatted_original_price.clone()),
+            },
             formatted_price: bpo.as_ref().and_then(|b| b.formatted_final_price.clone()),
             formatted_original: bpo.as_ref().filter(|b| b.discount_pct.unwrap_or(0) > 0).and_then(|b| b.formatted_original_price.clone()),
             package_id: bpo.as_ref().and_then(|b| b.packageid),
@@ -465,6 +472,15 @@ struct RawPlatforms {
 #[cfg(test)]
 mod package_tests {
     use super::*;
+
+    #[test]
+    fn keeps_steams_price_text() {
+        // Trimmed from a real IStoreQueryService/Query answer (country PL).
+        let json = r#"{"response":{"store_items":[{"appid":1326470,"name":"Sons Of The Forest","best_purchase_option":{"packageid":463209,"final_price_in_cents":"3752","original_price_in_cents":"13899","formatted_final_price":"37,52 zł","formatted_original_price":"138,99 zł","discount_pct":73}}]}}"#;
+        let r: Envelope = serde_json::from_str(json).unwrap();
+        let q = QueryItem::from(r.response.store_items.into_iter().next().unwrap());
+        assert_eq!((q.price.label().as_str(), q.price.original_label().as_deref()), ("37,52 zł", Some("138,99 zł")));
+    }
 
     #[test]
     fn reads_package_ids_from_id() {
