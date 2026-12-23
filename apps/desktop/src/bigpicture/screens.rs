@@ -40,6 +40,7 @@ pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
         Page::Tab(Tab::Downloads) => downloads(bp, ui, f, top),
         Page::Tab(Tab::Friends) => friends(bp, ui, f, top),
         Page::Game(id) => game(bp, ui, f, top, id),
+        Page::NonSteam(i) => non_steam_game(bp, ui, f, top, i),
         Page::GameManage(id) => super::manage::page(bp, ui, f, top, id),
         Page::Controller(id) => controller_page(bp, ui, f, top, id),
         Page::Notifications => notifications(bp, ui, f, top),
@@ -571,7 +572,7 @@ fn library_fingerprint(bp: &BigPicture, f: &mut Frame) -> u64 {
         play_sum.hash(&mut h);
         last_sum.hash(&mut h);
     }
-    let (fav_hash, hid_hash, col_hash) = with_library(f.app, f.actions, |lib, _| {
+    let (fav_hash, hid_hash, col_hash, custom_hash) = with_library(f.app, f.actions, |lib, _| {
         let mut fh = std::collections::hash_map::DefaultHasher::new();
         for id in lib.favorites_set() {
             id.hash(&mut fh);
@@ -588,13 +589,34 @@ fn library_fingerprint(bp: &BigPicture, f: &mut Frame) -> u64 {
                 id.hash(&mut ch);
             }
         }
-        (fh.finish(), hh.finish(), ch.finish())
+        let mut nh = std::collections::hash_map::DefaultHasher::new();
+        for name in lib.custom_names() {
+            name.hash(&mut nh);
+        }
+        (fh.finish(), hh.finish(), ch.finish(), nh.finish())
     })
     .unwrap_or_default();
     fav_hash.hash(&mut h);
     hid_hash.hash(&mut h);
     col_hash.hash(&mut h);
+    custom_hash.hash(&mut h);
     h.finish()
+}
+
+/// A non-Steam game's library tile: always there to play, with nothing known
+/// about its size or play time.
+fn non_steam_entry((i, name): (usize, &str)) -> super::LibraryEntry {
+    super::LibraryEntry {
+        id: 0,
+        non_steam: Some(i),
+        name: name.to_string(),
+        installed: true,
+        runs: true,
+        favorite: false,
+        last_played: 0,
+        playtime_minutes: 0,
+        size_on_disk: 0,
+    }
 }
 
 fn ensure_library_cache(bp: &mut BigPicture, f: &mut Frame) {
@@ -602,8 +624,8 @@ fn ensure_library_cache(bp: &mut BigPicture, f: &mut Frame) {
     if bp.library_cache.as_ref().is_some_and(|c| c.fingerprint == fingerprint) {
         return;
     }
-    let (favorites, hidden, collections) = with_library(f.app, f.actions, |lib, _| {
-        (lib.favorites_set(), lib.hidden_set(), lib.collections_summary())
+    let (favorites, hidden, collections, non_steam) = with_library(f.app, f.actions, |lib, _| {
+        (lib.favorites_set(), lib.hidden_set(), lib.collections_summary(), lib.custom_names().enumerate().map(non_steam_entry).collect::<Vec<_>>())
     })
     .unwrap_or_default();
     let entries = crate::builtin::entries(&f.app.state, &f.app.local);
@@ -621,6 +643,7 @@ fn ensure_library_cache(bp: &mut BigPicture, f: &mut Frame) {
             let inst_last = e.installed.and_then(|g| g.last_played).unwrap_or(0);
             super::LibraryEntry {
                 id: e.app_id,
+                non_steam: None,
                 name: e.name.to_string(),
                 installed: e.installed.is_some(),
                 runs,
@@ -631,6 +654,7 @@ fn ensure_library_cache(bp: &mut BigPicture, f: &mut Frame) {
             }
         })
         .collect();
+    all_games.extend(non_steam);
     match bp.library_sort {
         super::LibrarySort::Title => all_games.sort_by(|a, b| model::cmp_ignore_case(&a.name, &b.name)),
         super::LibrarySort::Recent => all_games.sort_by(|a, b| {
@@ -840,7 +864,7 @@ fn library_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32
 
     let q_lower = bp.library_query.trim().to_lowercase();
     let active_filter = bp.library_filter.clone().unwrap_or(LibraryFilter::Installed);
-    let filtered: Vec<(AppId, String, bool, bool, bool, u64, u64)> = {
+    let filtered: Vec<(AppId, Option<usize>, String, bool, bool, bool, u64, u64)> = {
         let cache = bp.library_cache.as_ref().unwrap();
         let col_set = match &active_filter {
             LibraryFilter::Collection(name) => cache.collections.iter().find(|(n, _)| n == name).map(|(_, s)| s),
@@ -857,7 +881,7 @@ fn library_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32
                 LibraryFilter::Collection(_) => col_set.is_some_and(|s| s.contains(&g.id)),
             })
             .filter(|g| q_lower.is_empty() || g.name.to_lowercase().contains(&q_lower))
-            .map(|g| (g.id, g.name.clone(), g.installed, g.runs, g.favorite, g.playtime_minutes, g.size_on_disk))
+            .map(|g| (g.id, g.non_steam, g.name.clone(), g.installed, g.runs, g.favorite, g.playtime_minutes, g.size_on_disk))
             .collect()
     };
 
@@ -880,10 +904,24 @@ fn library_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32
     let width = right - left;
     let cols = (((width + gap) / (tile.x + gap)).floor() as usize).max(1);
     let clip = ui.clip_rect();
-    for (k, (id, name, installed, runs, fav, mins, size)) in filtered.iter().enumerate() {
+    for (k, (id, non_steam, name, installed, runs, fav, mins, size)) in filtered.iter().enumerate() {
         let (row, col) = (k / cols, k % cols);
         let r = Rect::from_min_size(pos2(left + col as f32 * (tile.x + gap), y + row as f32 * row_h), tile);
-        let hit = bp.focus.item(ui, Id::unique(("bp-lib", *id)), r, clip, Place::Page);
+        let tile_id = match non_steam {
+            Some(i) => Id::unique(("bp-lib-non-steam", *i)),
+            None => Id::unique(("bp-lib", *id)),
+        };
+        let hit = bp.focus.item(ui, tile_id, r, clip, Place::Page);
+        if let Some(i) = non_steam {
+            if r.bottom() + row_h > clip.top() && r.top() - row_h < clip.bottom() {
+                let shown = wide(bp, ui, f, r, &hit, k.min(10), &[], name, t!("Non-Steam game"), f.t.text_faint);
+                ui.painter().text(shown.center(), Align2::CENTER_CENTER, icons::CONTROLLER, w::font(64.0 * s), f.t.text_dim);
+            }
+            if hit.activated {
+                bp.open(Page::NonSteam(*i), f.now);
+            }
+            continue;
+        }
         if r.bottom() + row_h > clip.top() && r.top() - row_h < clip.bottom() {
             let caption = match bp.library_sort {
                 super::LibrarySort::Playtime if *mins > 0 => ui::playtime(*mins),
@@ -909,6 +947,32 @@ fn library_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32
 }
 
 // ---------- Game page ----------
+
+/// A non-Steam game: its name and Play (it has no store page, art or stats).
+fn non_steam_game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, i: usize) -> f32 {
+    let s = f.s;
+    let Some(name) = with_library(f.app, f.actions, |lib, _| lib.custom_names().nth(i).map(String::from)).flatten() else {
+        empty(bp, ui, f, top, icons::WARNING, t!("Game is not installed"), "", None);
+        return 380.0 * s;
+    };
+    let left = f.view.left() + f.pad;
+    let p = ui.painter().clone();
+    p.text(pos2(left, top + 70.0 * s), Align2::LEFT_TOP, icons::CONTROLLER, w::font(72.0 * s), f.t.text_dim);
+    let title = paint::wrapped(&p, pos2(left, top + 170.0 * s), &name, w::font_bold(58.0 * s), f.t.text, f.view.width() - 2.0 * f.pad, 2);
+    p.text(pos2(left, title.bottom() + 8.0 * s), Align2::LEFT_TOP, t!("Non-Steam game"), w::font(21.0 * s), f.t.text_dim);
+    let play = Id::unique(("bp-non-steam-play", i));
+    bp.preferred = Some(play);
+    let y = title.bottom() + 70.0 * s;
+    let (r, hit) = button(bp, ui, f, play, pos2(left, y), 260.0 * s, Some(icons::PLAY), t!("Play"), Kind::Play, None);
+    if hit.activated {
+        with_library(f.app, f.actions, |lib, cx| {
+            if lib.launch_custom(cx, i) {
+                cx.toast(t!("Launching {name}", name = name));
+            }
+        });
+    }
+    r.bottom() - top + 40.0 * s
+}
 
 fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) -> f32 {
     let s = f.s;
@@ -2603,6 +2667,17 @@ fn embedded(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, page: &str, arg: Op
         ui.painter().text(area.center(), Align2::CENTER_CENTER, t!("This page isn't available"), w::font(24.0 * f.s), f.t.text_dim);
     }
     f.view.height()
+}
+
+#[cfg(test)]
+mod non_steam_tests {
+    /// Shown under Big Picture's default "Installed" filter and "Runs here".
+    #[test]
+    fn non_steam_games_count_as_installed() {
+        let e = super::non_steam_entry((1, "Tekken 8"));
+        assert_eq!((e.non_steam, e.name.as_str()), (Some(1), "Tekken 8"));
+        assert!(e.installed && e.runs);
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
