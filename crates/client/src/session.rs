@@ -386,6 +386,7 @@ async fn session(login: Login, cmds: &mut Cmds, sink: &Sink, next: &mut Option<C
                 steam_id: tokens.steam_id,
                 persona_name: String::new(),
                 avatar_hash: None,
+                persona_state: None,
                 refresh_token: tokens.refresh_token,
                 guard_data: tokens.guard_data,
             }
@@ -402,6 +403,7 @@ async fn session(login: Login, cmds: &mut Cmds, sink: &Sink, next: &mut Option<C
                 steam_id: tokens.steam_id,
                 persona_name: String::new(),
                 avatar_hash: None,
+                persona_state: None,
                 refresh_token: tokens.refresh_token,
                 guard_data: tokens.guard_data,
             }
@@ -599,7 +601,8 @@ struct Online {
     /// When Steam last sent anything (to spot a connection gone silent).
     last_rx: std::time::Instant,
     probing: bool,
-    /// The status the player chose (set again after reconnecting).
+    /// The status the player chose (set again after reconnecting
+    /// and at the next sign-in).
     persona_state: PersonaState,
     /// Games running while not connected: (start, in offline mode).
     unconnected_play: HashMap<AppId, (u64, bool)>,
@@ -730,7 +733,8 @@ async fn online(
         generation: 0,
         last_rx: std::time::Instant::now(),
         probing: false,
-        persona_state: PersonaState::Online,
+        // From the store: `account` lacks it after a password or QR sign-in.
+        persona_state: store::find(&account.account_name).and_then(|a| a.persona_state).unwrap_or(PersonaState::Online),
         unconnected_play: HashMap::new(),
         auto_paused: false,
         auto_downloads: true,
@@ -976,6 +980,7 @@ async fn online(
                 }
                 Some(Command::SetPersonaState(s)) => {
                     st.persona_state = s;
+                    store::update(&st.account, |a| a.persona_state = Some(s));
                     let _ = set_persona(&conn, s);
                 }
                 Some(Command::JoinRunningGame { app_id, friend, connect }) => {

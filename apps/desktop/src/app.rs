@@ -707,8 +707,9 @@ impl SteamApp {
                         a.busy = false;
                         a.result = Some(r.clone());
                     }
-                    if r.is_ok() {
-                        self.client.send(Command::SetPersonaState(self.state.me().map(|m| m.state).unwrap_or(model::PersonaState::Online)));
+                    // Not a status we don't know yet: it would replace the saved one.
+                    if let Some(state) = self.state.me().map(|m| m.state).filter(|s| r.is_ok() && *s != model::PersonaState::Offline) {
+                        self.client.send(Command::SetPersonaState(state));
                     }
                 }
                 _ => {}
