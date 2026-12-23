@@ -2710,6 +2710,8 @@ impl Library {
             egui::Frame::new().fill(t.chrome).corner_radius(t.corner()).inner_margin(Margin::symmetric(20, 14)).outer_margin(Margin::symmetric(24, 0)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
+                    // Theme panels can set this to zero.
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     let playing = ctx.state.playing == Some(id);
                     if let Some(d) = &download {
                         self.download_bar(ui, t, ctx, id, d);
@@ -2757,13 +2759,15 @@ impl Library {
                             Some(_) if ctx.state.cloud_syncing.contains(&id) => {
                                 // Like Steam: the game starts once its saves are in sync.
                                 ui.add_enabled_ui(false, |ui| w::button(ui, t, Some(icons::CLOUD_CHECK), t!("Syncing Steam Cloud…"), w::Kind::Play, w::Size::Lg));
-                                ui.add(egui::Spinner::new().color(t.accent));
+                                ui.add_space(4.0);
+                                ui.add(egui::Spinner::new().size(20.0).color(t.accent));
                             }
                             Some(_) if ctx.state.launching == Some(id) => {
                                 if w::button(ui, t, Some(icons::X), t!("Launching…"), w::Kind::Danger, w::Size::Lg).on_hover_text(t!("Cancel")).clicked() {
                                     ctx.send(Command::StopGame { app_id: id });
                                 }
-                                ui.add(egui::Spinner::new().color(t.accent));
+                                ui.add_space(4.0);
+                                ui.add(egui::Spinner::new().size(20.0).color(t.accent));
                             }
                             Some(g) => {
                                 let r = w::button(ui, t, Some(icons::PLAY), t!("Play"), w::Kind::Play, w::Size::Lg);
