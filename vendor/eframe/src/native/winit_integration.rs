@@ -292,6 +292,17 @@ pub(crate) fn stuck_pointer_release_events(
         .collect()
 }
 
+/// Prepend a far-away move to synthetic releases, so egui ends the press
+/// without treating it as a click on the pressed widget. The releases carry the
+/// real position, so sliders and hover don't jump.
+fn without_click(mut releases: Vec<egui::Event>) -> Vec<egui::Event> {
+    if let Some(egui::Event::PointerButton { pos, .. }) = releases.first() {
+        let away = *pos + egui::Vec2::splat(10_000.0);
+        releases.insert(0, egui::Event::PointerMoved(away));
+    }
+    releases
+}
+
 /// Synthesize a primary-button release after `StartDrag` / `BeginResize` hands
 /// pointer tracking over to the compositor/WM, which otherwise swallows the OS
 /// mouse-up and leaves egui thinking the button is still held (emilk/egui#7959).
@@ -301,7 +312,8 @@ pub(crate) fn release_primary_after_wm_drag(
     viewport_id: ViewportId,
 ) {
     let event = primary_release_event(egui_ctx, viewport_id);
-    egui_winit.egui_input_mut().events.push(event);
+    let events = without_click(vec![event]);
+    egui_winit.egui_input_mut().events.extend(events);
     egui_ctx.request_repaint_of(viewport_id);
 }
 
@@ -312,7 +324,7 @@ pub(crate) fn release_stuck_pointer_buttons(
     egui_winit: &mut egui_winit::State,
     viewport_id: ViewportId,
 ) {
-    let events = stuck_pointer_release_events(egui_ctx, viewport_id);
+    let events = without_click(stuck_pointer_release_events(egui_ctx, viewport_id));
     if !events.is_empty() {
         egui_winit.egui_input_mut().events.extend(events);
     }
@@ -376,5 +388,44 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             }
         );
+    }
+
+    /// Press a button, release it with `release`'s events: (clicked, still down).
+    fn press_then(release: impl Fn(Vec<egui::Event>) -> Vec<egui::Event>) -> (bool, bool) {
+        let ctx = egui::Context::default();
+        let rect = egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(100.0, 30.0));
+        let pos = rect.center();
+        let frame = |events| {
+            let mut clicked = false;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let id = egui::Id::unique("btn");
+                    clicked = ui.interact(rect, id, egui::Sense::click()).clicked();
+                },
+            );
+            out.textures_delta.clear();
+            clicked
+        };
+        frame(vec![egui::Event::PointerMoved(pos)]);
+        frame(vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        let clicked = frame(release(stuck_pointer_release_events(&ctx, ViewportId::ROOT)));
+        assert_eq!(ctx.input(|i| i.pointer.latest_pos()), Some(pos));
+        (clicked, ctx.input(|i| i.pointer.any_down()))
+    }
+
+    #[test]
+    fn losing_focus_mid_press_does_not_click() {
+        // A plain release would click the button.
+        assert_eq!(press_then(|events| events), (true, false));
+        assert_eq!(press_then(without_click), (false, false));
     }
 }
