@@ -1976,7 +1976,9 @@ async fn online(
                     }
                 }
                 let had_rp = st.rich_presence.remove(&app_id).is_some_and(|p| !p.is_empty());
-                if st.remove_playing(app_id) && st.link == Link::Online && !st.playing_blocked {
+                // An empty list goes out even while blocked: the resync after a
+                // block skips it, and Steam would keep the closed game.
+                if st.remove_playing(app_id) && st.link == Link::Online && (!st.playing_blocked || st.playing.is_empty()) {
                     if had_rp && !st.playing.is_empty() {
                         let broadcast = rich_presence_broadcast_targets(&st.friends, &st.personas);
                         crate::ipc::rich_presence(&conn, app_id, &[], &broadcast);
