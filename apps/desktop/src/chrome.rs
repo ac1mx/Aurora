@@ -1,12 +1,35 @@
 //! Our own window frame (the Windows title bar is turned off): a drag area,
 //! minimize / maximize / close buttons, and resize handles on the edges.
+//! None of it shows when the player picks the system's frame ([`system_frame`]).
 
 use egui::{Align2, Color32, CursorIcon, Id, Rect, ResizeDirection, Sense, Ui, Vec2, ViewportCommand, vec2};
 use ui::{Theme, icons, widgets as w};
 
+fn system_frame_id() -> Id {
+    Id::unique("system-frame")
+}
+
+/// The system draws the title bar and borders (Settings > Interface).
+pub fn system_frame(ctx: &egui::Context) -> bool {
+    ctx.data(|data| data.get_temp(system_frame_id())).unwrap_or(false)
+}
+
+/// Apply the title bar setting to the main window, which opens without the
+/// system's frame. Friends & Chat reads [`system_frame`] for its own.
+pub fn set_system_frame(ctx: &egui::Context, on: bool) {
+    if system_frame(ctx) != on {
+        ctx.data_mut(|data| data.insert_temp(system_frame_id(), on));
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Decorations(on));
+        ctx.request_repaint();
+    }
+}
+
 /// Make `rect` move the window when dragged (double-click maximizes).
 /// Call it before adding widgets on top, so they still get their clicks.
 pub fn drag_area(ui: &mut Ui, rect: Rect, can_maximize: bool) {
+    if system_frame(ui.ctx()) {
+        return;
+    }
     // One id per drag area (a window can have several, e.g. Friends & Chat).
     let resp = ui.interact(rect, Id::unique(("window-drag", rect.min.x as i32, rect.min.y as i32)), Sense::click_and_drag());
     if resp.drag_started_by(egui::PointerButton::Primary) {
@@ -39,7 +62,8 @@ pub fn minimize(ctx: &egui::Context) {
 
 /// Outer corner radius for floating (non-maximized, non-fullscreen) windows.
 pub fn window_rounding(ctx: &egui::Context) -> egui::CornerRadius {
-    if ctx.input(|i| i.viewport().maximized.unwrap_or(false) || i.viewport().fullscreen.unwrap_or(false))
+    if system_frame(ctx)
+        || ctx.input(|i| i.viewport().maximized.unwrap_or(false) || i.viewport().fullscreen.unwrap_or(false))
         || ctx.global_style().visuals.window_corner_radius == egui::CornerRadius::ZERO
     {
         egui::CornerRadius::ZERO
@@ -66,6 +90,9 @@ pub fn window_buttons_variant(
     variant: themes::WinCtrlVariant,
 ) {
     use themes::WinCtrlVariant as V;
+    if system_frame(ui.ctx()) {
+        return;
+    }
     let ctx = ui.ctx().clone();
     let max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
     let rtl = ui.layout().main_dir() == egui::Direction::RightToLeft;
@@ -240,7 +267,7 @@ fn button(ui: &mut Ui, t: &Theme, icon: &str, height: f32, close: bool) -> egui:
 
 /// Invisible handles on the window edges for resizing (not when maximized).
 pub fn resize_handles(ctx: &egui::Context) {
-    if ctx.input(|i| i.viewport().maximized.unwrap_or(false) || i.viewport().fullscreen.unwrap_or(false)) {
+    if system_frame(ctx) || ctx.input(|i| i.viewport().maximized.unwrap_or(false) || i.viewport().fullscreen.unwrap_or(false)) {
         return;
     }
     let screen = ctx.content_rect();
@@ -280,7 +307,7 @@ pub fn resize_handles(ctx: &egui::Context) {
 
 /// Subtle bottom-right resize corner grip for floating resizable windows.
 pub fn resize_grip(ctx: &egui::Context, t: &Theme) {
-    if ctx.input(|i| i.viewport().maximized.unwrap_or(false) || i.viewport().fullscreen.unwrap_or(false)) {
+    if system_frame(ctx) || ctx.input(|i| i.viewport().maximized.unwrap_or(false) || i.viewport().fullscreen.unwrap_or(false)) {
         return;
     }
     let rect = ctx.content_rect();
@@ -308,7 +335,7 @@ pub fn border(ctx: &egui::Context, t: &Theme) {
 /// thin edge strips sit on top of the window's content.
 pub fn resize_edges(ui: &mut Ui) {
     let ctx = ui.ctx().clone();
-    if ctx.input(|i| i.viewport().maximized.unwrap_or(false) || i.viewport().fullscreen.unwrap_or(false)) {
+    if system_frame(&ctx) || ctx.input(|i| i.viewport().maximized.unwrap_or(false) || i.viewport().fullscreen.unwrap_or(false)) {
         return;
     }
     let screen = ctx.content_rect();
@@ -338,6 +365,29 @@ pub fn resize_edges(ui: &mut Ui) {
 mod tests {
     use super::*;
     use egui::{Context, Event, PointerButton, Pos2, RawInput, ViewportInfo, pos2};
+
+    #[test]
+    fn system_frame_removes_our_own_chrome() {
+        let ctx = Context::default();
+        let run = |on: bool| {
+            let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0))), ..Default::default() };
+            let mut buttons = 0.0;
+            let mut rounded = false;
+            let mut out = ctx.run_ui(raw, |ui| {
+                set_system_frame(ui.ctx(), on);
+                buttons = ui.horizontal(|ui| window_buttons(ui, &Theme::default(), 40.0, true)).response.rect.width();
+                rounded = window_rounding(ui.ctx()) != egui::CornerRadius::ZERO;
+            });
+            out.textures_delta.clear();
+            let commands = out.viewport_output.remove(&egui::ViewportId::ROOT).map(|v| v.commands).unwrap_or_default();
+            let sent: Vec<bool> = commands.iter().filter_map(|c| if let ViewportCommand::Decorations(on) = c { Some(*on) } else { None }).collect();
+            (buttons > 0.0, rounded, sent)
+        };
+        assert_eq!(run(false), (true, true, vec![]), "off by default: our own frame, nothing to change");
+        assert_eq!(run(true), (false, false, vec![true]));
+        assert_eq!(run(true), (false, false, vec![]), "asked once, not every frame");
+        assert_eq!(run(false), (true, true, vec![false]), "and back without a restart");
+    }
 
     fn run_frame(
         ctx: &Context,

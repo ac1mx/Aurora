@@ -80,6 +80,8 @@ impl FpsCorner {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AppFlags {
     pub close_to_tray: bool,
+    /// The system's title bar and borders instead of our own.
+    pub system_title_bar: bool,
     pub ask_account: bool,
     /// Master switch: keep games updated automatically (like Steam's).
     pub auto_updates: bool,
@@ -1075,6 +1077,7 @@ fn interface(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, flags: &SharedFlags, handler
         };
         row(ui, t!("Close to tray"), t!("Keep Aurora running in the system tray when you close the window."), &mut f.close_to_tray);
         row(ui, t!("Ask which account to use"), t!("Show the account picker at startup instead of signing in automatically."), &mut f.ask_account);
+        row(ui, t!("Use the system title bar"), t!("Show your system's title bar and window borders instead of Aurora's own."), &mut f.system_title_bar);
     });
     *flags.lock().unwrap() = f;
     if cfg!(windows) {

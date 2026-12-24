@@ -293,6 +293,8 @@
 "While a game you started from Aurora is running, press Shift+Tab to open the overlay: friends, quick chat and notes. It's a separate always-on-top window that never touches the game's process, so it's safe with anti-cheat. It shows over windowed and borderless games; exclusive fullscreen hides it." = "Пока запущена игра, открытая через Aurora, нажмите Shift+Tab: друзья, быстрый чат и заметки. Это отдельное окно поверх всех, оно не вмешивается в процесс игры и безопасно для античитов. Работает в оконном и полноэкранном режиме без рамки; в эксклюзивном полноэкранном режиме не видно."
 "Close to tray" = "Сворачивать в трей при закрытии"
 "Keep Aurora running in the system tray when you close the window." = "Оставлять Aurora в трее после закрытия окна."
+"Use the system title bar" = "Использовать системный заголовок окна"
+"Show your system's title bar and window borders instead of Aurora's own." = "Показывать заголовок и рамку окна вашей системы вместо собственных Aurora."
 "Start with the friends list open" = "Открывать список друзей при запуске"
 
 # --- Store ---

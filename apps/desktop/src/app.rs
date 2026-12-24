@@ -51,6 +51,9 @@ pub struct Prefs {
     /// The first-launch language question was answered.
     pub language_asked: bool,
     pub close_to_tray: bool,
+    /// The system's title bar and borders instead of our own (chrome.rs).
+    #[serde(default)]
+    pub system_title_bar: bool,
     /// Show the account picker at startup instead of signing in automatically.
     pub ask_account: bool,
     #[serde(default = "yes")]
@@ -164,6 +167,7 @@ impl Default for Prefs {
             language: None,
             language_asked: false,
             close_to_tray: true,
+            system_title_bar: false,
             ask_account: false,
             auto_updates: true,
             cloud: true,
@@ -398,6 +402,7 @@ impl SteamApp {
 
         let flags = std::sync::Arc::new(std::sync::Mutex::new(crate::builtin::settings::AppFlags {
             close_to_tray: prefs.close_to_tray,
+            system_title_bar: prefs.system_title_bar,
             ask_account: prefs.ask_account,
             auto_updates: prefs.auto_updates,
             cloud: prefs.cloud,
@@ -1511,6 +1516,8 @@ impl eframe::App for SteamApp {
         {
             let f = *self.flags.lock().unwrap();
             self.prefs.close_to_tray = f.close_to_tray;
+            self.prefs.system_title_bar = f.system_title_bar;
+            crate::chrome::set_system_frame(&ctx, f.system_title_bar);
             self.prefs.ask_account = f.ask_account;
             if self.prefs.auto_updates != f.auto_updates {
                 self.client.send(Command::SetAutoDownloads(f.auto_updates));

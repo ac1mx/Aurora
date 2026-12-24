@@ -274,6 +274,8 @@
 "While a game you started from Aurora is running, press Shift+Tab to open the overlay: friends, quick chat and notes. It's a separate always-on-top window that never touches the game's process, so it's safe with anti-cheat. It shows over windowed and borderless games; exclusive fullscreen hides it." = "Pendant qu'un jeu lancé depuis Aurora tourne, appuyez sur Maj+Tab pour ouvrir l'overlay : amis, discussion rapide et notes. C'est une fenêtre séparée toujours au premier plan qui ne touche jamais au processus du jeu, donc sans risque avec les anti-triche. Elle s'affiche par-dessus les jeux en fenêtre et en plein écran fenêtré ; le plein écran exclusif la masque."
 "Close to tray" = "Réduire dans la zone de notification"
 "Keep Aurora running in the system tray when you close the window." = "Garder Aurora dans la zone de notification quand vous fermez la fenêtre."
+"Use the system title bar" = "Utiliser la barre de titre du système"
+"Show your system's title bar and window borders instead of Aurora's own." = "Afficher la barre de titre et les bordures de votre système à la place de celles d'Aurora."
 "Start with the friends list open" = "Démarrer avec la liste d'amis ouverte"
 "Featured" = "À la une"
 "Specials" = "Promotions"
