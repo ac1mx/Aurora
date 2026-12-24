@@ -1230,7 +1230,13 @@ impl SteamApp {
                 Some(g) => {
                     let now = ctx.input(|i| i.time);
                     self.launch_popup = Some(crate::launch_popup::LaunchPopup::new(id, g.name.clone(), now));
-                    self.client.send(Command::Launch { app_id: id, install_dir: g.install_dir.clone(), args: client::LaunchArgs::default() });
+                    // Shortcuts use these links: same launch options as the Play button.
+                    let env = Env {
+                        state: &self.state, local: &self.local, theme: &self.prefs.theme,
+                        zoom: self.prefs.zoom, client: &self.client, actions,
+                    };
+                    let args = self.registry.with_ext::<crate::builtin::library::Library, _>("library", env, |lib, _| lib.launch_args_for(id)).unwrap_or_default();
+                    self.client.send(Command::Launch { app_id: id, install_dir: g.install_dir.clone(), args });
                 }
                 None => actions.push(nav("library", Some(format!("install:{id}")))),
             },

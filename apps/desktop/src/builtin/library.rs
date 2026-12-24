@@ -3786,7 +3786,7 @@ impl Library {
         }
     }
 
-    fn launch_args_for(&self, id: AppId) -> client::LaunchArgs {
+    pub(crate) fn launch_args_for(&self, id: AppId) -> client::LaunchArgs {
         let s = self.games.get(&id);
         client::LaunchArgs::user(s.map(|x| x.args.clone()).unwrap_or_default())
             .with_controller(s.map(|x| x.controller).unwrap_or(0))
