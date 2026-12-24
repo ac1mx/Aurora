@@ -153,6 +153,8 @@
 "Friends playing now" = "Amis qui y jouent"
 "None of your friends are playing this right now." = "Aucun de vos amis n'y joue en ce moment."
 "Launch options" = "Options de lancement"
+"What to start" = "Que lancer"
+"This game comes with several ways to start it, such as another renderer or a safe mode. When the official Steam client starts the game, it uses its own choice." = "Ce jeu propose plusieurs façons de démarrer, par exemple un autre moteur de rendu ou un mode sans échec. Quand le client Steam officiel lance le jeu, il utilise son propre choix."
 "Default" = "Par défaut"
 "Launch options appear once your owned games are loaded from Steam." = "Les options de lancement apparaissent une fois vos jeux chargés depuis Steam."
 "Details" = "Détails"

@@ -530,6 +530,7 @@ impl Library {
 
     fn tab_general(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, app: AppId, owned: Option<&OwnedApp>) {
         let steam_opts = ctx.local.steam_launch_options.get(&app).cloned();
+        let entries = owned.zip(ctx.local.games.iter().find(|g| g.app_id == app)).map(|(o, g)| client::launch_entries(o, &g.install_dir)).unwrap_or_default();
         let mut imported = false;
         let s = self.settings_mut(app);
         section(ui, t, t!("Launch options"), t!("Extra arguments added when the game starts. As in Steam, %command% stands for the game: MANGOHUD=1 gamemoderun %command% -novid"), |ui| {
@@ -578,6 +579,24 @@ impl Library {
                 }
             },
         );
+        if entries.len() > 1 {
+            section(ui, t, t!("What to start"), t!("This game comes with several ways to start it, such as another renderer or a safe mode. When the official Steam client starts the game, it uses its own choice."), |ui| {
+                let label = |o: &model::LaunchOption| {
+                    let command = client::launch_entry_key(o);
+                    if o.description.is_empty() { command } else { format!("{} ({command})", o.description) }
+                };
+                let current = entries.iter().find(|o| client::launch_entry_key(o) == s.launch_entry).map_or_else(|| t!("Automatic").to_string(), label);
+                egui::ComboBox::from_id_salt(("game-launch-entry", app)).selected_text(current).width(360.0).show_ui(ui, |ui| {
+                    let mut changed = ui.selectable_value(&mut s.launch_entry, String::new(), t!("Automatic")).changed();
+                    for o in &entries {
+                        changed |= ui.selectable_value(&mut s.launch_entry, client::launch_entry_key(o), label(o)).changed();
+                    }
+                    if changed {
+                        client::set_app_launch_entry(app, &s.launch_entry);
+                    }
+                });
+            });
+        }
         section(ui, t, t!("In-game overlay"), t!("Open friends and chat with Shift+Tab while playing."), |ui| {
             if ui.add(crate::builtin::settings::toggle(&mut s.overlay_on)).changed() {
                 client::set_app_overlay(app, s.overlay_on);

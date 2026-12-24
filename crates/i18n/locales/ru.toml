@@ -166,6 +166,8 @@
 "Friends playing now" = "Друзья, которые сейчас играют"
 "None of your friends are playing this right now." = "Сейчас никто из друзей в это не играет."
 "Launch options" = "Параметры запуска"
+"What to start" = "Что запускать"
+"This game comes with several ways to start it, such as another renderer or a safe mode. When the official Steam client starts the game, it uses its own choice." = "У этой игры несколько вариантов запуска, например другой рендерер или безопасный режим. Когда игру запускает официальный клиент Steam, он использует собственный выбор."
 "Default" = "По умолчанию"
 "Launch options appear once your owned games are loaded from Steam." = "Параметры появятся, когда загрузится список ваших игр."
 "Details" = "Подробности"

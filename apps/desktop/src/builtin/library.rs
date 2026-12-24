@@ -24,6 +24,8 @@ use ui::{Theme, icons, widgets as w};
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 struct GameSettings {
+    /// One of the game's launch entries (`client::launch_entry_key`), "" = automatic.
+    launch_entry: String,
     /// Extra launch arguments.
     args: String,
     /// DLC the user turned off.
@@ -54,6 +56,7 @@ struct GameSettings {
 impl Default for GameSettings {
     fn default() -> Self {
         Self {
+            launch_entry: String::new(),
             args: String::new(),
             disabled_dlc: BTreeSet::new(),
             enabled_dlc: BTreeSet::new(),
@@ -775,6 +778,7 @@ impl Extension for Library {
         self.through_steam = saved.through_steam;
         client::launch_through_steam(self.through_steam);
         self.sync_controller_overrides();
+        client::set_app_launch_entries(self.games.iter().filter(|(_, s)| !s.launch_entry.is_empty()).map(|(id, s)| (*id, s.launch_entry.clone())).collect());
         self.sync_overlay_overrides();
         self.sync_launch_routes();
         self.shortcut_after_install = saved.pending_shortcuts;

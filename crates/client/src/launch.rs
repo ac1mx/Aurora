@@ -376,9 +376,88 @@ fn select_launch_option<'a>(
     best.map(|(opt, _, _)| opt)
 }
 
+/// Can the installed `branch` start with this option?
+fn option_usable(opt: &model::LaunchOption, install_dir: &Path, branch: &str) -> bool {
+    opt.matches_branch(branch) && safe_install_rel(install_dir, &opt.executable).is_some_and(|p| p.is_file())
+}
+
+/// The player's choice among `candidates` ([`set_app_launch_entry`]) while it
+/// can start, else [`select_launch_option`]'s pick.
+fn chosen_launch_option<'a>(
+    app: AppId,
+    candidates: impl Iterator<Item = &'a model::LaunchOption> + Clone,
+    install_dir: &Path,
+    branch: &str,
+) -> Option<&'a model::LaunchOption> {
+    app_launch_entry(app)
+        .and_then(|key| candidates.clone().find(|o| launch_entry_key(o) == key && option_usable(o, install_dir, branch)))
+        .or_else(|| select_launch_option(candidates, install_dir, branch))
+}
+
 fn launch_option<'a>(app: &'a OwnedApp, install_dir: &Path) -> Option<&'a model::LaunchOption> {
     let branch = local::manage::installed_branch_for(app.app_id, install_dir);
-    select_launch_option(app.launch.iter().filter(|o| o.runs_on_this_os()), install_dir, &branch)
+    chosen_launch_option(app.app_id, app.launch.iter().filter(|o| o.runs_on_this_os()), install_dir, &branch)
+}
+
+/// Per-game choice among several launch entries (another renderer, a safe
+/// mode…), by [`launch_entry_key`].
+static LAUNCH_ENTRIES: Mutex<std::collections::BTreeMap<AppId, String>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// Identifies one of a game's launch entries: its command line.
+pub fn launch_entry_key(opt: &model::LaunchOption) -> String {
+    format!("{} {}", opt.executable, opt.arguments).trim().to_string()
+}
+
+pub fn set_app_launch_entries(map: std::collections::BTreeMap<AppId, String>) {
+    *LAUNCH_ENTRIES.lock().unwrap() = map;
+    *MODE_CACHE.lock().unwrap() = None;
+}
+
+/// Start this game with one of its launch entries; empty = automatic.
+pub fn set_app_launch_entry(app: AppId, key: &str) {
+    let mut map = LAUNCH_ENTRIES.lock().unwrap();
+    if key.is_empty() {
+        map.remove(&app);
+    } else {
+        map.insert(app, key.to_string());
+    }
+    drop(map);
+    // Another program can need another way to start (Steam DRM).
+    *MODE_CACHE.lock().unwrap() = None;
+}
+
+fn app_launch_entry(app: AppId) -> Option<String> {
+    LAUNCH_ENTRIES.lock().unwrap().get(&app).cloned()
+}
+
+/// The installed launch entries to choose from, for the build (Linux or
+/// Windows) that runs here.
+pub fn launch_entries(app: &OwnedApp, install_dir: &Path) -> Vec<model::LaunchOption> {
+    // The Properties window asks every frame; this reads Steam's config.
+    type Entries = (Instant, AppId, Vec<model::LaunchOption>);
+    static CACHE: Mutex<Option<Entries>> = Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap();
+    if let Some((at, id, entries)) = cache.as_ref() {
+        if *id == app.app_id && at.elapsed() < Duration::from_secs(5) {
+            return entries.clone();
+        }
+    }
+    let entries = launch_entries_uncached(app, install_dir);
+    *cache = Some((Instant::now(), app.app_id, entries.clone()));
+    entries
+}
+
+fn launch_entries_uncached(app: &OwnedApp, install_dir: &Path) -> Vec<model::LaunchOption> {
+    #[cfg(not(windows))]
+    let runs_here = {
+        let Ok(plan) = linux::plan(app, install_dir) else { return Vec::new() };
+        if plan.uses_proton() { linux::is_windows_option } else { linux::is_native_option }
+    };
+    #[cfg(windows)]
+    let runs_here = model::LaunchOption::runs_on_this_os;
+    let branch = local::manage::installed_branch_for(app.app_id, install_dir);
+    let mut seen = std::collections::HashSet::new();
+    app.launch.iter().filter(|o| runs_here(o) && option_usable(o, install_dir, &branch) && seen.insert(launch_entry_key(o))).cloned().collect()
 }
 
 fn executable(app: &OwnedApp, install_dir: &Path) -> Option<PathBuf> {
@@ -2952,19 +3031,19 @@ mod linux {
         o.executable.to_lowercase().ends_with(".exe") || o.executable.to_lowercase().ends_with(".bat")
     }
 
+    pub fn is_native_option(o: &LaunchOption) -> bool {
+        o.os_list.split(',').any(|x| x.trim() == "linux") || (o.os_list.is_empty() && !is_windows_exe(o))
+    }
+
+    pub fn is_windows_option(o: &LaunchOption) -> bool {
+        o.os_list.split(',').any(|x| x.trim() == "windows") || (o.os_list.is_empty() && is_windows_exe(o))
+    }
+
     /// The Linux and the Windows launch options, if the game has them.
     fn builds<'a>(app: &'a OwnedApp, install_dir: &Path) -> (Option<&'a LaunchOption>, Option<&'a LaunchOption>) {
         let branch = local::manage::installed_branch_for(app.app_id, install_dir);
-        let native = super::select_launch_option(
-            app.launch.iter().filter(|o| o.os_list.split(',').any(|x| x.trim() == "linux") || (o.os_list.is_empty() && !is_windows_exe(o))),
-            install_dir,
-            &branch,
-        );
-        let windows = super::select_launch_option(
-            app.launch.iter().filter(|o| o.os_list.split(',').any(|x| x.trim() == "windows") || (o.os_list.is_empty() && is_windows_exe(o))),
-            install_dir,
-            &branch,
-        )
+        let native = super::chosen_launch_option(app.app_id, app.launch.iter().filter(|o| is_native_option(o)), install_dir, &branch);
+        let windows = super::chosen_launch_option(app.app_id, app.launch.iter().filter(|o| is_windows_option(o)), install_dir, &branch)
         .or_else(|| super::select_launch_option(app.launch.iter().filter(|o| o.os_list.is_empty()), install_dir, &branch));
         (native, windows)
     }
@@ -3697,6 +3776,43 @@ mod tests {
         ];
         assert_eq!(select_launch_option(&unkeyed, &dir, "public").map(|o| o.executable.as_str()), Some("start-tModLoader.bat"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_chosen_launch_entry_starts_while_it_is_installed() {
+        let dir = std::env::temp_dir().join(format!("sir-launch-entry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["game", "game-vk"] {
+            std::fs::write(dir.join(f), b"").unwrap();
+        }
+        let os = if cfg!(windows) { "windows" } else if cfg!(target_os = "macos") { "macos" } else { "linux" };
+        let opt = |exe: &str, args: &str, os: &str| model::LaunchOption { executable: exe.into(), arguments: args.into(), os_list: os.into(), ..Default::default() };
+        let mut beta = opt("game", "-beta", os);
+        beta.beta_key = "beta".into();
+        let app = OwnedApp {
+            app_id: 4_000_000_214,
+            launch: vec![opt("game", "", os), opt("game-vk", "", os), opt("game", "-safe", os), opt("gone", "", os), opt("game", "", os), beta, opt("game", "-other", "other")],
+            ..Default::default()
+        };
+        let picked = || launch_option(&app, &dir).map(launch_entry_key).unwrap();
+        #[cfg(target_os = "linux")]
+        assert_eq!(launch_entries(&app, &dir).iter().map(launch_entry_key).collect::<Vec<_>>(), ["game", "game-vk", "game -safe"]);
+        assert_eq!(picked(), "game");
+        set_app_launch_entry(app.app_id, "game-vk");
+        assert_eq!(picked(), "game-vk");
+        #[cfg(target_os = "linux")]
+        assert_eq!(linux::plan(&app, &dir).unwrap().exe(&dir), dir.join("game-vk"));
+        // Not on disk, another branch's, or no longer offered: automatic.
+        for other in ["gone", "game -beta", "removed.exe"] {
+            set_app_launch_entry(app.app_id, other);
+            assert_eq!(picked(), "game");
+        }
+        set_app_launch_entry(app.app_id, "game -safe");
+        assert_eq!(picked(), "game -safe");
+        set_app_launch_entry(app.app_id, "");
+        assert_eq!(picked(), "game");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
