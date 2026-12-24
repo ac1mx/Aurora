@@ -563,6 +563,9 @@ struct Online {
     acquired: BTreeMap<u32, u64>,
     /// How often to look for new game builds while signed in (`None`: never).
     update_check: Option<Duration>,
+    /// The library being asked from Steam (again after a failure), stopped
+    /// when a newer request, a new connection or a sign-out replaces it.
+    library_load: tokio::task::JoinSet<()>,
     /// Games whose files are being verified, with the check's progress.
     verifying: HashMap<AppId, std::sync::Arc<local::manage::Progress>>,
     limit_kbps: u64,
@@ -712,6 +715,7 @@ async fn online(
         licenses: Vec::new(),
         acquired: BTreeMap::new(),
         update_check: Some(DEFAULT_UPDATE_CHECK),
+        library_load: Default::default(),
         verifying: HashMap::new(),
         active: None,
         limit_kbps: 0,
@@ -2067,12 +2071,13 @@ async fn online(
                     None => std::future::pending::<()>().await,
                 }
             } => {
-                if st.link == Link::Online && st.apps_fresh && !st.licenses.is_empty() {
+                while st.library_load.try_join_next().is_some() {}
+                if st.link == Link::Online && st.apps_fresh && !st.licenses.is_empty() && st.library_load.is_empty() {
                     // Same stamp as the license list it came from: a newer list
                     // or connection still wins over this refresh.
                     let stamp = (st.generation, st.license_revision);
                     let (conn, licenses, acquired, tx, me) = (st.conn.clone(), st.licenses.clone(), st.acquired.clone(), apps_tx.clone(), st.me);
-                    tokio::spawn(async move {
+                    st.library_load.spawn(async move {
                         match pics::resolve(&conn, &licenses, &acquired, me).await {
                             Ok(apps) => {
                                 let _ = tx.send((stamp, Ok(apps)));
@@ -2210,6 +2215,16 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Why a game that isn't in the library can't start. `loaded`: the library is
+/// complete (or offline, where nothing more will come), so waiting won't help.
+fn missing_app_message(loaded: bool) -> &'static str {
+    if loaded {
+        "Steam doesn't list this game in your library, so Aurora can't start it. Check that you're signed in to the account that owns it."
+    } else {
+        "Library is still loading, try again in a moment"
+    }
+}
+
 impl Online {
     /// Returns `Some` when the server ends the session.
     fn handle(
@@ -2235,9 +2250,28 @@ impl Online {
                 self.licenses = licenses.clone();
                 self.acquired = acquired.clone();
                 let (conn, tx, me) = (self.conn.clone(), apps_tx.clone(), self.me);
-                tokio::spawn(async move {
-                    let result = if licenses.is_empty() { Ok(Vec::new()) } else { pics::resolve(&conn, &licenses, &acquired, me).await };
-                    let _ = tx.send((stamp, result));
+                // Drop any previous refresh and its retry timer. Already queued
+                // replies are checked against both connection and license revision.
+                self.library_load = Default::default();
+                self.library_load.spawn(async move {
+                    let mut attempt = 0u32;
+                    loop {
+                        let result = if licenses.is_empty() { Ok(Vec::new()) } else { pics::resolve(&conn, &licenses, &acquired, me).await };
+                        match result {
+                            Ok(apps) => {
+                                let _ = tx.send((stamp, Ok(apps)));
+                                return;
+                            }
+                            Err(e) => {
+                                tracing::warn!("could not load the library: {e}");
+                                if attempt == 0 && tx.send((stamp, Err(e))).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        attempt = attempt.saturating_add(1);
+                        tokio::time::sleep(Duration::from_secs(u64::from(backoff(attempt)))).await;
+                    }
                 });
             }
             emsg::CLIENT_FRIENDS_LIST => {
@@ -3453,11 +3487,7 @@ impl Online {
             return Ok(());
         }
         let Some(app) = self.app_for_launch(app_id) else {
-            sink(Event::Error(if self.apps_fresh || self.link != Link::Online {
-                "Steam has no record of this game for your account, so it can't be started from here.".into()
-            } else {
-                "Library is still loading, try again in a moment".into()
-            }));
+            sink(Event::Error(missing_app_message(self.apps_fresh || self.link == Link::Offline).into()));
             return Ok(());
         };
         if self.running.contains_key(&app_id) {
@@ -4287,6 +4317,8 @@ impl Online {
             self.save_cache();
         }
         self.conn = Connection::closed();
+        // The next connection brings the licenses again.
+        self.library_load.abort_all();
         self.generation += 1;
         self.licenses.clear();
         self.acquired.clear();
@@ -5000,6 +5032,7 @@ mod reorder_tests {
             downloads_restored: false,
             apps_fresh: false,
             license_revision: 0,
+            library_load: Default::default(),
             licenses: Vec::new(),
             acquired: std::collections::BTreeMap::new(),
             update_check: None,

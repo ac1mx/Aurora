@@ -209,12 +209,12 @@ fn apps_to_fetch(cache: &mut Cache, changed: &HashSet<AppId>) -> Vec<AppId> {
 /// "seen" so they aren't asked for again until they change.
 async fn fetch_apps(conn: &Connection, cache: &mut Cache, ids: Vec<AppId>) -> Result<()> {
     let tokens = app_tokens(conn, &ids).await?;
-    let apps = app_info(conn, &ids, &tokens).await?;
-    cache_app_info(cache, ids, apps);
+    let (apps, failed) = app_info(conn, &ids, &tokens).await?;
+    cache_app_info(cache, ids, apps, &failed);
     Ok(())
 }
 
-fn cache_app_info(cache: &mut Cache, ids: Vec<AppId>, apps: Vec<OwnedApp>) {
+fn cache_app_info(cache: &mut Cache, ids: Vec<AppId>, apps: Vec<OwnedApp>, failed: &[AppId]) {
     // Product metadata can describe public apps; only the requested IDs
     // derived from the account's licenses can enter the ownership cache.
     let mut missing: HashSet<AppId> = ids.into_iter().collect();
@@ -227,6 +227,10 @@ fn cache_app_info(cache: &mut Cache, ids: Vec<AppId>, apps: Vec<OwnedApp>) {
         } else {
             cache.others.insert(a.app_id);
         }
+    }
+    // A failed fetch is still unknown. Ask for it again at the next refresh.
+    for id in failed {
+        missing.remove(id);
     }
     cache.others.extend(missing);
 }
@@ -291,11 +295,12 @@ async fn app_tokens(conn: &Connection, ids: &[AppId]) -> Result<HashMap<AppId, u
     Ok(out)
 }
 
+/// These apps' info, and the apps whose separate download failed.
 async fn app_info(
     conn: &Connection,
     ids: &[AppId],
     tokens: &HashMap<AppId, u64>,
-) -> Result<Vec<OwnedApp>> {
+) -> Result<(Vec<OwnedApp>, Vec<AppId>)> {
     use futures_util::stream::{self, StreamExt, TryStreamExt};
     let http = crate::http();
     // A few batches at once instead of one after another.
@@ -343,15 +348,21 @@ async fn app_info(
         }
     }
     // Those downloads run 16 at a time instead of one by one.
-    let fetched: Vec<Option<OwnedApp>> = stream::iter(remote.into_iter().map(|(id, h, sha)| {
+    let fetched: Vec<(AppId, Option<String>)> = stream::iter(remote.into_iter().map(|(id, h, sha)| {
         let http = http.clone();
-        async move { fetch_http(&http, &h, id, &sha).await.and_then(|t| parse_app(id, t.trim_end_matches('\0'))) }
+        async move { (id, fetch_http(&http, &h, id, &sha).await) }
     }))
     .buffer_unordered(16)
     .collect()
     .await;
-    out.extend(fetched.into_iter().flatten());
-    Ok(out)
+    let mut failed = Vec::new();
+    for (id, text) in fetched {
+        match text {
+            Some(t) => out.extend(parse_app(id, t.trim_end_matches('\0'))),
+            None => failed.push(id),
+        }
+    }
+    Ok((out, failed))
 }
 
 /// One app's whole PICS app info (the `appinfo` object), with its access token.
@@ -377,18 +388,18 @@ pub async fn raw_app_info(conn: &Connection, id: AppId) -> Option<vdf::Obj> {
 
 /// One app's public info (no ownership needed), if it's a game.
 pub async fn public_app(conn: &Connection, id: AppId) -> Option<OwnedApp> {
-    app_info(conn, &[id], &HashMap::new()).await.ok()?.into_iter().find(|a| a.app_id == id && a.name != "Unknown")
+    app_info(conn, &[id], &HashMap::new()).await.ok()?.0.into_iter().find(|a| a.app_id == id && a.name != "Unknown")
 }
 
 /// Names of any apps, from their public info (no ownership needed).
 pub async fn names(conn: &Connection, ids: &[AppId]) -> Result<Vec<(AppId, String)>> {
-    let apps = app_info(conn, ids, &HashMap::new()).await?;
+    let (apps, _) = app_info(conn, ids, &HashMap::new()).await?;
     Ok(apps.into_iter().filter(|a| a.name != "Unknown").map(|a| (a.app_id, a.name)).collect())
 }
 
 /// `(dlc, parent game, name)` for the DLC among `ids`, from their public info.
 pub async fn dlc_parents(conn: &Connection, ids: &[AppId]) -> Result<Vec<(AppId, AppId, String)>> {
-    let apps = app_info(conn, ids, &HashMap::new()).await?;
+    let (apps, _) = app_info(conn, ids, &HashMap::new()).await?;
     Ok(apps.into_iter().filter_map(|a| a.parent.map(|p| (a.app_id, p, a.name))).collect())
 }
 
@@ -810,7 +821,7 @@ mod cache_tests {
     #[test]
     fn product_metadata_does_not_establish_ownership() {
         let mut cache = Cache::default();
-        cache_app_info(&mut cache, vec![10, 11], vec![app(10), app(10), app(20)]);
+        cache_app_info(&mut cache, vec![10, 11], vec![app(10), app(10), app(20)], &[]);
         assert_eq!(cache.apps.iter().map(|a| a.app_id).collect::<Vec<_>>(), [10]);
         assert_eq!(cache.others, BTreeSet::from([11]));
     }
@@ -886,6 +897,17 @@ mod cache_tests {
         let kept: Vec<AppId> = cache.apps.iter().map(|a| a.app_id).collect();
         assert_eq!(kept, vec![10, 20], "30 is gone with its package, 11 is fetched again");
         assert_eq!(cache.others, BTreeSet::from([12]));
+    }
+
+    #[test]
+    fn apps_that_failed_to_download_are_asked_for_again() {
+        let mut cache = Cache { packages: BTreeMap::from([(1, vec![10, 11, 12, 13])]), ..Default::default() };
+        let config = OwnedApp { kind: "config".into(), ..app(11) };
+        // 10 is a game, 11 isn't shown, 12 has no info, 13's download failed.
+        cache_app_info(&mut cache, vec![10, 11, 12, 13], vec![app(10), config], &[13]);
+        assert_eq!(cache.apps.iter().map(|a| a.app_id).collect::<Vec<_>>(), vec![10]);
+        assert_eq!(cache.others, BTreeSet::from([11, 12]));
+        assert_eq!(apps_to_fetch(&mut cache, &HashSet::new()), vec![13]);
     }
 
     #[test]
