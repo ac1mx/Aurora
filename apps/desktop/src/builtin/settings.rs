@@ -96,6 +96,8 @@ pub struct AppFlags {
     pub smooth_scroll: bool,
     /// Draw the main window at most 60 times a second.
     pub cap_fps: bool,
+    /// The status to sign in with (`None`: the one used last).
+    pub startup_status: Option<model::PersonaState>,
     /// The one-time Steam-DRM launch notice has been shown and accepted.
     pub drm_host_ack: bool,
     /// Enable the in-game overlay.
@@ -217,7 +219,7 @@ impl Extension for Settings {
                 w::centered(ui, 820.0, 32.0, |ui| match self.section {
                     Section::Account if self.acct.view != Default::default() => self.acct.show(ui, &t, ctx),
                     Section::Account => account(ui, &t, ctx, &mut self.acct),
-                    Section::Friends => friends_chat(ui, &t, ctx),
+                    Section::Friends => friends_chat(ui, &t, ctx, &self.flags),
                     Section::Family => self.acct.family(ui, &t, ctx),
                     Section::Security => security(ui, &t, ctx, &mut self.acct),
                     Section::Notifications => notifications(ui, &t, &self.flags),
@@ -353,8 +355,31 @@ fn account(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, pages: &mut super::settings_ac
     });
 }
 
-fn friends_chat(ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
+/// The name of a "Status when Aurora starts" choice.
+pub(crate) fn startup_status_label(s: Option<model::PersonaState>) -> String {
+    s.map_or_else(|| t!("Same as last time").to_string(), |s| i18n::tr_dyn(s.label()).to_string())
+}
+
+fn startup_status(ui: &mut Ui, t: &Theme, flags: &SharedFlags) {
+    let mut status = flags.lock().unwrap().startup_status;
+    egui::Frame::new().fill(t.surface).corner_radius(t.corner_small()).inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(w::text_medium(t!("Status when Aurora starts"), 14.0, t.text));
+        ui.add(egui::Label::new(w::text(t!("With Invisible, friends see you as offline, and you can still chat."), 12.5, t.text_dim)).wrap());
+        ui.add_space(6.0);
+        egui::ComboBox::from_id_salt("startup-status").selected_text(startup_status_label(status)).width(220.0).show_ui(ui, |ui| {
+            for s in std::iter::once(None).chain(model::PersonaState::SELECTABLE.map(Some)) {
+                ui.selectable_value(&mut status, s, startup_status_label(s));
+            }
+        });
+    });
+    ui.add_space(6.0);
+    flags.lock().unwrap().startup_status = status;
+}
+
+fn friends_chat(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, flags: &SharedFlags) {
     w::page_title(ui, t, t!("Friends & Chat"), None);
+    startup_status(ui, t, flags);
     let code = (ctx.state.steam_id & 0xFFFF_FFFF).to_string();
     if info_row(ui, t, t!("Your friend code"), &code, Some(t!("Copy"))) {
         ui.ctx().copy_text(code);

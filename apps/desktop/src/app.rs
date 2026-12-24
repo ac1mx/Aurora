@@ -68,6 +68,9 @@ pub struct Prefs {
     pub wants_offline: bool,
     /// Start in offline mode by itself when Steam can't be reached.
     pub auto_offline: bool,
+    /// The status to sign in with (`None`: the one used last).
+    #[serde(default)]
+    pub startup_status: Option<model::PersonaState>,
     /// Friends pinned to the top of the list ("Favorites"), like Steam.
     #[serde(default)]
     pub favorite_friends: Vec<u64>,
@@ -175,6 +178,7 @@ impl Default for Prefs {
             toast_notifications: true,
             wants_offline: false,
             auto_offline: false,
+            startup_status: None,
             favorite_friends: Vec::new(),
             scroll_speed: 2.0,
             smooth_scroll: true,
@@ -394,6 +398,7 @@ impl SteamApp {
             crate::demo::spawn(rt.handle(), &local, sink)
         } else {
             let c = Client::spawn(rt.handle(), sink);
+            client::set_startup_status(prefs.startup_status);
             // Tell the session the setting before it signs in and would otherwise
             // resume saved downloads on its own.
             c.send(Command::SetAutoDownloads(prefs.auto_updates));
@@ -411,6 +416,7 @@ impl SteamApp {
             scroll_speed: prefs.scroll_speed,
             smooth_scroll: prefs.smooth_scroll,
             cap_fps: prefs.cap_fps,
+            startup_status: prefs.startup_status,
             drm_host_ack: prefs.drm_host_ack,
             overlay_enabled: prefs.overlay_enabled,
             fps_counter: prefs.fps_counter,
@@ -1528,6 +1534,10 @@ impl eframe::App for SteamApp {
             self.prefs.scroll_speed = f.scroll_speed;
             self.prefs.smooth_scroll = f.smooth_scroll;
             self.prefs.cap_fps = f.cap_fps;
+            if self.prefs.startup_status != f.startup_status {
+                self.prefs.startup_status = f.startup_status;
+                client::set_startup_status(f.startup_status);
+            }
             self.prefs.drm_host_ack = f.drm_host_ack;
             self.prefs.overlay_enabled = f.overlay_enabled;
             self.prefs.fps_counter = f.fps_counter;

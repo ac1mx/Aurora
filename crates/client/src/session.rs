@@ -734,7 +734,7 @@ async fn online(
         last_rx: std::time::Instant::now(),
         probing: false,
         // From the store: `account` lacks it after a password or QR sign-in.
-        persona_state: store::find(&account.account_name).and_then(|a| a.persona_state).unwrap_or(PersonaState::Online),
+        persona_state: starting_status(startup_status(), store::find(&account.account_name).and_then(|a| a.persona_state)),
         unconnected_play: HashMap::new(),
         auto_paused: false,
         auto_downloads: true,
@@ -2111,6 +2111,30 @@ async fn sleep_until(at: Option<tokio::time::Instant>) {
         Some(t) => tokio::time::sleep_until(t).await,
         None => std::future::pending().await,
     }
+}
+
+static STARTUP_STATUS: std::sync::Mutex<Option<PersonaState>> = std::sync::Mutex::new(None);
+
+/// The status to sign in with, whatever it was last time (`None`: as last time).
+pub fn set_startup_status(s: Option<PersonaState>) {
+    *STARTUP_STATUS.lock().unwrap() = s;
+}
+
+fn startup_status() -> Option<PersonaState> {
+    *STARTUP_STATUS.lock().unwrap()
+}
+
+fn starting_status(setting: Option<PersonaState>, last: Option<PersonaState>) -> PersonaState {
+    setting.or(last).unwrap_or(PersonaState::Online)
+}
+
+#[cfg(test)]
+#[test]
+fn startup_setting_wins_over_the_last_status() {
+    use PersonaState::*;
+    assert_eq!(starting_status(None, None), Online);
+    assert_eq!(starting_status(None, Some(Away)), Away);
+    assert_eq!(starting_status(Some(Invisible), Some(Online)), Invisible);
 }
 
 fn set_persona(conn: &Connection, s: PersonaState) -> Result<(), Error> {

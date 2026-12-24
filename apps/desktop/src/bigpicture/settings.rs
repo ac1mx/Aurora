@@ -92,6 +92,8 @@ const STATUSES: [PersonaState; 5] = [
     PersonaState::Invisible,
     PersonaState::Offline,
 ];
+const STARTUP: [Option<PersonaState>; 5] =
+    [None, Some(PersonaState::Online), Some(PersonaState::Away), Some(PersonaState::Busy), Some(PersonaState::Invisible)];
 const CORNERS: [FpsCorner; 5] = [
     FpsCorner::Off,
     FpsCorner::TopLeft,
@@ -1047,6 +1049,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
         ACCOUNT => {
             let me = f.app.state.me().map(|m| m.state).unwrap_or(PersonaState::Online);
             let status_idx = STATUSES.iter().position(|s| *s == me).unwrap_or(0);
+            let startup = f.app.shared_flags().lock().unwrap().startup_status;
             let armed = f.now < bp.settings.confirm_until;
             let balance = f
                 .app
@@ -1069,6 +1072,17 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     status_idx + 1 >= STATUSES.len(),
                     step_act(move |_, f, _, delta| {
                         f.app.client.send(Command::SetPersonaState(step_in(&STATUSES, me, delta)));
+                    }),
+                ),
+                choice(
+                    "acct-startup-status",
+                    t!("Status when Aurora starts"),
+                    t!("With Invisible, friends see you as offline, and you can still chat."),
+                    crate::builtin::settings::startup_status_label(startup),
+                    startup == STARTUP[0],
+                    startup == STARTUP[4],
+                    step_act(move |_, f, _, delta| {
+                        f.app.shared_flags().lock().unwrap().startup_status = step_in(&STARTUP, startup, delta);
                     }),
                 ),
             ];
