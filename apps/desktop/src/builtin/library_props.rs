@@ -101,7 +101,7 @@ fn probe_custom_art(app: AppId, kind: &str) -> Option<String> {
         .iter()
         .map(|ext| dir.join(format!("{kind}.{ext}")))
         .find(|p| p.exists())
-        .map(|p| format!("file://{}", p.display().to_string().replace('\\', "/")))
+        .map(|p| crate::local_art::uri(&p))
 }
 
 /// Custom art the user picked for a game (capsule, hero, logo).

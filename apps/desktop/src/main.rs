@@ -14,6 +14,7 @@ mod sized_images;
 mod ingame;
 mod launch_popup;
 mod links;
+mod local_art;
 mod login;
 mod offline_ui;
 mod overlay;
