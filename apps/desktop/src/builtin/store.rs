@@ -133,7 +133,9 @@ pub struct Store {
     drawn_frame: u64,
     filters: store::query::Filters,
     browse_page: u32,
-    query: Option<(store::query::Filters, u32, Shared<Arc<(Vec<store::query::QueryItem>, u64)>>)>,
+    /// Where each Browse page starts in Steam's list, with a price limit.
+    page_starts: Vec<u32>,
+    query: Option<(store::query::Filters, u32, Shared<Arc<(Vec<store::query::QueryItem>, more::Rest)>>)>,
     hide_owned: bool,
     wish: more::WishView,
     wish_items: Option<(Vec<AppId>, Shared<Arc<[store::query::QueryItem]>>)>,
@@ -216,6 +218,7 @@ impl Store {
             demo_wish_added: Vec::new(),
             filters: Default::default(),
             browse_page: 0,
+            page_starts: Vec::new(),
             query: None,
             hide_owned: false,
             wish: Default::default(),

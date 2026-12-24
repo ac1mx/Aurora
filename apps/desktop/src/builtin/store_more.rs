@@ -94,9 +94,25 @@ fn snapshot<T: Clone>(slot: &Shared<T>) -> Option<Result<T, String>> {
     }
 }
 
+/// What comes after a page of results.
+#[derive(Clone, Copy)]
+pub(super) enum Rest {
+    /// How many results there are in all.
+    Total(u64),
+    /// With a price limit the total is unknown: only where the next page
+    /// starts, if there is one.
+    Next(Option<u32>),
+}
+
 /// Previous/Next under a page of 48 results. Returns the page to show.
-fn pager(ui: &mut Ui, t: &Theme, page: u32, total: u64) -> u32 {
-    let pages = total.div_ceil(48).max(1) as u32;
+fn pager(ui: &mut Ui, t: &Theme, page: u32, rest: Rest) -> u32 {
+    let (label, more) = match rest {
+        Rest::Total(total) => {
+            let pages = total.div_ceil(48).max(1) as u32;
+            (t!("Page {page} of {pages}", page = page + 1, pages = pages), page + 1 < pages)
+        }
+        Rest::Next(next) => (t!("Page {page}", page = page + 1), next.is_some()),
+    };
     let mut to = page;
     ui.horizontal(|ui| {
         ui.add_enabled_ui(page > 0, |ui| {
@@ -104,8 +120,8 @@ fn pager(ui: &mut Ui, t: &Theme, page: u32, total: u64) -> u32 {
                 to -= 1;
             }
         });
-        ui.label(w::text(t!("Page {page} of {pages}", page = page + 1, pages = pages), 13.0, t.text_dim));
-        ui.add_enabled_ui(page + 1 < pages, |ui| {
+        ui.label(w::text(label, 13.0, t.text_dim));
+        ui.add_enabled_ui(more, |ui| {
             if w::button(ui, t, Some(icons::CARET_RIGHT), t!("Next"), w::Kind::Secondary, w::Size::Sm).clicked() {
                 to += 1;
             }
@@ -146,7 +162,7 @@ impl Store {
         let page = self.section_page.get(id).copied().unwrap_or(0);
         if self.query.as_ref().is_none_or(|(key, p, _)| *key != f || *p != page) {
             let (api, ff) = (self.api.clone(), f.clone());
-            let slot = self.fetch(async move { api.query(&ff, page * 48, 48).await.map(std::sync::Arc::new) });
+            let slot = self.fetch(async move { api.query(&ff, page * 48, 48).await.map(|(items, total)| std::sync::Arc::new((items, Rest::Total(total)))) });
             self.query = Some((f, page, slot));
         }
         let Some((_, _, slot)) = &self.query else { return };
@@ -161,12 +177,13 @@ impl Store {
                 w::empty(ui, t, icons::WARNING, t!("The store didn't load"), &e);
             }
             Some(Ok(result)) => {
-                let (items, total) = result.as_ref();
-                w::page_title(ui, t, &title, Some(&t!("{n} games", n = super::thousands(*total))));
+                let (items, rest) = result.as_ref();
+                let count = if let Rest::Total(n) = rest { Some(t!("{n} games", n = super::thousands(*n))) } else { None };
+                w::page_title(ui, t, &title, count.as_deref());
                 // Steam already left out the hidden kinds of content.
                 let items: Vec<_> = items.iter().filter(|i| self.safe(i.app_id) == Some(true)).cloned().map(super::query_card).collect();
                 self.grid(ui, t, state, &items.iter().collect::<Vec<_>>());
-                let to = pager(ui, t, page, *total);
+                let to = pager(ui, t, page, *rest);
                 self.section_page.insert(id.to_string(), to);
             }
         }
@@ -179,8 +196,18 @@ impl Store {
         // The AI pseudo descriptors are filtered client-side below, not by Steam.
         f.hidden_descriptors = self.hidden.iter().copied().filter(|d| !store::browse::is_pseudo_descriptor(*d)).collect();
         if self.query.as_ref().is_none_or(|(key, page, _)| *key != f || *page != self.browse_page) {
-            let (api, ff, start) = (self.api.clone(), f.clone(), self.browse_page * 48);
-            let slot = self.fetch(async move { api.query(&ff, start, 48).await.map(std::sync::Arc::new) });
+            let (api, ff, page) = (self.api.clone(), f.clone(), self.browse_page);
+            let start = if page == 0 { 0 } else { self.page_starts.get(page as usize).copied().unwrap_or(page * 48) };
+            let slot = self.fetch(async move {
+                let (items, rest) = if ff.max_price.is_some() {
+                    let (items, next) = api.query_under(&ff, start, 48).await?;
+                    (items, Rest::Next(next))
+                } else {
+                    let (items, total) = api.query(&ff, page * 48, 48).await?;
+                    (items, Rest::Total(total))
+                };
+                Ok(std::sync::Arc::new((items, rest)))
+            });
             self.query = Some((f.clone(), self.browse_page, slot));
         }
         ui.horizontal_top(|ui| {
@@ -195,13 +222,18 @@ impl Store {
                     None => w::loading(ui, t, t!("Searching…")),
                     Some(Err(e)) => w::empty(ui, t, icons::WARNING, t!("Search failed"), &e),
                     Some(Ok(result)) => {
-                        let (items, total) = result.as_ref();
+                        let (items, rest) = result.as_ref();
+                        if let Rest::Next(Some(next)) = rest {
+                            self.page_starts.resize(self.browse_page as usize + 1, 0);
+                            self.page_starts.push(*next);
+                        }
                         let owned = |id: &AppId| ctx.state.owns_app(*id);
                         let items: Vec<_> = items.iter().filter(|i| !self.hide_owned || !owned(&i.app_id)).collect();
-                        // Steam's query can't exclude AI games: filter client-side (unknown = shown until known).
-                        let items: Vec<_> = if self.ai_filter_on() { items.into_iter().filter(|i| self.safe(i.app_id) != Some(false)).collect() } else { items };
-                        ui.label(w::text(t!("{n} results", n = total), 13.5, t.text_dim));
-                        ui.add_space(8.0);
+                        let items: Vec<_> = if self.ai_filter_on() { items.into_iter().filter(|i| self.safe(i.app_id) == Some(true)).collect() } else { items };
+                        if let Rest::Total(total) = rest {
+                            ui.label(w::text(t!("{n} results", n = total), 13.5, t.text_dim));
+                            ui.add_space(8.0);
+                        }
                         for it in &items {
                             if self.result_row(ui, t, ctx, it, None) {
                                 self.open(View::App(it.app_id));
@@ -209,7 +241,7 @@ impl Store {
                             ui.add_space(6.0);
                         }
                         ui.add_space(8.0);
-                        self.browse_page = pager(ui, t, self.browse_page, *total);
+                        self.browse_page = pager(ui, t, self.browse_page, *rest);
                     }
                 }
             });

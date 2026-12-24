@@ -52,7 +52,8 @@ pub struct Filters {
     pub sort: Sort,
     pub tags: Vec<u32>,
     pub exclude_tags: Vec<u32>,
-    /// In cents, in the store's currency.
+    /// In cents, in the store's currency. Steam's query has no such filter:
+    /// use [`StoreClient::query_under`].
     pub max_price: Option<u32>,
     pub only_discounted: bool,
     pub only_free: bool,
@@ -125,9 +126,6 @@ pub struct QueryItem {
 /// The query's price filter. Steam ignores fields it doesn't know.
 fn price_filters(f: &Filters) -> serde_json::Map<String, serde_json::Value> {
     let mut price = serde_json::Map::new();
-    if let Some(max) = f.max_price {
-        price.insert("max_price_cents".into(), max.into());
-    }
     if f.only_discounted {
         price.insert("min_discount_percent".into(), 1.into());
     }
@@ -185,7 +183,56 @@ impl StoreClient {
     }
 }
 
+/// How many results [`StoreClient::query_under`] looks through at once, and
+/// how many times it asks for more before it returns what it has.
+const SCAN: u32 = 200;
+const MAX_SCANS: u32 = 8;
+
+/// The games in `items` that cost at most `max`, with their place in the
+/// list, up to `count`; and where to go on after them.
+fn take_under(items: Vec<QueryItem>, max: u32, start: u32, count: usize) -> (Vec<QueryItem>, u32) {
+    let mut next = start + items.len() as u32;
+    let mut out = Vec::new();
+    for (i, item) in items.into_iter().enumerate() {
+        if item.is_free || item.price.final_.is_some_and(|p| p <= max.into()) {
+            out.push(item);
+            if out.len() == count {
+                next = start + i as u32 + 1;
+                break;
+            }
+        }
+    }
+    (out, next)
+}
+
 impl StoreClient {
+    /// Up to `count` results within `f.max_price`, from place `start` in the
+    /// full list, and where the next page starts (`None` at the end). Steam
+    /// can't filter by price, so this reads on until the page is full.
+    pub async fn query_under(&self, f: &Filters, start: u32, count: u32) -> Result<(Vec<QueryItem>, Option<u32>)> {
+        let max = f.max_price.unwrap_or(u32::MAX);
+        let (mut out, mut at) = (Vec::new(), start);
+        for _ in 0..MAX_SCANS {
+            let (items, total) = self.query(f, at, SCAN).await?;
+            if items.is_empty() {
+                return Ok((out, None));
+            }
+            // Steam can leave items out of a page, so count what was asked for.
+            let end = at + SCAN;
+            let got = items.len() as u32;
+            let (found, next) = take_under(items, max, at, count as usize - out.len());
+            out.extend(found);
+            at = if next == at + got { end } else { next };
+            if u64::from(at) >= total {
+                return Ok((out, None));
+            }
+            if out.len() == count as usize {
+                break;
+            }
+        }
+        Ok((out, Some(at)))
+    }
+
     /// Cards (price, art, reviews) for specific apps, e.g. a wishlist.
     pub async fn items(&self, ids: &[AppId]) -> Result<Vec<QueryItem>> {
         let mut out = Vec::new();
@@ -486,6 +533,21 @@ mod package_tests {
         let r: GetItems = serde_json::from_str(json).unwrap();
         let labels: Vec<String> = r.response.store_items.into_iter().map(|i| QueryItem::from(i).price.label()).collect();
         assert_eq!(labels, ["", "Free"]);
+    }
+
+    #[test]
+    fn price_limit_keeps_affordable_games_and_the_place_to_go_on() {
+        let item = |id: u32, cents: Option<u32>| {
+            let bpo = cents.map(|c| serde_json::json!({ "final_price_in_cents": c.to_string() }));
+            QueryItem::from(serde_json::from_value::<RawItem>(serde_json::json!({ "appid": id, "name": "", "is_free": cents.is_none(), "best_purchase_option": bpo })).unwrap())
+        };
+        let items = || vec![item(1, Some(499)), item(2, Some(1999)), item(3, None), item(4, Some(500)), item(5, Some(501))];
+        let ids = |v: &[QueryItem]| v.iter().map(|i| i.app_id).collect::<Vec<_>>();
+        let (found, next) = take_under(items(), 500, 200, 48);
+        assert_eq!((ids(&found), next), (vec![1, 3, 4], 205));
+        // Full after two: the next page starts right after the second one.
+        let (found, next) = take_under(items(), 500, 200, 2);
+        assert_eq!((ids(&found), next), (vec![1, 3], 203));
     }
 
     #[test]
