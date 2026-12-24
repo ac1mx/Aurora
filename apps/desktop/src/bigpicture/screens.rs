@@ -914,8 +914,11 @@ fn library_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32
         let hit = bp.focus.item(ui, tile_id, r, clip, Place::Page);
         if let Some(i) = non_steam {
             if r.bottom() + row_h > clip.top() && r.top() - row_h < clip.bottom() {
-                let shown = wide(bp, ui, f, r, &hit, k.min(10), &[], name, t!("Non-Steam game"), f.t.text_faint);
-                ui.painter().text(shown.center(), Align2::CENTER_CENTER, icons::CONTROLLER, w::font(64.0 * s), f.t.text_dim);
+                let art = with_library(f.app, f.actions, |lib, _| lib.custom_capsule(*i)).flatten();
+                let shown = wide(bp, ui, f, r, &hit, k.min(10), art.as_deref().as_slice(), name, t!("Non-Steam game"), f.t.text_faint);
+                if art.is_none() {
+                    ui.painter().text(shown.center(), Align2::CENTER_CENTER, icons::CONTROLLER, w::font(64.0 * s), f.t.text_dim);
+                }
             }
             if hit.activated {
                 bp.open(Page::NonSteam(*i), f.now);

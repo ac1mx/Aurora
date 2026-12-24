@@ -610,6 +610,7 @@
 "Don't show this game as “now playing” in your status while you play." = "Не показывать эту игру в статусе «сейчас играет»."
 "Capsule" = "Обложка"
 "Shown in the library grid and collections. Best at 600 × 900." = "Показывается в сетке библиотеки. Лучше всего 600 × 900."
+"Shown in Big Picture. Best at 600 × 900." = "Показывается в режиме Big Picture. Лучше всего 600 × 900."
 "Background" = "Фон"
 "Shown at the top of the game's page. Best at 3840 × 1240." = "Показывается вверху страницы игры. Лучше всего 3840 × 1240."
 "Logo" = "Логотип"

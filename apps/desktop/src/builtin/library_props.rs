@@ -41,6 +41,9 @@ const TABS: &[(PropTab, &str)] = &[
     (PropTab::Customization, "Customization"),
 ];
 
+/// The tabs a non-Steam game has.
+const NON_STEAM_TABS: [PropTab; 2] = [PropTab::General, PropTab::Customization];
+
 #[derive(Default)]
 pub struct Props {
     pub app: AppId,
@@ -56,6 +59,8 @@ pub struct Props {
     pub ws_confirm: bool,
     pub(super) uninstall_dir: Option<std::path::PathBuf>,
     pub dlc_search: String,
+    /// A non-Steam game's name while it's typed (it can be empty for a moment).
+    pub name_edit: Option<String>,
     pub(super) storage_dialog: Option<super::super::storage_ui::StorageDialog>,
 }
 
@@ -169,7 +174,8 @@ impl Library {
             ui.ctx().request_repaint();
             return;
         }
-        let name = ctx.state.app_name(app_id).map(String::from).or_else(|| ctx.local.games.iter().find(|g| g.app_id == app_id).map(|g| g.name.clone())).unwrap_or_default();
+        let custom = self.custom_index(app_id);
+        let name = custom.map(|i| self.custom[i].name.clone()).or_else(|| ctx.state.app_name(app_id).map(String::from)).or_else(|| ctx.local.games.iter().find(|g| g.app_id == app_id).map(|g| g.name.clone())).unwrap_or_default();
         let installed = ctx.local.games.iter().find(|g| g.app_id == app_id).cloned();
         let owned = ctx.state.apps.as_ref().and_then(|a| a.get(&app_id)).cloned();
         let builder = egui::ViewportBuilder::default().with_title(&name).with_inner_size([860.0, 620.0]).with_min_inner_size([700.0, 480.0]);
@@ -187,6 +193,9 @@ impl Library {
                 .show(ui, |ui| {
                     let current = self.props.as_ref().map(|p| p.tab).unwrap_or_default();
                     for &(tab, label) in TABS {
+                        if custom.is_some() && !NON_STEAM_TABS.contains(&tab) {
+                            continue;
+                        }
                         let r = ui.add(egui::Button::selectable(current == tab, w::text_medium(i18n::tr_dyn(label), 14.0, t.text)).min_size(vec2(ui.available_width(), 34.0)));
                         if r.clicked() {
                             if let Some(p) = &mut self.props {
@@ -201,6 +210,7 @@ impl Library {
                     ui.label(w::text_bold(i18n::tr_dyn(TABS.iter().find(|x| x.0 == tab).map(|x| x.1).unwrap_or("")), 24.0, t.text));
                     ui.add_space(10.0);
                     match tab {
+                        PropTab::General if let Some(i) = custom => self.tab_non_steam(ui, t, i),
                         PropTab::General => {
                             self.tab_cloud(ui, t, ctx, app_id, &name, installed.as_ref(), owned.as_ref());
                             self.tab_general(ui, t, ctx, app_id, owned.as_ref());
@@ -214,7 +224,7 @@ impl Library {
                         PropTab::Dlc => self.tab_dlc(ui, t, ctx, app_id, installed.as_ref(), owned.as_ref()),
                         PropTab::Workshop => self.tab_workshop(ui, t, ctx, app_id, installed.as_ref()),
                         PropTab::Privacy => self.tab_privacy(ui, t, app_id),
-                        PropTab::Customization => self.tab_custom(ui, t, app_id),
+                        PropTab::Customization => self.tab_custom(ui, t, app_id, custom.is_some()),
                     }
                 });
             });
@@ -241,6 +251,22 @@ impl Library {
         if close {
             self.props = None;
         }
+    }
+
+    /// A non-Steam game's name and launch options, and the program it starts.
+    fn tab_non_steam(&mut self, ui: &mut Ui, t: &Theme, i: usize) {
+        let (Some(p), Some(g)) = (&mut self.props, self.custom.get_mut(i)) else { return };
+        ui.label(w::text_medium(t!("Display name"), 12.5, t.text_dim));
+        let name = p.name_edit.get_or_insert_with(|| g.name.clone());
+        if ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY).margin(vec2(10.0, 8.0))).with_edit_menu().changed() && !name.trim().is_empty() {
+            g.name = name.trim().to_string();
+        }
+        ui.add_space(6.0);
+        ui.label(w::text_medium(t!("Launch options"), 12.5, t.text_dim));
+        ui.add(egui::TextEdit::singleline(&mut g.args).desired_width(f32::INFINITY).margin(vec2(10.0, 8.0))).with_edit_menu();
+        ui.add_space(6.0);
+        ui.label(w::text_medium(t!("Program"), 12.5, t.text_dim));
+        ui.add(egui::Label::new(w::text(&g.exe, 13.0, t.text_faint).monospace()).wrap());
     }
 
     fn settings_mut(&mut self, app: AppId) -> &mut GameSettings {
@@ -1133,9 +1159,10 @@ impl Library {
         });
     }
 
-    fn tab_custom(&mut self, ui: &mut Ui, t: &Theme, app: AppId) {
+    fn tab_custom(&mut self, ui: &mut Ui, t: &Theme, app: AppId, non_steam: bool) {
+        let capsule_body = if non_steam { t!("Shown in Big Picture. Best at 600 × 900.") } else { t!("Shown in the library grid and collections. Best at 600 × 900.") };
         for (kind, title, body, size) in [
-            ("capsule", t!("Capsule"), t!("Shown in the library grid and collections. Best at 600 × 900."), vec2(100.0, 150.0)),
+            ("capsule", t!("Capsule"), capsule_body, vec2(100.0, 150.0)),
             ("hero", t!("Background"), t!("Shown at the top of the game's page. Best at 3840 × 1240."), vec2(220.0, 71.0)),
             ("logo", t!("Logo"), t!("Shown over the background. Transparent PNG works best."), vec2(220.0, 80.0)),
         ] {
@@ -1143,6 +1170,8 @@ impl Library {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     let url = match kind {
+                        // Steam's servers have no art for it.
+                        _ if non_steam => custom_art(app, kind).unwrap_or_default(),
                         "capsule" => capsule(app),
                         "hero" => hero(app),
                         _ => logo(app),
@@ -1229,6 +1258,14 @@ fn ensure_real_custom_art_dir(app: AppId) -> Result<std::path::PathBuf, String> 
         return Err("custom-art app directory is not a real directory".into());
     }
     Ok(dir)
+}
+
+/// Forget all the art picked for a game.
+pub(super) fn reset_all_custom_art(app: AppId) {
+    for kind in ["capsule", "hero", "logo"] {
+        reset_custom_art(app, kind);
+        invalidate_custom_art(app, kind);
+    }
 }
 
 fn reset_custom_art(app: AppId, kind: &str) {

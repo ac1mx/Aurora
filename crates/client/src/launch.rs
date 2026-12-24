@@ -736,12 +736,12 @@ pub fn spawn_with_steamclient(app: &OwnedApp, install_dir: &Path, args: &LaunchA
 /// Start a non-Steam game the player added (program path, launch options).
 /// A path pasted with quotes ("Copy as path") works too.
 ///
-/// Linux: Windows programs run with Proton (the global choice, else Steam's
-/// default), in a prefix of their own like Steam's shortcuts; anything else
+/// Linux: Windows programs run with Proton (`proton`, the player's choice for
+/// this game, else the global choice, else Steam's default), in a prefix of their own like Steam's shortcuts; anything else
 /// runs directly (made executable first if it isn't). Windows: shortcuts,
 /// batch files and programs that need admin rights start through the shell,
 /// which gives no process to wait for (`None`).
-pub fn spawn_non_steam(exe: &str, args: &str, steam_app_id: Option<u32>) -> Result<Option<Child>, String> {
+pub fn spawn_non_steam(exe: &str, args: &str, steam_app_id: Option<u32>, proton: Option<&str>) -> Result<Option<Child>, String> {
     let exe = PathBuf::from(exe.trim().trim_matches('"'));
     if !exe.exists() {
         return Err(format!("{} doesn't exist", exe.display()));
@@ -750,13 +750,13 @@ pub fn spawn_non_steam(exe: &str, args: &str, steam_app_id: Option<u32>) -> Resu
     let opts = UserOptions::parse(args);
     #[cfg(not(windows))]
     {
-        let mut cmd = linux::non_steam(&exe, &opts.args, steam_app_id)?;
+        let mut cmd = linux::non_steam(&exe, &opts.args, steam_app_id, proton)?;
         cmd.current_dir(&dir);
         return opts.wrap(cmd).spawn().map(Some).map_err(|e| format!("couldn't start {}: {e}", exe.display()));
     }
     #[cfg(windows)]
     {
-        let _ = steam_app_id;
+        let _ = (steam_app_id, proton);
         let ext = exe.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         if ext == "exe" {
             let mut cmd = Command::new(&exe);
@@ -772,6 +772,17 @@ pub fn spawn_non_steam(exe: &str, args: &str, steam_app_id: Option<u32>) -> Resu
             tracing::warn!("launch options: variables and wrappers don't apply to {} (opened through the Windows shell)", exe.display());
         }
         win::shell_open(&exe, &opts.args_line(), &dir).map(|()| None)
+    }
+}
+
+/// Whether a non-Steam game runs with Proton: a Windows program, on Linux.
+pub fn non_steam_uses_proton(exe: &str) -> bool {
+    #[cfg(not(windows))]
+    return linux::is_windows_program(Path::new(exe.trim().trim_matches('"')));
+    #[cfg(windows)]
+    {
+        let _ = exe;
+        false
     }
 }
 
@@ -3008,7 +3019,7 @@ mod linux {
     }
 
     /// A Windows program (by extension, or a PE file's "MZ")?
-    fn is_windows_program(exe: &Path) -> bool {
+    pub fn is_windows_program(exe: &Path) -> bool {
         let ext = exe.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         if matches!(ext.as_str(), "exe" | "bat" | "cmd" | "msi" | "com") {
             return true;
@@ -3033,17 +3044,22 @@ mod linux {
         (fnv_id, aurora_dir)
     }
 
+    /// The Proton for a non-Steam game: the player's choice for it, then their
+    /// global choice in Aurora, then Steam's mapping, then the best installed.
+    pub fn non_steam_tool(root: &Path, id: u32, proton: Option<&str>) -> Option<CompatTool> {
+        let find = |name: &str| compat::compat_tools(root).into_iter().find(|t| t.name.eq_ignore_ascii_case(name));
+        proton.and_then(find).or_else(|| super::proton_override().as_deref().and_then(find)).or_else(|| compat::tool_for(root, id))
+    }
+
     /// The command for a non-Steam game (see `super::spawn_non_steam`).
-    pub fn non_steam(exe: &Path, args: &[String], steam_app_id: Option<u32>) -> Result<Command, String> {
+    pub fn non_steam(exe: &Path, args: &[String], steam_app_id: Option<u32>, proton: Option<&str>) -> Result<Command, String> {
         use std::os::unix::process::CommandExt;
         let mut cmd = if is_windows_program(exe) {
             let root = local::find_steam_root().ok_or("Windows games need a Steam install for Proton")?;
             let aurora_data = directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust").ok_or("no data folder")?.data_dir().to_path_buf();
             let resolved_id = steam_app_id.filter(|&id| id != 0).or_else(|| local::shortcuts::app_id_for_exe(&root, None, exe));
             let (id, data) = resolve_non_steam_compat(exe, &root, &aurora_data, resolved_id);
-            let tool = super::proton_override()
-                .and_then(|name| compat::compat_tools(&root).into_iter().find(|t| t.name.eq_ignore_ascii_case(&name)))
-                .or_else(|| compat::tool_for(&root, id))
+            let tool = non_steam_tool(&root, id, proton)
                 .ok_or("No Proton is installed. Install one in Steam (Library → Tools → Proton).")?;
             std::fs::create_dir_all(&data).map_err(|e| format!("couldn't create the Proton prefix: {e}"))?;
             tracing::info!("launching non-Steam game {} with {}", exe.display(), tool.display);
@@ -4104,6 +4120,36 @@ mod tests {
 
     #[cfg(not(windows))]
     #[test]
+    fn non_steam_game_uses_its_own_proton() {
+        let root = std::env::temp_dir().join(format!("sir-nonsteam-tool-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for name in ["GE-Test-A", "GE-Test-B"] {
+            let dir = root.join("compatibilitytools.d").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("proton"), "").unwrap();
+            std::fs::write(
+                dir.join("compatibilitytool.vdf"),
+                format!("\"compatibilitytools\" {{ \"compat_tools\" {{ \"{name}\" {{ \"install_path\" \".\" \"display_name\" \"{name}\" }} }} }}"),
+            )
+            .unwrap();
+        }
+        let id = 3_000_000_123;
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::write(
+            root.join("config/config.vdf"),
+            format!("\"InstallConfigStore\" {{ \"Software\" {{ \"Valve\" {{ \"Steam\" {{ \"CompatToolMapping\" {{ \"{id}\" {{ \"name\" \"GE-Test-A\" }} }} }} }} }} }}"),
+        )
+        .unwrap();
+        let tool = |choice| linux::non_steam_tool(&root, id, choice).unwrap().name;
+        // No choice: Steam's mapping. A choice wins over it, unless it was uninstalled.
+        assert_eq!(tool(None), "GE-Test-A");
+        assert_eq!(tool(Some("ge-test-b")), "GE-Test-B");
+        assert_eq!(tool(Some("GE-Removed")), "GE-Test-A");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
     fn non_steam_compat_prefers_steam_prefix() {
         let base = std::env::temp_dir().join(format!("sir-nonsteam-compat-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -4166,7 +4212,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
         let opts = format!("AURORA_T=on '{}' %command% -a \"b c\"", wrapper.display());
-        let mut child = spawn_non_steam(&game.to_string_lossy(), &opts, None).unwrap().unwrap();
+        let mut child = spawn_non_steam(&game.to_string_lossy(), &opts, None, None).unwrap().unwrap();
         assert!(child.wait().unwrap().success());
         assert_eq!(std::fs::read_to_string(&out).unwrap().trim(), "on yes -a b c");
         let _ = std::fs::remove_dir_all(dir);

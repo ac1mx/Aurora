@@ -151,6 +151,9 @@ struct CustomGame {
     /// can reuse Steam's existing Proton prefix in `steamapps/compatdata/`.
     #[serde(default)]
     steam_app_id: Option<u32>,
+    /// Aurora's own id for it (see `custom_id`), for its Proton choice and
+    /// custom art. It never changes; 0 until given.
+    id: AppId,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -597,6 +600,7 @@ impl Extension for Library {
     fn page(&mut self, _page: &str, ui: &mut Ui, ctx: &mut Ctx) {
         let t = ctx.theme.clone();
         self.finish_uninstalls(ctx);
+        self.backfill_shortcuts(ctx);
         if !self.uninstalling.is_empty()
             || !ctx.state.moving.is_empty()
             || !ctx.state.backing_up.is_empty()
@@ -761,6 +765,7 @@ impl Extension for Library {
         self.favorites = saved.favorites;
         self.hidden = saved.hidden;
         self.custom = saved.custom;
+        self.give_custom_ids();
         self.collections = saved.collections;
         self.hide_collections = saved.hide_collections;
         self.collapsed_groups = saved.collapsed_groups;
@@ -1152,7 +1157,7 @@ impl Library {
                     item(ui, icons::PACKAGE, t!("Back up game files…"), MenuAct::Backup);
                     item(ui, icons::RESTORE, t!("Restore game backup…"), MenuAct::Restore);
                     #[cfg(not(windows))]
-                    proton_submenu(ui, t, ctx, id);
+                    proton_submenu(ui, t, ctx, id, id);
                     w::menu_separator(ui, t);
                     if w::menu_item_tinted(ui, t, icons::TRASH, t!("Uninstall…"), Some(t.danger)).clicked() {
                         pick.set(Some(MenuAct::Uninstall));
@@ -1191,6 +1196,9 @@ impl Library {
     }
 
     fn apply_menu(&mut self, ctx: &mut Ctx, id: AppId, act: MenuAct) {
+        if let Some(i) = self.custom_index(id) {
+            return self.apply_custom_menu(ctx, i, act);
+        }
         let local = ctx.local.games.iter().find(|g| g.app_id == id).cloned();
         match act {
             MenuAct::Play => {
@@ -2022,6 +2030,9 @@ impl Library {
                     for (i, g) in self.custom.iter().enumerate() {
                         let sel = self.custom_selected == Some(i);
                         let r = ui.add(egui::Button::selectable(sel, w::text_medium(format!("{}   {}", icons::CONTROLLER, g.name), 13.5, t.text_dim)).min_size(vec2(ui.available_width() - 6.0, 32.0)));
+                        if let Some(act) = custom_menu(t, ctx, &r, g) {
+                            self.menu_request = Some((g.id, act));
+                        }
                         if r.clicked() {
                             self.custom_selected = Some(i);
                             self.selected = None;
@@ -2101,6 +2112,7 @@ impl Library {
             }
             ctx.toast(t!("{name} was added to your library", name = g.name));
             self.custom.push(g);
+            self.give_custom_ids();
             self.custom_selected = Some(self.custom.len() - 1);
             self.selected = None;
         } else if close {
@@ -2122,10 +2134,9 @@ impl Library {
             return Vec::new();
         }
         let account = Some((ctx.state.steam_id & 0xFFFF_FFFF) as u32).filter(|a| *a != 0);
-        local::shortcuts::load(root, account).into_iter().map(|s| {
-            let new = !self.custom.iter().any(|c| c.exe.trim().trim_matches('"') == s.exe && c.args.trim() == s.launch_options);
-            (s, new)
-        }).collect()
+        let all = local::shortcuts::load(root, account);
+        let new = new_shortcuts(&self.custom, all.iter());
+        all.into_iter().zip(new).collect()
     }
 
     fn import_shortcuts(&mut self, picks: Vec<local::shortcuts::Shortcut>) {
@@ -2135,8 +2146,10 @@ impl Library {
                 exe: s.exe,
                 args: s.launch_options,
                 steam_app_id: (s.app_id != 0).then_some(s.app_id),
+                id: 0,
             });
         }
+        self.give_custom_ids();
     }
 
     /// Pick which of Steam's non-Steam games to bring in.
@@ -2152,9 +2165,9 @@ impl Library {
             if list.is_empty() {
                 ui.label(w::text(t!("Steam has no non-Steam games for this account."), 13.0, t.text_faint));
             }
+            let is_new = new_shortcuts(&self.custom, list.iter().map(|(s, _)| s));
             egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-                for (s, tick) in list.iter_mut() {
-                    let new = !self.custom.iter().any(|c| c.exe.trim().trim_matches('"') == s.exe && c.args.trim() == s.launch_options);
+                for ((s, tick), new) in list.iter_mut().zip(is_new) {
                     ui.add_enabled_ui(new, |ui| {
                         ui.horizontal(|ui| {
                             let mut on = *tick && new;
@@ -2513,7 +2526,7 @@ impl Library {
         let Some(g) = self.custom.get(i) else { return false };
         // Windows programs run with Proton on Linux; shortcuts and
         // admin-only programs go through the shell on Windows.
-        match client::spawn_non_steam(&g.exe, &g.args, g.steam_app_id) {
+        match client::spawn_non_steam(&g.exe, &g.args, g.steam_app_id, client::app_proton(g.id).as_deref()) {
             Ok(Some(mut child)) => {
                 std::thread::spawn(move || child.wait());
             }
@@ -2531,6 +2544,68 @@ impl Library {
         self.custom.iter().map(|g| g.name.as_str())
     }
 
+    /// The art the player picked for a non-Steam game's tile, if any.
+    pub(crate) fn custom_capsule(&self, i: usize) -> Option<String> {
+        props::custom_art(self.custom.get(i)?.id, "capsule")
+    }
+
+    /// A non-Steam game's place in the list, from Aurora's id for it.
+    fn custom_index(&self, id: AppId) -> Option<usize> {
+        self.custom.iter().position(|g| g.id == id)
+    }
+
+    /// Give every non-Steam game that has none an id of its own.
+    fn give_custom_ids(&mut self) {
+        for i in 0..self.custom.len() {
+            if self.custom[i].id == 0 {
+                let mut id = custom_id(&self.custom[i].exe);
+                // The same program twice (an emulator with two games).
+                while self.custom_index(id).is_some() {
+                    id = id.wrapping_add(1) | CUSTOM_ID_BIT;
+                }
+                self.custom[i].id = id;
+            }
+        }
+    }
+
+    fn apply_custom_menu(&mut self, ctx: &mut Ctx, i: usize, act: MenuAct) {
+        let g = &self.custom[i];
+        match act {
+            MenuAct::Play => {
+                self.launch_custom(ctx, i);
+            }
+            MenuAct::Browse => {
+                if let Some(dir) = std::path::Path::new(g.exe.trim().trim_matches('"')).parent() {
+                    local::open_folder(dir);
+                }
+            }
+            #[cfg(not(windows))]
+            MenuAct::BrowsePrefix => {
+                if let Some(pfx) = client::non_steam_compat_data(&g.exe, g.steam_app_id) {
+                    local::open_folder(&pfx);
+                }
+            }
+            MenuAct::Properties => self.props = Some(props::Props { app: g.id, tab: props::PropTab::General, ..Default::default() }),
+            MenuAct::Uninstall => self.remove_custom(i),
+            _ => {}
+        }
+    }
+
+    /// Take a non-Steam game off the list, with its Proton choice and art.
+    fn remove_custom(&mut self, i: usize) {
+        let g = self.custom.remove(i);
+        client::set_app_proton(g.id, None);
+        props::reset_all_custom_art(g.id);
+        if self.props.as_ref().is_some_and(|p| p.app == g.id) {
+            self.props = None;
+        }
+        self.custom_selected = match self.custom_selected {
+            Some(s) if s == i => None,
+            Some(s) if s > i => Some(s - 1),
+            s => s,
+        };
+    }
+
     fn custom_page(&mut self, i: usize, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         self.backfill_shortcuts(ctx);
         let Some(g) = self.custom.get(i).cloned() else {
@@ -2540,6 +2615,22 @@ impl Library {
         let mut remove = false;
         ui.add_space(28.0);
         w::centered(ui, 900.0, 32.0, |ui| {
+            // Art the player picked in Properties, if any.
+            let logo = props::custom_art(g.id, "logo");
+            if let Some(hero) = props::custom_art(g.id, "hero") {
+                let width = ui.available_width();
+                let (rect, _) = ui.allocate_exact_size(vec2(width, width * 0.323), Sense::hover());
+                w::paint_cover(ui, rect, &hero, t.corner());
+                if let Some(logo) = &logo {
+                    let logo_rect = Rect::from_min_max(pos2(rect.left() + 24.0, rect.top() + rect.height() * 0.4), pos2(rect.left() + 24.0 + width * 0.45, rect.bottom() - 24.0));
+                    w::paint_contain(ui, logo_rect, logo, Align2::LEFT_BOTTOM);
+                }
+                ui.add_space(12.0);
+            } else if let Some(logo) = &logo {
+                let (rect, _) = ui.allocate_exact_size(vec2(320.0, 110.0), Sense::hover());
+                w::paint_contain(ui, rect, logo, Align2::LEFT_BOTTOM);
+                ui.add_space(12.0);
+            }
             w::pill(ui, t!("Non-Steam game"), t.text_dim, t.raised);
             ui.label(w::text_bold(&g.name, 32.0, t.text));
             ui.label(w::text(&g.exe, 13.0, t.text_faint).monospace());
@@ -2562,11 +2653,17 @@ impl Library {
                 if w::button(ui, t, Some(icons::TRASH), t!("Remove from library"), w::Kind::Danger, w::Size::Lg).clicked() {
                     remove = true;
                 }
+                if w::icon_button(ui, t, icons::GEAR, t!("Properties…"), false, 0).clicked() {
+                    self.menu_request = Some((g.id, MenuAct::Properties));
+                }
+                let more = w::icon_button(ui, t, icons::DOTS, t!("Manage"), false, 0);
+                if let Some(act) = egui::Popup::menu(&more).width(240.0).show(|ui| custom_menu_items(ui, t, ctx, &g)).and_then(|r| r.inner) {
+                    self.menu_request = Some((g.id, act));
+                }
             });
         });
         if remove {
-            self.custom.remove(i);
-            self.custom_selected = None;
+            self.remove_custom(i);
         }
     }
 
@@ -2998,7 +3095,7 @@ impl Library {
             self.storage_dialog = Some(super::storage_ui::StorageDialog::Restore(super::storage_ui::RestoreDialog::new(ctx)));
         }
         #[cfg(not(windows))]
-        proton_submenu(ui, t, ctx, id);
+        proton_submenu(ui, t, ctx, id, id);
         self.launch_route_submenu(ui, t, id);
         if item(ui, icons::INFO, t!("Get help with this game"), t.text) {
             ctx.navigate("support", Some(format!("game:{id}")));
@@ -4139,6 +4236,63 @@ fn home_button(ui: &mut Ui, t: &Theme, selected: bool, width: f32) -> egui::Resp
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// Set in every non-Steam game's id, like in Steam's own shortcut ids, so it
+/// never meets a real app's.
+const CUSTOM_ID_BIT: AppId = 0x8000_0000;
+
+/// The id a non-Steam game starts from: a hash (FNV-1a) of its program.
+fn custom_id(exe: &str) -> AppId {
+    exe.bytes().fold(0x811c_9dc5, |h: u32, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193)) | CUSTOM_ID_BIT
+}
+
+/// For each of Steam's shortcuts, whether it's missing from Aurora's list. A
+/// game whose launch options were changed in Aurora is still the same one.
+fn new_shortcuts<'a>(custom: &[CustomGame], all: impl Iterator<Item = &'a local::shortcuts::Shortcut> + Clone) -> Vec<bool> {
+    let same = |c: &CustomGame, s: &local::shortcuts::Shortcut| c.exe.trim().trim_matches('"') == s.exe && c.args.trim() == s.launch_options;
+    // By id only when nothing matches exactly: games added by hand share the
+    // id of the first shortcut with their program.
+    let changed: Vec<u32> = custom.iter().filter(|c| !all.clone().any(|s| same(c, s))).filter_map(|c| c.steam_app_id).collect();
+    all.map(|s| !custom.iter().any(|c| same(c, s)) && (s.app_id == 0 || !changed.contains(&s.app_id))).collect()
+}
+
+/// Right-click menu for a non-Steam game: what was picked, if anything.
+fn custom_menu(t: &Theme, ctx: &Ctx, resp: &egui::Response, g: &CustomGame) -> Option<MenuAct> {
+    let mut pick = None;
+    resp.context_menu(|ui| pick = custom_menu_items(ui, t, ctx, g));
+    pick
+}
+
+fn custom_menu_items(ui: &mut Ui, t: &Theme, ctx: &Ctx, g: &CustomGame) -> Option<MenuAct> {
+    ui.set_min_width(200.0);
+    w::menu_spacing(ui);
+    let mut pick = None;
+    let mut item = |ui: &mut Ui, icon: &str, label: &str, act: MenuAct| {
+        if w::menu_item(ui, t, icon, label).clicked() {
+            pick = Some(act);
+            ui.close();
+        }
+    };
+    item(ui, icons::PLAY, t!("Play"), MenuAct::Play);
+    w::menu_separator(ui, t);
+    item(ui, icons::FOLDER, t!("Browse local files"), MenuAct::Browse);
+    #[cfg(not(windows))]
+    if client::non_steam_uses_proton(&g.exe) {
+        if client::non_steam_compat_data(&g.exe, g.steam_app_id).is_some() {
+            item(ui, icons::FOLDER, t!("Browse Proton prefix"), MenuAct::BrowsePrefix);
+        }
+        proton_submenu(ui, t, ctx, g.id, g.steam_app_id.unwrap_or(g.id));
+    }
+    #[cfg(windows)]
+    let _ = (ctx, g);
+    item(ui, icons::SLIDERS, t!("Properties…"), MenuAct::Properties);
+    w::menu_separator(ui, t);
+    if w::menu_item_tinted(ui, t, icons::TRASH, t!("Remove from library"), Some(t.danger)).clicked() {
+        pick = Some(MenuAct::Uninstall);
+        ui.close();
+    }
+    pick
+}
+
 /// App types the library shows by default. Unknown types count as games.
 fn is_game_kind(kind: &str) -> bool {
     matches!(kind, "game" | "demo" | "")
@@ -4147,9 +4301,10 @@ fn is_game_kind(kind: &str) -> bool {
 /// Linux: "Compatibility" in a game's Manage menu, like Steam's Properties >
 /// Compatibility: run it with Steam's/the global choice, or force one of the
 /// installed Proton builds for this game only. Games with a Linux build also
-/// get "Native", the default for them.
+/// get "Native", the default for them. `steam_id` is the id Steam knows it by,
+/// for the name of the default.
 #[cfg(not(windows))]
-fn proton_submenu(ui: &mut Ui, t: &Theme, ctx: &Ctx, id: AppId) {
+fn proton_submenu(ui: &mut Ui, t: &Theme, ctx: &Ctx, id: AppId, steam_id: AppId) {
     let builds = client::proton_builds();
     // (runs natively without a choice, the Windows build is installed too)
     let native = ctx
@@ -4172,7 +4327,7 @@ fn proton_submenu(ui: &mut Ui, t: &Theme, ctx: &Ctx, id: AppId) {
         ui.add_space(2.0);
         let current = client::app_proton(id);
         let check = |on: bool| if on { icons::CHECK } else { "" };
-        let default = match client::default_proton(id) {
+        let default = match client::default_proton(steam_id) {
             Some(d) => t!("Default ({tool})", tool = d),
             None => t!("Default").to_string(),
         };
@@ -5234,6 +5389,9 @@ impl crate::theme_renderer::LibraryHost for Library {
                     for (i, g) in self.custom.iter().enumerate() {
                         let sel = self.custom_selected == Some(i);
                         let r = ui.add(egui::Button::selectable(sel, w::text(format!("{}  {}", icons::CONTROLLER, g.name), fs, t.text)).min_size(vec2(ui.available_width() - 4.0, row_h)));
+                        if let Some(act) = custom_menu(t, ctx, &r, g) {
+                            self.menu_request = Some((g.id, act));
+                        }
                         if r.clicked() {
                             self.custom_selected = Some(i);
                             self.selected = None;
@@ -6066,6 +6224,37 @@ mod themed_library_tests {
         restored.load(&json);
         assert_eq!(restored.sidebar_grouping, Some(themes::LibraryGrouping::None));
         assert_eq!(restored.effective_sidebar_grouping(themes::LibraryGrouping::LastPlayed), themes::LibraryGrouping::None);
+    }
+
+    #[test]
+    fn non_steam_games_get_ids_that_stay() {
+        let mut lib = Library::default();
+        // Saved before ids existed; the same program twice.
+        lib.load(r#"{"custom":[{"name":"A","exe":"/g/emu","args":"a"},{"name":"B","exe":"/g/emu","args":"b"},{"name":"C","exe":"/g/c.exe"}]}"#);
+        let ids: Vec<AppId> = lib.custom.iter().map(|g| g.id).collect();
+        assert!(ids.iter().all(|id| id & CUSTOM_ID_BIT != 0));
+        assert_eq!(ids.iter().collect::<BTreeSet<_>>().len(), 3);
+
+        let mut again = Library::default();
+        again.load(&lib.save().unwrap());
+        assert_eq!(again.custom.iter().map(|g| g.id).collect::<Vec<_>>(), ids);
+
+        // Removing one keeps the others' ids.
+        again.custom.remove(0);
+        again.give_custom_ids();
+        assert_eq!(again.custom_index(ids[2]), Some(1));
+        assert_eq!(again.custom_index(ids[0]), None);
+    }
+
+    #[test]
+    fn changed_launch_options_do_not_make_a_shortcut_new_again() {
+        let s = |args: &str, app_id| local::shortcuts::Shortcut { exe: "/g/emu".into(), launch_options: args.into(), app_id, ..Default::default() };
+        let c = |args: &str, id| CustomGame { exe: "/g/emu".into(), args: args.into(), steam_app_id: Some(id), ..Default::default() };
+        let all = [s("one", 11), s("two", 12)];
+        assert_eq!(new_shortcuts(&[c("one", 11)], all.iter()), [false, true]);
+        assert_eq!(new_shortcuts(&[c("one -edited", 11)], all.iter()), [false, true]);
+        // Added by hand, so it has the first shortcut's id: that one is still new.
+        assert_eq!(new_shortcuts(&[c("two", 11)], all.iter()), [true, false]);
     }
 
     #[test]

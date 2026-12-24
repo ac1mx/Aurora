@@ -560,6 +560,7 @@
 "Don't show this game as “now playing” in your status while you play." = "Ne pas afficher ce jeu comme « en cours » dans votre statut pendant que vous y jouez."
 "Capsule" = "Jaquette"
 "Shown in the library grid and collections. Best at 600 × 900." = "Affichée dans la grille de la bibliothèque et les collections. Idéalement en 600 × 900."
+"Shown in Big Picture. Best at 600 × 900." = "Affichée dans Big Picture. Idéalement en 600 × 900."
 "Background" = "Arrière-plan"
 "Shown at the top of the game's page. Best at 3840 × 1240." = "Affiché en haut de la page du jeu. Idéalement en 3840 × 1240."
 "Logo" = "Logo"
