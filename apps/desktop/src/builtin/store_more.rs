@@ -9,7 +9,7 @@ use egui::{Align, Align2, Color32, Layout, Pos2, Rect, Sense, Stroke, Ui, pos2, 
 use extensions::Ctx;
 use i18n::t;
 use model::{AppId, SteamId};
-use store::query::{QueryItem, Sort};
+use store::query::{Filters, QueryItem, Sort};
 use ui::{Theme, icons, widgets as w};
 
 /// Popular tags offered as quick filters (Steam tag ids).
@@ -94,7 +94,84 @@ fn snapshot<T: Clone>(slot: &Shared<T>) -> Option<Result<T, String>> {
     }
 }
 
+/// Previous/Next under a page of 48 results. Returns the page to show.
+fn pager(ui: &mut Ui, t: &Theme, page: u32, total: u64) -> u32 {
+    let pages = total.div_ceil(48).max(1) as u32;
+    let mut to = page;
+    ui.horizontal(|ui| {
+        ui.add_enabled_ui(page > 0, |ui| {
+            if w::button(ui, t, Some(icons::BACK), t!("Previous"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                to -= 1;
+            }
+        });
+        ui.label(w::text(t!("Page {page} of {pages}", page = page + 1, pages = pages), 13.0, t.text_dim));
+        ui.add_enabled_ui(page + 1 < pages, |ui| {
+            if w::button(ui, t, Some(icons::CARET_RIGHT), t!("Next"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                to += 1;
+            }
+        });
+    });
+    to
+}
+
+/// The title and full-list query behind a front-page section.
+fn section_query(id: &str) -> Option<(&'static str, Filters)> {
+    let (title, sort) = match id {
+        "specials" => ("Specials", Sort::TopSellers),
+        "top_sellers" => ("Top Sellers", Sort::TopSellers),
+        "new_releases" => ("New Releases", Sort::NewAndTrending),
+        "coming_soon" => ("Coming Soon", Sort::Popular),
+        _ => return None,
+    };
+    Some((title, Filters { sort, only_discounted: id == "specials", coming_soon: id == "coming_soon", ..Default::default() }))
+}
+
 impl Store {
+    /// "See all" of a store shelf. Steam's own sections list every match in
+    /// pages (the front page only gets a short preview); personal shelves are
+    /// already complete.
+    pub(super) fn section(&mut self, ui: &mut Ui, t: &Theme, state: &client::State, id: &str) {
+        let Some((title, mut f)) = section_query(id) else {
+            let Some(personal) = self.personal_sections() else {
+                w::loading(ui, t, t!("Loading…"));
+                return;
+            };
+            let Some(s) = personal.iter().find(|s| s.id == id) else { return };
+            let items: Vec<_> = s.items.iter().filter(|i| self.safe(i.app_id) == Some(true)).collect();
+            w::page_title(ui, t, &s.title, Some(&t!("{n} games", n = items.len())));
+            self.grid(ui, t, state, &items);
+            return;
+        };
+        f.hidden_descriptors = self.hidden.iter().copied().filter(|d| !store::browse::is_pseudo_descriptor(*d)).collect();
+        let page = self.section_page.get(id).copied().unwrap_or(0);
+        if self.query.as_ref().is_none_or(|(key, p, _)| *key != f || *p != page) {
+            let (api, ff) = (self.api.clone(), f.clone());
+            let slot = self.fetch(async move { api.query(&ff, page * 48, 48).await.map(std::sync::Arc::new) });
+            self.query = Some((f, page, slot));
+        }
+        let Some((_, _, slot)) = &self.query else { return };
+        let title = i18n::tr_dyn(title);
+        match snapshot(slot) {
+            None => {
+                w::page_title(ui, t, &title, None);
+                w::loading(ui, t, t!("Loading…"));
+            }
+            Some(Err(e)) => {
+                w::page_title(ui, t, &title, None);
+                w::empty(ui, t, icons::WARNING, t!("The store didn't load"), &e);
+            }
+            Some(Ok(result)) => {
+                let (items, total) = result.as_ref();
+                w::page_title(ui, t, &title, Some(&t!("{n} games", n = super::thousands(*total))));
+                // Steam already left out the hidden kinds of content.
+                let items: Vec<_> = items.iter().filter(|i| self.safe(i.app_id) == Some(true)).cloned().map(super::query_card).collect();
+                self.grid(ui, t, state, &items.iter().collect::<Vec<_>>());
+                let to = pager(ui, t, page, *total);
+                self.section_page.insert(id.to_string(), to);
+            }
+        }
+    }
+
     // ---------- browse ----------
 
     pub(super) fn browse_page(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
@@ -131,21 +208,8 @@ impl Store {
                             }
                             ui.add_space(6.0);
                         }
-                        let pages = total.div_ceil(48).max(1) as u32;
                         ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            ui.add_enabled_ui(self.browse_page > 0, |ui| {
-                                if w::button(ui, t, Some(icons::BACK), t!("Previous"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                                    self.browse_page -= 1;
-                                }
-                            });
-                            ui.label(w::text(t!("Page {page} of {pages}", page = self.browse_page + 1, pages = pages), 13.0, t.text_dim));
-                            ui.add_enabled_ui(self.browse_page + 1 < pages, |ui| {
-                                if w::button(ui, t, Some(icons::CARET_RIGHT), t!("Next"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                                    self.browse_page += 1;
-                                }
-                            });
-                        });
+                        self.browse_page = pager(ui, t, self.browse_page, *total);
                     }
                 }
             });
@@ -1281,7 +1345,17 @@ fn discount_ends_at(ends: u64, now: u64) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{WishView, browse_filter_count, discount_ends_at, wishlist_filter_count};
+    use super::{Sort, WishView, browse_filter_count, discount_ends_at, section_query, wishlist_filter_count};
+
+    #[test]
+    fn front_sections_have_a_full_list() {
+        let f = |id| section_query(id).unwrap().1;
+        assert_eq!(f("top_sellers").sort, Sort::TopSellers);
+        assert!(f("specials").only_discounted && !f("specials").coming_soon);
+        assert!(!f("new_releases").only_discounted && !f("new_releases").coming_soon);
+        assert!(f("coming_soon").coming_soon);
+        assert!(section_query("you-friends").is_none());
+    }
 
     #[test]
     fn counts_browse_and_wishlist_filters_accurately() {

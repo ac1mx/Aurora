@@ -122,6 +122,21 @@ pub struct QueryItem {
     pub discount_ends: u64,
 }
 
+/// The query's price filter. Steam ignores fields it doesn't know.
+fn price_filters(f: &Filters) -> serde_json::Map<String, serde_json::Value> {
+    let mut price = serde_json::Map::new();
+    if let Some(max) = f.max_price {
+        price.insert("max_price_cents".into(), max.into());
+    }
+    if f.only_discounted {
+        price.insert("min_discount_percent".into(), 1.into());
+    }
+    if f.only_free {
+        price.insert("only_free_items".into(), true.into());
+    }
+    price
+}
+
 impl StoreClient {
     /// One page of results and the total number of matches.
     pub async fn query(&self, f: &Filters, start: u32, count: u32) -> Result<(Vec<QueryItem>, u64)> {
@@ -143,16 +158,7 @@ impl StoreClient {
         if !f.exclude_tags.is_empty() {
             filters["tagids_exclude"] = serde_json::json!(f.exclude_tags);
         }
-        let mut price = serde_json::Map::new();
-        if let Some(max) = f.max_price {
-            price.insert("max_price_cents".into(), max.into());
-        }
-        if f.only_discounted {
-            price.insert("only_discounted".into(), true.into());
-        }
-        if f.only_free {
-            price.insert("only_free_items".into(), true.into());
-        }
+        let price = price_filters(f);
         if !price.is_empty() {
             filters["price_filters"] = price.into();
         }
@@ -279,7 +285,7 @@ impl From<RawItem> for QueryItem {
         let parse = |s: &Option<String>| s.as_deref().and_then(|v| v.parse::<u64>().ok());
         let (final_, initial, discount) = match &bpo {
             Some(b) => (parse(&b.final_price_in_cents), parse(&b.original_price_in_cents), b.discount_pct.unwrap_or(0)),
-            None => (Some(0), None, 0),
+            None => (i.is_free.unwrap_or(false).then_some(0), None, 0),
         };
         let reviews = i.reviews.and_then(|r| r.summary_filtered);
         QueryItem {
@@ -472,6 +478,21 @@ struct RawPlatforms {
 #[cfg(test)]
 mod package_tests {
     use super::*;
+
+    #[test]
+    fn only_free_items_are_free() {
+        // Trimmed from a real IStoreBrowseService/GetItems answer (country KZ).
+        let json = r#"{"response":{"store_items":[{"appid":4165890,"type":10,"name":"Steam Frame"},{"appid":570,"type":0,"name":"Dota 2","is_free":true}]}}"#;
+        let r: GetItems = serde_json::from_str(json).unwrap();
+        let labels: Vec<String> = r.response.store_items.into_iter().map(|i| QueryItem::from(i).price.label()).collect();
+        assert_eq!(labels, ["", "Free"]);
+    }
+
+    #[test]
+    fn discounted_only_uses_steams_field() {
+        let f = Filters { only_discounted: true, ..Default::default() };
+        assert_eq!(serde_json::Value::from(price_filters(&f)), serde_json::json!({ "min_discount_percent": 1 }));
+    }
 
     #[test]
     fn keeps_steams_price_text() {

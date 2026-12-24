@@ -38,7 +38,7 @@ const DETAILS_FOR: std::time::Duration = std::time::Duration::from_secs(6 * 60 *
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Price {
-    /// Minor units (cents). `None` = free or unknown.
+    /// Minor units (cents). `Some(0)` = free, `None` = unknown or not for sale.
     pub initial: Option<u64>,
     pub final_: Option<u64>,
     pub discount: u8,
@@ -55,9 +55,11 @@ impl Price {
     pub fn format(cents: u64, currency: &str) -> String {
         model::format_price(cents as i64, currency)
     }
+    /// Empty when there is no price to show.
     pub fn label(&self) -> String {
         match self.final_ {
-            Some(0) | None => "Free".into(),
+            None => String::new(),
+            Some(0) => "Free".into(),
             Some(c) => self.formatted.clone().unwrap_or_else(|| Self::format(c, &self.currency)),
         }
     }
@@ -213,7 +215,29 @@ impl StoreClient {
                 sections.push(Section { id: key.into(), title: cat.name, items });
             }
         }
+        self.check_free(spotlight.iter_mut().chain(sections.iter_mut().flat_map(|s| s.items.iter_mut())).collect()).await;
         Ok((spotlight, sections))
+    }
+
+    /// The front page and search answers give no price both for free games and
+    /// for things that aren't sold here (hardware in some countries, games not
+    /// out yet). Ask Steam which is which, so only free ones say "Free".
+    async fn check_free(&self, items: Vec<&mut Item>) {
+        let mut items: Vec<&mut Item> = items.into_iter().filter(|i| i.price.final_.unwrap_or(0) == 0).collect();
+        if items.is_empty() {
+            return;
+        }
+        let mut ids: Vec<AppId> = items.iter().map(|i| i.app_id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let known: HashMap<AppId, Price> = match self.items(&ids).await {
+            Ok(v) => v.into_iter().map(|q| (q.app_id, q.price)).collect(),
+            // Unknown: show no price rather than a wrong "Free".
+            Err(_) => HashMap::new(),
+        };
+        for i in &mut items {
+            i.price = known.get(&i.app_id).cloned().unwrap_or_default();
+        }
     }
 
     /// Everything by one developer or publisher (`kind` is "developer" or
@@ -274,7 +298,7 @@ impl StoreClient {
             .error_for_status()?
             .json()
             .await?;
-        Ok(resp
+        let mut items: Vec<Item> = resp
             .items
             .into_iter()
             .filter(|i| i.kind == "app")
@@ -295,7 +319,9 @@ impl StoreClient {
                     })
                     .unwrap_or_default(),
             })
-            .collect())
+            .collect();
+        self.check_free(items.iter_mut().collect()).await;
+        Ok(items)
     }
 
     pub async fn details(&self, id: AppId) -> Result<Details> {
@@ -609,6 +635,7 @@ mod tests {
         let coded = Price { initial: Some(42990), final_: Some(17196), discount: 60, currency: "PLN".into(), ..Default::default() };
         assert_eq!((coded.label().as_str(), coded.original_label().as_deref()), ("171,96zł", Some("429,90zł")));
         assert_eq!(Price { final_: Some(0), ..Default::default() }.label(), "Free");
+        assert_eq!(Price::default().label(), "");
     }
 
     #[test]

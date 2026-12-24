@@ -121,6 +121,8 @@ pub struct Store {
     hero: usize,
     hero_changed: f64,
     shelf_page: HashMap<String, usize>,
+    /// The page shown in each full section list (Top Sellers, Specials…).
+    section_page: HashMap<String, u32>,
     shot: usize,
     /// The strip item last scrolled into view, so a new pick gets centered once.
     shot_centered: Option<usize>,
@@ -236,6 +238,7 @@ impl Store {
             hero: 0,
             hero_changed: 0.0,
             shelf_page: HashMap::new(),
+            section_page: HashMap::new(),
             shot: 0,
             shot_centered: None,
             trailer: None,
@@ -515,6 +518,10 @@ impl Store {
         // so Back returns to the previous store page.
         if !self.in_nav && view != self.view {
             self.nav_out = Some(view_arg(&view));
+            // Back keeps the page you were on; opening a section starts at the top.
+            if let View::Section(id) = &view {
+                self.section_page.remove(id);
+            }
         }
         self.view = view;
     }
@@ -1440,17 +1447,6 @@ impl Store {
         if see_all {
             self.open(View::Section(s.id.clone()));
         }
-    }
-
-    fn section(&mut self, ui: &mut Ui, t: &Theme, state: &client::State, id: &str) {
-        let Some(Ok(front)) = self.front_data() else {
-            w::loading(ui, t, t!("Loading…"));
-            return;
-        };
-        let Some(s) = front.1.iter().find(|s| s.id == id) else { return };
-        let items: Vec<_> = s.items.iter().filter(|i| self.safe(i.app_id) == Some(true)).collect();
-        w::page_title(ui, t, &i18n::tr_dyn(&s.title), Some(&t!("{n} games", n = items.len())));
-        self.grid(ui, t, state, &items);
     }
 
     fn grid(&mut self, ui: &mut Ui, t: &Theme, state: &client::State, items: &[&Item]) {
