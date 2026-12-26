@@ -443,8 +443,11 @@
 "just now" = "только что"
 "{n} min ago" = "{n} мин назад"
 "{n} hr ago" = "{n} ч назад"
+"1 day ago" = "1 дн. назад"
 "{n} days ago" = "{n} дн. назад"
+"1 month ago" = "1 мес. назад"
 "{n} months ago" = "{n} мес. назад"
+"1 year ago" = "1 г. назад"
 "{n} years ago" = "{n} г. назад"
 
 # --- Store preferences / mature content ---

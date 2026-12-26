@@ -40,13 +40,19 @@ pub fn ago(unix: u64) -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let s = now.saturating_sub(unix);
+    elapsed_label(now.saturating_sub(unix))
+}
+
+fn elapsed_label(s: u64) -> String {
     match s {
         0..60 => t!("just now").to_string(),
         60..3600 => t!("{n} min ago", n = s / 60),
         3600..86400 => t!("{n} hr ago", n = s / 3600),
-        86400..2_592_000 => t!("{n} days ago", n = s / 86400),
-        2_592_000..31_536_000 => t!("{n} months ago", n = s / 2_592_000),
+        86400..172_800 => t!("1 day ago").to_string(),
+        172_800..2_592_000 => t!("{n} days ago", n = s / 86400),
+        2_592_000..5_184_000 => t!("1 month ago").to_string(),
+        5_184_000..31_536_000 => t!("{n} months ago", n = s / 2_592_000),
+        31_536_000..63_072_000 => t!("1 year ago").to_string(),
         _ => t!("{n} years ago", n = s / 31_536_000),
     }
 }
@@ -89,6 +95,19 @@ pub fn date(unix: u64) -> String {
 
 #[cfg(test)]
 mod calendar_tests {
+    #[test]
+    fn relative_units_stay_singular_until_the_second_unit() {
+        for (unit, singular, plural) in [
+            (86_400, "1 day ago", "2 days ago"),
+            (2_592_000, "1 month ago", "2 months ago"),
+            (31_536_000, "1 year ago", "2 years ago"),
+        ] {
+            assert_eq!(super::elapsed_label(unit), singular);
+            assert_eq!(super::elapsed_label(2 * unit - 1), singular);
+            assert_eq!(super::elapsed_label(2 * unit), plural);
+        }
+    }
+
     #[test]
     fn calendar_handles_epoch_leap_day_and_year_boundary() {
         assert_eq!(super::calendar_date(0), (1970, 1, 1));
