@@ -341,7 +341,7 @@ mod tests {
         let root_pos = egui::pos2(12.0, 34.0);
         let child_pos = egui::pos2(240.0, 180.0);
 
-        let root_out = ctx.run_ui(
+        let mut root_out = ctx.run_ui(
             egui::RawInput {
                 viewport_id: ViewportId::ROOT,
                 events: vec![egui::Event::PointerMoved(root_pos)],
@@ -349,11 +349,15 @@ mod tests {
             },
             |_| {},
         );
-        let _ = root_out.textures_delta;
+        root_out.textures_delta.clear();
 
-        let child_out = ctx.run_ui(
+        let mut child_out = ctx.run_ui(
             egui::RawInput {
                 viewport_id: child_id,
+                viewports: [
+                    (ViewportId::ROOT, egui::ViewportInfo::default()),
+                    (child_id, egui::ViewportInfo { parent: Some(ViewportId::ROOT), ..Default::default() }),
+                ].into_iter().collect(),
                 events: vec![
                     egui::Event::PointerMoved(child_pos),
                     egui::Event::PointerButton {
@@ -367,7 +371,7 @@ mod tests {
             },
             |_| {},
         );
-        let _ = child_out.textures_delta;
+        child_out.textures_delta.clear();
 
         assert!(stuck_pointer_release_events(&ctx, ViewportId::ROOT).is_empty());
         assert_eq!(
