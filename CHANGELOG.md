@@ -1,5 +1,26 @@
 # Changelog
 
+## [1.0.0-rc15](https://github.com/ac1mx/Aurora/compare/v1.0.0-rc14...v1.0.0-rc15) (2026-12-26)
+
+### Library and launching
+
+* Sort the Library by recent activity, including the date a game joined your account. Aurora retries failed library requests and avoids treating a temporary download failure as a missing game.
+* Choose an installed launch entry in Properties, including alternate renderers and safe modes. Desktop shortcuts now use the game's saved launch options and controller settings.
+* Edit a non-Steam game's name, arguments and artwork, and start it from Big Picture. On Linux you can also choose a compatibility tool.
+* Automatic Steam Input now respects Xbox opt-in. Windows launchers that check Aurora's process can recover from a denied query.
+
+### Downloads, friends and windows
+
+* Choose how often Aurora checks for game updates while signed in, turn checks off, or queue all available updates from Downloads.
+* Choose your startup status or keep the last one. Friends refresh after a reconnect, and closing a game clears stale playing status when another session is active.
+* Use the system title bar and borders. Supported Windows systems also offer optional Mica, Mica Alt and Acrylic backdrops. Detached windows stay opaque.
+* Switching away from Aurora during a mouse press no longer activates the button.
+
+### Store
+
+* See prices in your account's currency, filter by price, and page through Top Sellers, Specials, New Releases and Coming Soon.
+* Turning on the AI disclosure filter now applies to ratings that were still loading.
+
 ## [1.0.0-rc14](https://github.com/ac1mx/Aurora/compare/v1.0.0-rc13...v1.0.0-rc14) (2026-12-26)
 
 ### Desktop fixes
