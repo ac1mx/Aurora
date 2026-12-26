@@ -407,7 +407,8 @@ mod tests {
             let vp = raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
             vp.inner_rect = Some(Rect::from_min_size(pos2(36.0, 0.0), vec2(900.0, 600.0)));
             vp.outer_rect = Some(Rect::from_min_size(pos2(31.0, top), vec2(910.0, 634.0)));
-            let result = ctx.run_ui(raw, |ui| set_system_frame(ui.ctx(), true));
+            let mut result = ctx.run_ui(raw, |ui| set_system_frame(ui.ctx(), true));
+            result.textures_delta.clear();
             result.viewport_output[&egui::ViewportId::ROOT].commands.iter().any(|cmd| {
                 matches!(cmd, ViewportCommand::OuterPosition(pos) if *pos == pos2(31.0, 0.0))
             })
