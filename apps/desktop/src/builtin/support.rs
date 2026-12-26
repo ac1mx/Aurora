@@ -55,7 +55,17 @@ impl Extension for Support {
                     return;
                 }
                 let side = 380.0;
-                let main = ui.available_width() - side - 20.0;
+                // At startup we may still be in the small sign-in viewport.
+                let main = ui.available_width() - side - 20.0 - ui.spacing().item_spacing.x * 2.0;
+                if main < 360.0 {
+                    match self.game {
+                        Some(app) => self.game_help(ui, &t, ctx, app),
+                        None => self.topics(ui, &t, ctx),
+                    }
+                    ui.add_space(20.0);
+                    self.tickets(ui, &t, ctx);
+                    return;
+                }
                 ui.horizontal_top(|ui| {
                     ui.allocate_ui_with_layout(vec2(main, 0.0), Layout::top_down(Align::Min), |ui| {
                         ui.set_width(main);

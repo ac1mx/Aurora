@@ -8,14 +8,16 @@ use client::{ChatAttachment, ChatRecipient, Client, Command, Event, State};
 use egui::{Align, Align2, CornerRadius, Key, Layout, Margin, Rect, Sense, Stroke, Ui, pos2, vec2};
 use extensions::{Action, Ctx, Extension, Manifest, PageSpec};
 use model::{GroupChatId, PersonaState, SteamId, art};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+
+pub type DirectDrafts = HashMap<(SteamId, SteamId), String>;
 use ui::{Theme, icons, widgets as w};
 
 #[derive(Default)]
 pub struct Community {
     selected: Option<ChatTarget>,
     filter: String,
-    input: String,
+    input: DirectDrafts,
     loaded: HashSet<SteamId>,
     group_ui: GroupUiState,
     /// Friends page: which section, its search, the "add a friend" box.
@@ -320,7 +322,9 @@ pub(super) fn chat_attachment_menu(ui: &mut Ui, t: &Theme, client: &impl Sender,
 
 /// Message list plus composer. Used by Community, the Friends window and
 /// the overlay. Returns a game invite the user chose to join.
-pub fn chat_body(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sender, friend: SteamId, input: &mut String, height: f32, in_overlay: bool) -> Option<Action> {
+pub fn chat_body(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sender, friend: SteamId, drafts: &mut DirectDrafts, height: f32, in_overlay: bool) -> Option<Action> {
+    let key = (state.steam_id, friend);
+    let input = drafts.entry(key).or_default();
     let empty = Vec::new();
     let msgs = state.chats.get(&friend).unwrap_or(&empty);
     let mut join = None;
@@ -378,6 +382,7 @@ pub fn chat_body(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sender, fr
                 let before = input.len();
                 let r = ui.add(
                     egui::TextEdit::singleline(input)
+                        .id(ui.make_persistent_id(("direct-draft", key)))
                         .hint_text(w::text(t!("Message {name}", name = state.persona(friend).name), 14.0, t.text_faint))
                         .font(w::font(14.5))
                         .frame(egui::Frame::NONE)
@@ -1034,6 +1039,20 @@ mod tests {
     }
 
     #[test]
+    fn direct_composer_keeps_account_and_recipient_drafts_separate() {
+        let ctx = egui::Context::default();
+        let mut state = State::default();
+        let mut drafts = DirectDrafts::from([((1, 2), "private".into())]);
+        for (me, friend, expected) in [(1, 3, ""), (4, 2, ""), (1, 2, "private")] {
+            state.steam_id = me;
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                chat_body(ui, &Theme::default(), &state, &NoSend, friend, &mut drafts, 480.0, false);
+            });
+            assert_eq!(drafts[&(me, friend)], expected);
+        }
+    }
+
+    #[test]
     fn chat_follow_up_messages_share_the_first_messages_left_edge() {
         let ctx = egui::Context::default();
         let t = Theme::default();
@@ -1065,7 +1084,7 @@ mod tests {
         let mut state = State::default();
         let friend: SteamId = 76561197960287930;
         state.chats.insert(friend, (0..30).map(|i| model::ChatMessage { friend, from: friend, text: format!("message {i}"), time: 1_700_000_000 + i * 600, invite: (i % 7 == 0).then(|| model::GameInvite { app_id: 477160, connect: "+connect_lobby 1".into() }), group_invite: None, media: Vec::new() }).collect());
-        let mut input = String::new();
+        let mut input = DirectDrafts::new();
         let mut heights = Vec::new();
         for frame in 0..40 {
             let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0))), time: Some(frame as f64 / 60.0), ..Default::default() };

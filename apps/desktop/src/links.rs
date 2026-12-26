@@ -639,7 +639,13 @@ pub fn desktop_shortcut(app_id: u32, name: &str, icon: Option<PathBuf>) -> Resul
 fn create_shortcut_in(desktop: &Path, app_id: u32, name: &str, icon: Option<PathBuf>) -> Result<PathBuf, String> {
     let stem = shortcut_stem(app_id, name);
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let path = desktop.join(format!("{stem}.lnk"));
+    let mut path = desktop.join(format!("{stem}.lnk"));
+    if path.try_exists().map_err(|e| e.to_string())? && !aurora_shortcut_runs(&path, app_id) {
+        path = desktop.join(format!("{stem} ({app_id}).lnk"));
+        if path.try_exists().map_err(|e| e.to_string())? && !aurora_shortcut_runs(&path, app_id) {
+            return Err(format!("Shortcut already exists: {}", path.display()));
+        }
+    }
     let link = game_link(app_id);
     let new = crate::shell_link::NewLink { target: &exe, arguments: &link, description: name, icon: icon.as_deref().unwrap_or(exe.as_path()) };
     crate::shell_link::create(&path, &new)?;
@@ -654,7 +660,8 @@ fn create_shortcut_in(desktop: &Path, app_id: u32, name: &str, icon: Option<Path
 
 #[cfg(not(windows))]
 fn create_shortcut_in(desktop: &Path, app_id: u32, name: &str, icon: Option<PathBuf>) -> Result<PathBuf, String> {
-    let path = desktop.join(format!("{}.url", shortcut_stem(app_id, name)));
+    use std::io::{ErrorKind, Write};
+    let stem = shortcut_stem(app_id, name);
     let mut text = format!("[InternetShortcut]\r\nURL={}\r\n", game_link(app_id));
     if let Some(icon) = icon {
         let icon_str = icon.display().to_string();
@@ -662,8 +669,23 @@ fn create_shortcut_in(desktop: &Path, app_id: u32, name: &str, icon: Option<Path
             text.push_str(&format!("IconFile={icon_str}\r\nIconIndex=0\r\n"));
         }
     }
-    std::fs::write(&path, text).map_err(|e| e.to_string())?;
-    Ok(path)
+    // Never truncate an existing file. Repeated requests reuse a matching link.
+    for filename in [format!("{stem}.url"), format!("{stem} ({app_id}).url")] {
+        let path = desktop.join(filename);
+        match std::fs::File::create_new(&path) {
+            Ok(mut file) => {
+                file.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                if path.is_file() && std::fs::read_to_string(&path).is_ok_and(|t| shortcut_runs(&t, app_id)) {
+                    return Ok(path);
+                }
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err(format!("Shortcut already exists for {name}"))
 }
 
 /// Delete desktop shortcuts that start this game: ours, and Steam's, which
@@ -1067,4 +1089,19 @@ mod deck_launch_tests {
         assert!(is_allowed_payload(DECK_PREVIEW));
         assert!(is_allowed_payload(DECK_PREVIEW_WINDOW));
     }
+}
+
+#[test]
+fn unrelated_shortcut_survives_creation_and_removal() {
+    let dir = std::env::temp_dir().join(format!("aurora-collision-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let original = dir.join(if cfg!(windows) { "Portal 2.lnk" } else { "Portal 2.url" });
+    let contents = "[InternetShortcut]\nURL=https://example.org/guide";
+    std::fs::write(&original, contents).unwrap();
+    let link = create_shortcut_in(&dir, 620, "Portal 2", None).unwrap();
+    assert_ne!(original, link);
+    assert_eq!(create_shortcut_in(&dir, 620, "Portal 2", None).unwrap(), link);
+    assert_eq!(remove_shortcuts_in(&[dir.clone()], 620), 1);
+    assert_eq!(std::fs::read_to_string(original).unwrap(), contents);
+    std::fs::remove_dir_all(dir).unwrap();
 }

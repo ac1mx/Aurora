@@ -1012,7 +1012,13 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
     });
     let mut facts: Vec<(String, String)> = Vec::new();
     facts.push((t!("Play time").into(), played.filter(|m| *m > 0).map(ui::playtime).unwrap_or_else(|| t!("None yet").into())));
-    let last = installed.as_ref().and_then(|g| g.last_played);
+    // Match Recently played even if this device has no installation.
+    let account_last = f.app.state.player_games.get(&f.app.state.steam_id)
+        .and_then(|games| games.as_ref().ok())
+        .and_then(|games| games.iter().find(|g| g.app_id == id))
+        .and_then(|g| g.last_played);
+    let last = f.app.local.games.iter().filter(|g| g.app_id == id)
+        .filter_map(|g| g.last_played).max().max(account_last);
     facts.push((t!("Last played").into(), last.map(ui::ago).unwrap_or_else(|| t!("Never").into())));
     if let Some(g) = &installed {
         facts.push((t!("Size").into(), ui::bytes(g.size_on_disk)));

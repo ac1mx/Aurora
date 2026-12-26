@@ -664,13 +664,34 @@ impl reqwest::dns::Resolve for PublicDnsResolver {
     }
 }
 
-struct TrustedSteamCdnDnsResolver;
+// Only this client is restricted to verified HTTPS Steam CDN origins
+// (including every redirect). reqwest also resolves the proxy through it.
+struct TrustedSteamCdnDnsResolver {
+    proxy_hosts: Vec<String>,
+}
+
+fn proxy_host(value: &str) -> Option<String> {
+    let url = reqwest::Url::parse(value).ok()?;
+    let host = url.host_str()?;
+    // Never relax the address policy for an actual image destination.
+    if !matches!(url.scheme(), "http" | "https") || is_trusted_steam_cdn_host(host) {
+        return None;
+    }
+    Some(host.to_string())
+}
 
 impl reqwest::dns::Resolve for TrustedSteamCdnDnsResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_string();
+        let proxy = self.proxy_hosts.iter().any(|p| p.eq_ignore_ascii_case(&host));
         Box::pin(async move {
-            let addrs = tokio::task::spawn_blocking(move || resolve_trusted_cdn_addrs(&host))
+            let addrs = tokio::task::spawn_blocking(move || {
+                if proxy {
+                    use std::net::ToSocketAddrs;
+                    return (host.as_str(), 0).to_socket_addrs().map(|a| a.collect()).map_err(|e| e.to_string());
+                }
+                resolve_trusted_cdn_addrs(&host)
+            })
                 .await
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
                 .map_err(|e| Box::new(std::io::Error::new(std::io::ErrorKind::PermissionDenied, e)) as Box<dyn std::error::Error + Send + Sync>)?;
@@ -759,7 +780,11 @@ fn build_trusted_https_client() -> reqwest::Client {
         .timeout(Duration::from_secs(30))
         .https_only(true)
         .redirect(redirect)
-        .dns_resolver(Arc::new(TrustedSteamCdnDnsResolver))
+        .dns_resolver(Arc::new(TrustedSteamCdnDnsResolver {
+            proxy_hosts: ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"].iter()
+                .filter_map(|key| std::env::var(key).ok().and_then(|value| proxy_host(&value)))
+                .collect(),
+        }))
         .build()
         .unwrap_or_default()
 }
@@ -928,4 +953,11 @@ mod tests {
             assert!(!is_allowed_trusted_cdn_ip(ip), "must reject disallowed trusted CDN IP: {blocked_ip}");
         }
     }
+}
+
+#[test]
+fn only_configured_http_proxy_names_outside_the_cdn_are_eligible() {
+    assert_eq!(proxy_host("http://proxy:8080").as_deref(), Some("proxy"));
+    assert_eq!(proxy_host("https://cdn.akamai.steamstatic.com:8443"), None);
+    assert_eq!(proxy_host("file:///tmp/proxy"), None);
 }

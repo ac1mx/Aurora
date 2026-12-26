@@ -146,6 +146,9 @@ pub fn badge(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
         Link::Reconnecting { retry_in: 0, .. } => (format!("{}  {}", icons::REFRESH, t!("Reconnecting…")), t!("Connecting to Steam…").to_string(), t.text_dim),
         Link::Reconnecting { retry_in, .. } => (format!("{}  {}", icons::REFRESH, t!("Reconnecting…")), t!("Next try in {n} s. Click to try now.", n = retry_in), t.text_dim),
     };
+    let label = if ui.ctx().content_rect().width() < 1100.0 {
+        label.split_whitespace().next().unwrap_or_default().to_string()
+    } else { label };
     let galley = ui.painter().layout_no_wrap(label, w::font_semibold(12.5), color);
     let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 22.0, 28.0), Sense::click());
     let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.1);

@@ -38,7 +38,7 @@ pub enum GroupModal {
 
 pub struct GroupUiState {
     pub chat_id: Option<ChatRoomId>,
-    pub input: String,
+    drafts: HashMap<(SteamId, GroupChatId, ChatRoomId), String>,
     pub show_members: bool,
     pub member_filter: String,
     pub loaded_groups: HashSet<GroupChatId>,
@@ -51,7 +51,7 @@ impl Default for GroupUiState {
     fn default() -> Self {
         Self {
             chat_id: None,
-            input: String::new(),
+            drafts: HashMap::new(),
             show_members: true,
             member_filter: String::new(),
             loaded_groups: HashSet::new(),
@@ -494,8 +494,10 @@ fn message_feed(
         .corner_radius(t.corner())
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
+            let key = (state.steam_id, g.id, chat_id);
+            let input = ui_state.drafts.entry(key).or_default();
             // Inline @mention suggestions while typing "@..."
-            mention_suggestions(ui, t, state, g, perms.can_mention_all, &mut ui_state.input);
+            mention_suggestions(ui, t, state, g, perms.can_mention_all, input);
             let ch_name = g
                 .channel(chat_id)
                 .map(|c| c.name.trim())
@@ -510,7 +512,8 @@ fn message_feed(
                 ui.add_enabled_ui(perms.can_chat, |ui| {
                     let edit = ui
                         .add(
-                            egui::TextEdit::singleline(&mut ui_state.input)
+                            egui::TextEdit::singleline(input)
+                                .id(ui.make_persistent_id(("group-draft", key)))
                                 .hint_text(w::text(hint, 14.0, t.text_faint))
                                 .font(w::font(14.5))
                                 .frame(egui::Frame::NONE)
@@ -520,7 +523,7 @@ fn message_feed(
                     let send = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                     chat_attachment_menu(ui, t, client, ChatRecipient::Group { group_id: g.id, chat_id }, in_overlay);
                     let clicked = w::icon_button(ui, t, icons::SEND, t!("Send"), false, 0).clicked();
-                    if (send || clicked) && !ui_state.input.trim().is_empty() {
+                    if (send || clicked) && !input.trim().is_empty() {
                         let member_names: Vec<(u32, String)> = g
                             .members
                             .iter()
@@ -530,9 +533,9 @@ fn message_feed(
                             })
                             .collect();
                         let refs: Vec<(u32, &str)> = member_names.iter().map(|(id, n)| (*id, n.as_str())).collect();
-                        let encoded = model::chat::encode_mentions(ui_state.input.trim(), &refs);
+                        let encoded = model::chat::encode_mentions(input.trim(), &refs);
                         client.send(Command::SendGroupMessage { group_id: g.id, chat_id, text: encoded });
-                        ui_state.input.clear();
+                        input.clear();
                         edit.request_focus();
                     }
                 });
@@ -1225,6 +1228,29 @@ mod tests {
         assert_eq!(parse_invite_code("https://steamcommunity.com/chat/invite/XyZ_99/"), Some("XyZ_99".into()));
         assert_eq!(parse_invite_code("AbCd1234"), Some("AbCd1234".into()));
         assert_eq!(parse_invite_code("   "), None);
+    }
+
+    #[test]
+    fn group_composer_separates_rooms_and_groups() {
+        let ctx = egui::Context::default();
+        let mut state = State::default();
+        let mut group = GroupUiState::default();
+        state.steam_id = 1;
+        state.apply(&client::Event::ChatGroups([10, 20].into_iter().map(|id| ChatGroup {
+            id,
+            default_chat_id: 100,
+            full_loaded: true,
+            rooms: [100, 200].into_iter().map(|id| model::ChatRoomChannel { id, ..Default::default() }).collect(),
+            ..Default::default()
+        }).collect()));
+        group.drafts.insert((1, 10, 100), "general".into());
+        for (id, room, expected) in [(10, 200, ""), (20, 100, ""), (10, 100, "general")] {
+            group.chat_id = Some(room);
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                group_view(ui, &Theme::default(), &state, &NoSend, id, &mut group, &mut vec![], false, 480.0);
+            });
+            assert_eq!(group.drafts[&(1, id, room)], expected);
+        }
     }
 
     #[test]

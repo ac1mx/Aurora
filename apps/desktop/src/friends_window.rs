@@ -14,7 +14,7 @@ pub struct FriendsWindow {
     pub open: bool,
     pub chat: Option<ChatTarget>,
     pub group_ui: GroupUiState,
-    input: String,
+    input: crate::builtin::community::DirectDrafts,
     pending: Vec<Action>,
 }
 

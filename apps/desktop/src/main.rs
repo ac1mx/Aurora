@@ -61,6 +61,15 @@ fn main() -> eframe::Result {
 
     init_logging();
 
+    // Explorer can inherit the launching .lnk's icon and grouping. Give the
+    // client its own stable identity before any taskbar window is created.
+    #[cfg(windows)]
+    if let Err(err) = unsafe {
+        windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(windows::core::w!("ac1mx.Aurora.Desktop"))
+    } {
+        tracing::warn!("Could not set Aurora's taskbar identity: {err}");
+    }
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(i18n::BRAND)

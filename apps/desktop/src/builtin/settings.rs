@@ -1054,27 +1054,29 @@ fn interface(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, flags: &SharedFlags, handler
         row(ui, t!("Ask which account to use"), t!("Show the account picker at startup instead of signing in automatically."), &mut f.ask_account);
     });
     *flags.lock().unwrap() = f;
-    ui.add_space(12.0);
-    let mut on = *handler.get_or_insert_with(crate::links::is_default_handler);
-    w::card(t).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.label(w::text_semibold(t!("Open steam:// links with Aurora"), 14.5, t.text));
-                ui.add(egui::Label::new(w::text(t!("Store buttons and links like steam://rungameid/570 will open here. Turning it off gives them back to the official Steam client."), 12.5, t.text_dim)).wrap());
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(toggle(&mut on)).changed() {
-                    let r = if on { crate::links::register() } else { crate::links::unregister() };
-                    match r {
-                        Ok(()) => ctx.toast(if on { t!("steam:// links now open in Aurora") } else { t!("steam:// links handed back") }),
-                        Err(e) => ctx.toast(e),
+    if cfg!(windows) {
+        ui.add_space(12.0);
+        let mut on = *handler.get_or_insert_with(crate::links::is_default_handler);
+        w::card(t).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(w::text_semibold(t!("Open steam:// links with Aurora"), 14.5, t.text));
+                    ui.add(egui::Label::new(w::text(t!("Store buttons and links like steam://rungameid/570 will open here. Turning it off gives them back to the official Steam client."), 12.5, t.text_dim)).wrap());
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(toggle(&mut on)).changed() {
+                        let r = if on { crate::links::register() } else { crate::links::unregister() };
+                        match r {
+                            Ok(()) => ctx.toast(if on { t!("steam:// links now open in Aurora") } else { t!("steam:// links handed back") }),
+                            Err(e) => ctx.toast(e),
+                        }
+                        *handler = None;
                     }
-                    *handler = None;
-                }
+                });
             });
         });
-    });
+    }
     ui.add_space(12.0);
     w::card(t).show(ui, |ui| {
         ui.set_width(ui.available_width());

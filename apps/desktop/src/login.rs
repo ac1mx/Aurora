@@ -347,7 +347,7 @@ fn form_and_qr(app: &mut SteamApp, ui: &mut Ui, t: &Theme, phase: &Phase) {
             ui.set_width(left_w);
             ui.add_enabled_ui(!busy, |ui| {
                 label(ui, t, t!("Sign in with account name"));
-                let name = ui.add(egui::TextEdit::singleline(&mut app.login.account).font(w::font(15.0)).desired_width(f32::INFINITY).margin(vec2(12.0, 9.0))).with_edit_menu();
+                let name = ui.add(egui::TextEdit::singleline(&mut app.login.account).id(LoginField::Account.id()).font(w::font(15.0)).desired_width(f32::INFINITY).margin(vec2(12.0, 9.0))).with_edit_menu();
                 if name.gained_focus() || name.clicked() {
                     app.login.osk_field = Some(LoginField::Account);
                 }
@@ -360,6 +360,7 @@ fn form_and_qr(app: &mut SteamApp, ui: &mut Ui, t: &Theme, phase: &Phase) {
                     let pass_w = (ui.available_width() - 38.0).max(80.0);
                     let pass = ui.add(
                         egui::TextEdit::singleline(&mut app.login.password)
+                            .id(LoginField::Password.id())
                             .password(!app.login.show_password)
                             .font(w::font(15.0))
                             .desired_width(pass_w)
@@ -450,11 +451,56 @@ fn form_and_qr(app: &mut SteamApp, ui: &mut Ui, t: &Theme, phase: &Phase) {
             _ => t!("Sign in"),
         };
         if let Some(key) = crate::bigpicture::login::draw_desktop(ui, &mut app.login.osk, t, go_label) {
-            if let Some(cmd) = apply_form_osk_key(&mut app.login, key, busy) {
+            if busy {
+                return;
+            }
+            if key != crate::bigpicture::login::OskKey::Go {
+                edit_selection(ui.ctx(), &mut app.login, active, key);
+            } else if let Some(cmd) = apply_form_osk_key(&mut app.login, key, busy) {
                 app.client.send(cmd);
             }
         }
     }
+}
+
+impl LoginField {
+    fn id(self) -> egui::Id {
+        egui::Id::unique(("desktop-login", self as u8))
+    }
+}
+
+// Keyboard clicks transfer focus. Retain the field's selection in character
+// offsets and put the cursor immediately after the newly inserted text.
+fn edit_selection(ctx: &egui::Context, form: &mut LoginForm, field: LoginField, key: crate::bigpicture::login::OskKey) {
+    use crate::bigpicture::login::OskKey;
+    use egui::text::{CCursor, CCursorRange};
+    let id = field.id();
+    let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+    let text = match field {
+        LoginField::Account => &mut form.account,
+        LoginField::Password => &mut form.password,
+        LoginField::GuardCode => &mut form.code,
+    };
+    let len = text.chars().count();
+    let range = state.cursor.char_range().map(|r| { let r = r.as_sorted_char_range(); r.start.0..r.end.0 }).unwrap_or(len..len);
+    let mut start = range.start.min(len);
+    let mut end = range.end.min(len);
+    let mut insert = String::new();
+    match key {
+        OskKey::Go => return,
+        OskKey::Clear => { start = 0; end = len; }
+        OskKey::Del if start == end => start = start.saturating_sub(1),
+        OskKey::Del => {}
+        OskKey::Char(ch) if field == LoginField::GuardCode => {
+            insert.extend(ch.to_uppercase().take(5usize.saturating_sub(len - (end - start))));
+        }
+        OskKey::Char(ch) => insert.push(ch),
+    }
+    let byte = |i| text.char_indices().nth(i).map_or(text.len(), |(offset, _)| offset);
+    text.replace_range(byte(start)..byte(end), &insert);
+    state.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(start + insert.chars().count()))));
+    egui::TextEdit::store_state(ctx, id, state);
+    ctx.memory_mut(|mem| mem.request_focus(id));
 }
 
 pub(crate) fn apply_form_osk_key(
@@ -565,6 +611,7 @@ fn guard(app: &mut SteamApp, ui: &mut Ui, t: &Theme, guards: &[Guard]) {
         ui.add_space(8.0);
         let field = ui.add(
             egui::TextEdit::singleline(&mut app.login.code)
+                .id(LoginField::GuardCode.id())
                 .font(w::font_bold(30.0))
                 .char_limit(5)
                 .align(Align2::CENTER_CENTER)
@@ -602,7 +649,9 @@ fn guard(app: &mut SteamApp, ui: &mut Ui, t: &Theme, guards: &[Guard]) {
     if code.is_some() && osk_open {
         ui.add_space(10.0);
         if let Some(key) = crate::bigpicture::login::draw_desktop(ui, &mut app.login.osk, t, t!("Continue")) {
-            if let Some(cmd) = apply_guard_osk_key(&mut app.login, key) {
+            if key != crate::bigpicture::login::OskKey::Go {
+                edit_selection(ui.ctx(), &mut app.login, LoginField::GuardCode, key);
+            } else if let Some(cmd) = apply_guard_osk_key(&mut app.login, key) {
                 app.client.send(cmd);
             }
         }
@@ -623,6 +672,29 @@ mod tests {
         assert!(!wants_tall_window_parts(false, true, false, true, false, true));
         assert!(!wants_tall_window_parts(false, false, true, true, false, true));
         assert!(!wants_tall_window_parts(false, false, false, false, false, true));
+    }
+
+    #[test]
+    fn desktop_keyboard_edits_the_selection_in_character_offsets() {
+        use egui::text::{CCursor, CCursorRange};
+        let ctx = egui::Context::default();
+        let mut form = LoginForm { account: "é猫ab".into(), code: "12345".into(), ..Default::default() };
+        let select = |field: LoginField, a: usize, b: usize| {
+            let mut state = egui::text_edit::TextEditState::default();
+            state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(a), CCursor::new(b))));
+            egui::TextEdit::store_state(&ctx, field.id(), state);
+        };
+        select(LoginField::Account, 1, 3);
+        edit_selection(&ctx, &mut form, LoginField::Account, OskKey::Char('λ'));
+        assert_eq!(form.account, "éλb");
+        edit_selection(&ctx, &mut form, LoginField::Account, OskKey::Del);
+        assert_eq!(form.account, "éb");
+        select(LoginField::Account, 0, 0);
+        edit_selection(&ctx, &mut form, LoginField::Account, OskKey::Char('x'));
+        assert_eq!(form.account, "xéb");
+        select(LoginField::GuardCode, 1, 2);
+        edit_selection(&ctx, &mut form, LoginField::GuardCode, OskKey::Char('a'));
+        assert_eq!(form.code, "1A345");
     }
 
     #[test]

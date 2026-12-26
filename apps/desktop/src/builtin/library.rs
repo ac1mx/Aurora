@@ -390,6 +390,8 @@ impl Extension for Library {
         self.custom_selected = None;
         self.collections_view = None;
         self.dialog = None;
+        self.install_dialog = None;
+        self.pending = None;
         self.reader = None;
         match arg {
             Some("hidden") => {
@@ -2880,7 +2882,7 @@ impl Library {
                 ui.add_space(40.0);
             });
         });
-        self.dialogs(ui, t, ctx, id, &name, installed.as_ref());
+        self.dialogs(ui, t, ctx, &name, installed.as_ref());
     }
 
     fn download_bar(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: AppId, d: &model::DownloadStatus) {
@@ -3167,7 +3169,7 @@ impl Library {
         let name = ctx.state.app_name(id).unwrap_or_default().to_string();
         let mut go = false;
         let mut close = false;
-        ui::widgets::modal(ui.ctx(), egui::Id::unique(("install", id))).show(ui.ctx(), |ui| {
+        let response = ui::widgets::modal(ui.ctx(), egui::Id::unique(("install", id))).show(ui.ctx(), |ui| {
             ui.set_width(520.0);
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(150.0, 70.0), Sense::hover());
@@ -3230,7 +3232,7 @@ impl Library {
                 self.shortcut_after_install.insert(id, d.library.clone());
             }
             self.queue_install_as(ctx, id, Some(d.library), d.platform);
-        } else if close {
+        } else if close || response.should_close() {
             self.install_dialog = None;
         }
     }
@@ -3883,21 +3885,24 @@ impl Library {
         }
     }
 
-    fn dialogs(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: AppId, name: &str, installed: Option<&InstalledGame>) {
+    fn dialogs(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, name: &str, installed: Option<&InstalledGame>) {
         if !matches!(self.dialog, Some(Dialog::Uninstall)) {
             return;
         }
-        let mut close = false;
-        let Some(g) = installed else {
+        if installed.is_none_or(|g| self.confirm_uninstall(ui, t, ctx, name, g)) {
             self.dialog = None;
-            return;
-        };
-        if self.uninstalling.contains_key(&id) {
-            self.dialog = None;
-            return;
         }
+    }
+
+    /// Render in the initiating viewport. Return true on cancellation or acceptance.
+    fn confirm_uninstall(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, name: &str, g: &InstalledGame) -> bool {
+        let id = g.app_id;
+        if self.uninstalling.contains_key(&id) {
+            return true;
+        }
+        let mut close = false;
         let running = ctx.state.playing == Some(id);
-        ui::widgets::modal(ui.ctx(), egui::Id::unique(("uninstall", id))).show(ui.ctx(), |ui| {
+        let response = ui::widgets::modal(ui.ctx(), egui::Id::unique(("uninstall", id))).show(ui.ctx(), |ui| {
             ui.set_width(460.0);
             ui.label(w::text(icons::TRASH, 28.0, t.danger));
             ui.label(w::text_bold(t!("Uninstall {name}?", name = name), 20.0, t.text));
@@ -3915,7 +3920,7 @@ impl Library {
                 if go {
                     // Deleting a big game takes a while: do it in the
                     // background, with progress on the game's button.
-                    let job = Uninstalling { name: name.to_string(), progress: Arc::new(Progress::default()), result: Arc::new(Mutex::new(None)) };
+                    let job = Uninstalling { name: name.to_string(), install_dir: g.install_dir.clone(), progress: Arc::new(Progress::default()), result: Arc::new(Mutex::new(None)) };
                     let (game, progress, result, egui_ctx) = (g.clone(), job.progress.clone(), job.result.clone(), ui.ctx().clone());
                     std::thread::spawn(move || {
                         let r = local::manage::uninstall_with(&game, &progress);
@@ -3930,15 +3935,14 @@ impl Library {
                 }
             });
         });
-        if close {
-            self.dialog = None;
-        }
+        close || response.should_close()
     }
 }
 
 /// A game being uninstalled in the background.
 struct Uninstalling {
     name: String,
+    install_dir: PathBuf,
     progress: Arc<Progress>,
     result: Arc<Mutex<Option<Result<(), String>>>>,
 }
@@ -3952,8 +3956,10 @@ impl Library {
             let name = job.name;
             match job.result.lock().unwrap().take() {
                 Some(Ok(())) => {
-                    // Its desktop shortcut would only lead nowhere now.
-                    if crate::links::remove_desktop_shortcuts(id) > 0 {
+                    // A game shortcut targets the App ID across all libraries.
+                    if ctx.local.games.iter().any(|other| other.app_id == id && other.install_dir != job.install_dir) {
+                        ctx.toast(t!("Removed {name} from {path}", name = name, path = job.install_dir.display()));
+                    } else if crate::links::remove_desktop_shortcuts(id) > 0 {
                         ctx.toast(t!("{name} was uninstalled and its desktop shortcut removed", name = name));
                     } else {
                         ctx.toast(t!("{name} was uninstalled", name = name));
@@ -5572,6 +5578,20 @@ mod themed_library_tests {
     }
 
     #[test]
+    fn navigating_home_cancels_stale_install_requests() {
+        let mut library = Library::default();
+        library.on_navigate("library", Some("install:620"));
+        assert!(library.pending.is_some());
+        library.install_dialog = Some(InstallDialog {
+            app: 620, libraries: vec![], library: PathBuf::new(), desktop: false,
+            platform: "windows".into(), choose_platform: false,
+        });
+        library.on_navigate("library", None);
+        assert!(library.pending.is_none());
+        assert!(library.install_dialog.is_none());
+    }
+
+    #[test]
     fn game_page_requests_family_again_after_account_switch() {
         let mut library = Library::default();
         let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
@@ -6158,6 +6178,7 @@ impl Library {
         }
         let job = Uninstalling {
             name: name.clone(),
+            install_dir: g.install_dir.clone(),
             progress: Arc::new(Progress::default()),
             result: Arc::new(Mutex::new(None)),
         };
