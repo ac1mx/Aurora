@@ -192,6 +192,7 @@ impl Store {
                 let items: Vec<_> = items.iter().filter(|i| !self.ai_filter_on() || self.safe(i.app_id) == Some(true)).cloned().map(super::query_card).collect();
                 self.grid(ui, t, state, &items.iter().collect::<Vec<_>>());
                 let to = pager(ui, t, page, *rest);
+                self.reset_page_scroll = to != page;
                 self.section_page.insert(id.to_string(), to);
             }
         }
@@ -249,7 +250,9 @@ impl Store {
                             ui.add_space(6.0);
                         }
                         ui.add_space(8.0);
-                        self.browse_page = pager(ui, t, self.browse_page, *rest);
+                        let to = pager(ui, t, self.browse_page, *rest);
+                        self.reset_page_scroll = to != self.browse_page;
+                        self.browse_page = to;
                     }
                 }
             });

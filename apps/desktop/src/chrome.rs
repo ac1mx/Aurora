@@ -20,8 +20,40 @@ pub fn set_system_frame(ctx: &egui::Context, on: bool) {
     if system_frame(ctx) != on {
         ctx.data_mut(|data| data.insert_temp(system_frame_id(), on));
         ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Decorations(on));
+        #[cfg(target_os = "linux")]
+        if on {
+            ctx.data_mut(|d| d.insert_temp(Id::unique("frame-pending"), std::time::Instant::now()));
+        }
         ctx.request_repaint();
     }
+    #[cfg(target_os = "linux")]
+    if on {
+        keep_title_bar_visible(ctx);
+    }
+}
+
+// Some X11 window managers keep the client area fixed when adding decorations.
+// Wait for the new bounds, then correct only a newly clipped title bar.
+#[cfg(target_os = "linux")]
+fn keep_title_bar_visible(ctx: &egui::Context) {
+    let key = Id::unique("frame-pending");
+    let Some(start) = ctx.data(|d| d.get_temp::<std::time::Instant>(key)) else { return };
+    let vp = ctx.input(|i| i.viewport().clone());
+    if !vp.maximized.unwrap_or(false) && !vp.fullscreen.unwrap_or(false) {
+        match vp.outer_rect.zip(vp.inner_rect) {
+            Some((outer, inner)) if outer.top() < inner.top() => {
+                if outer.top() < 0.0 && inner.top() >= 0.0 {
+                    ctx.send_viewport_cmd(ViewportCommand::OuterPosition(egui::pos2(outer.left(), 0.0)));
+                }
+            }
+            _ if start.elapsed() < std::time::Duration::from_secs(1) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(32));
+                return;
+            }
+            _ => {}
+        }
+    }
+    ctx.data_mut(|d| d.remove::<std::time::Instant>(key));
 }
 
 /// Make `rect` move the window when dragged (double-click maximizes).
@@ -365,6 +397,25 @@ pub fn resize_edges(ui: &mut Ui) {
 mod tests {
     use super::*;
     use egui::{Context, Event, PointerButton, Pos2, RawInput, ViewportInfo, pos2};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_new_frame_keeps_its_title_bar_on_screen_once() {
+        let ctx = Context::default();
+        let run = |top: f32| {
+            let mut raw = RawInput::default();
+            let vp = raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+            vp.inner_rect = Some(Rect::from_min_size(pos2(36.0, 0.0), vec2(900.0, 600.0)));
+            vp.outer_rect = Some(Rect::from_min_size(pos2(31.0, top), vec2(910.0, 634.0)));
+            let result = ctx.run_ui(raw, |ui| set_system_frame(ui.ctx(), true));
+            result.viewport_output[&egui::ViewportId::ROOT].commands.iter().any(|cmd| {
+                matches!(cmd, ViewportCommand::OuterPosition(pos) if *pos == pos2(31.0, 0.0))
+            })
+        };
+        assert!(!run(0.0));
+        assert!(run(-29.0));
+        assert!(!run(-29.0));
+    }
 
     #[test]
     fn system_frame_removes_our_own_chrome() {

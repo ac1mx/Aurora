@@ -2144,8 +2144,7 @@ mod tests {
         assert_eq!(Prefs::default().window_backdrop, WindowBackdrop::Off);
 
         for mode in WindowBackdrop::ALL {
-            let mut prefs = Prefs::default();
-            prefs.window_backdrop = mode;
+            let prefs = Prefs { window_backdrop: mode, ..Default::default() };
             let json = serde_json::to_string(&prefs).unwrap();
             let restored: Prefs = serde_json::from_str(&json).unwrap();
             assert_eq!(restored.window_backdrop, mode);

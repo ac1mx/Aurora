@@ -864,7 +864,7 @@ fn library_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32
 
     let q_lower = bp.library_query.trim().to_lowercase();
     let active_filter = bp.library_filter.clone().unwrap_or(LibraryFilter::Installed);
-    let filtered: Vec<(AppId, Option<usize>, String, bool, bool, bool, u64, u64)> = {
+    let filtered: Vec<_> = {
         let cache = bp.library_cache.as_ref().unwrap();
         let col_set = match &active_filter {
             LibraryFilter::Collection(name) => cache.collections.iter().find(|(n, _)| n == name).map(|(_, s)| s),

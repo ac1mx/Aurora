@@ -32,6 +32,7 @@ enum Load<T> {
     Ready(T),
     Failed(String),
 }
+type QueryPage = Shared<Arc<(Vec<store::query::QueryItem>, more::Rest)>>;
 type Shared<T> = Arc<Mutex<Load<T>>>;
 type StoreFront = (Vec<Item>, Vec<Section>);
 
@@ -133,9 +134,10 @@ pub struct Store {
     drawn_frame: u64,
     filters: store::query::Filters,
     browse_page: u32,
+    reset_page_scroll: bool,
     /// Where each Browse page starts in Steam's list, with a price limit.
     page_starts: Vec<u32>,
-    query: Option<(store::query::Filters, u32, Shared<Arc<(Vec<store::query::QueryItem>, more::Rest)>>)>,
+    query: Option<(store::query::Filters, u32, QueryPage)>,
     hide_owned: bool,
     wish: more::WishView,
     wish_items: Option<(Vec<AppId>, Shared<Arc<[store::query::QueryItem]>>)>,
@@ -218,6 +220,7 @@ impl Store {
             demo_wish_added: Vec::new(),
             filters: Default::default(),
             browse_page: 0,
+            reset_page_scroll: false,
             page_starts: Vec::new(),
             query: None,
             hide_owned: false,
@@ -830,7 +833,13 @@ impl Extension for Store {
         }
         let url = self.page_url(ctx.state.steam_id);
         crate::links::page_url_menu(ui, &url);
-        egui::ScrollArea::vertical().id_salt(("store", view_key(&self.view))).auto_shrink([false, false]).show(ui, |ui| {
+        let mut scroll = egui::ScrollArea::vertical().id_salt(("store", view_key(&self.view))).auto_shrink([false, false]);
+        // The filter column can stay taller than the viewport during a page
+        // request. Reset explicitly so the first results are visible.
+        if std::mem::take(&mut self.reset_page_scroll) {
+            scroll = scroll.vertical_scroll_offset(0.0);
+        }
+        scroll.show(ui, |ui| {
             // Paint game background art from the very top of the page so the
             // Store sub-bar and Discovery Queue bar merge seamlessly into it.
             let bg_app = match &self.view {

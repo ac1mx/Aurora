@@ -437,10 +437,10 @@ pub fn launch_entries(app: &OwnedApp, install_dir: &Path) -> Vec<model::LaunchOp
     type Entries = (Instant, AppId, PathBuf, Vec<model::LaunchOption>);
     static CACHE: Mutex<Option<Entries>> = Mutex::new(None);
     let mut cache = CACHE.lock().unwrap();
-    if let Some((at, id, path, entries)) = cache.as_ref() {
-        if *id == app.app_id && path == install_dir && at.elapsed() < Duration::from_secs(5) {
-            return entries.clone();
-        }
+    if let Some((at, id, path, entries)) = cache.as_ref()
+        && *id == app.app_id && path == install_dir && at.elapsed() < Duration::from_secs(5)
+    {
+        return entries.clone();
     }
     let entries = launch_entries_uncached(app, install_dir);
     *cache = Some((Instant::now(), app.app_id, install_dir.to_path_buf(), entries.clone()));
