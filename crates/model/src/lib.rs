@@ -124,6 +124,10 @@ pub struct OwnedApp {
     /// "<hash>/header.jpg" (see [`art::remember`]).
     #[serde(default)]
     pub art: Vec<String>,
+    /// When the account acquired the app (the newest license containing it),
+    /// Unix seconds. Package-level because Steam exposes license times per package.
+    #[serde(default)]
+    pub acquired_at: Option<u64>,
     /// Steam's feature categories (1 multi-player, 2 single-player, 9 co-op,
     /// 22 achievements, 23 cloud, 28 full controller support, 30 workshop…).
     #[serde(default)]

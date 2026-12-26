@@ -55,7 +55,14 @@ fn unix_now() -> u64 {
 
 /// The library for these licenses. With a saved library, only the packages
 /// and apps that changed since are fetched (falls back to everything).
-pub async fn resolve(conn: &Connection, licenses: &[(u32, u64)], steam_id: model::SteamId) -> Result<Vec<OwnedApp>> {
+/// `acquired` holds each package's acquisition time (see
+/// [`crate::license::acquisition_times`]) and dates the apps it contains.
+pub async fn resolve(
+    conn: &Connection,
+    licenses: &[(u32, u64)],
+    acquired: &BTreeMap<u32, u64>,
+    steam_id: model::SteamId,
+) -> Result<Vec<OwnedApp>> {
     let started = std::time::Instant::now();
     let path = cache_path(steam_id);
     let saved: Option<Cache> = crate::offline::read(&path)
@@ -75,12 +82,34 @@ pub async fn resolve(conn: &Connection, licenses: &[(u32, u64)], steam_id: model
     cache.parse_version = PARSE_VERSION;
     cache.app_version = env!("CARGO_PKG_VERSION").to_string();
     let mut apps = library_apps(&cache);
+    annotate_acquired(&mut apps, &app_acquisition_times(acquired, &cache.packages));
     if current != 0 {
         tokio::task::spawn_blocking(move || crate::offline::write(&path, &cache));
     }
     apps.sort_by_cached_key(|a| a.name.to_lowercase());
     tracing::info!("library: {} apps in {:.1} s ({how})", apps.len(), started.elapsed().as_secs_f32());
     Ok(apps)
+}
+
+/// Newest acquisition time per app, through the package -> app map. Package 0
+/// is on every account, so its apps get no date from it.
+fn app_acquisition_times(acquired: &BTreeMap<u32, u64>, packages: &BTreeMap<u32, Vec<AppId>>) -> BTreeMap<AppId, u64> {
+    let mut out: BTreeMap<AppId, u64> = BTreeMap::new();
+    for (package, &created) in acquired {
+        if *package == EVERY_ACCOUNT_PACKAGE {
+            continue;
+        }
+        for app in packages.get(package).into_iter().flatten() {
+            out.entry(*app).and_modify(|t| *t = (*t).max(created)).or_insert(created);
+        }
+    }
+    out
+}
+
+fn annotate_acquired(apps: &mut [OwnedApp], acquired: &BTreeMap<AppId, u64>) {
+    for app in apps {
+        app.acquired_at = acquired.get(&app.app_id).copied();
+    }
 }
 
 /// The cached apps the account owns. Package 0 is on every account and lists
@@ -500,6 +529,7 @@ fn parse_app(id: AppId, text: &str) -> Option<OwnedApp> {
         cloud: parse_cloud(info),
         store_assets: common.obj("header_image").is_some() || common.str("store_asset_mtime").is_some() || common.obj("library_assets").is_some(),
         art: art_paths(common),
+        acquired_at: None,
         categories: common.obj("category").map(|c| c.iter().filter_map(|(k, _)| k.strip_prefix("category_")?.parse().ok()).collect()).unwrap_or_default(),
         genres: common.obj("genres").map(|g| g.iter().filter_map(|(_, v)| v.as_str()?.parse().ok()).collect()).unwrap_or_default(),
         deck: common.obj("steam_deck_compatibility").and_then(|d| d.u64("category")).unwrap_or(0) as u8,
@@ -864,6 +894,19 @@ mod cache_tests {
         assert!(stale_packages(&mut cache, &[(1, 0)], &HashSet::new()).is_empty());
         assert!(apps_to_fetch(&mut cache, &HashSet::new()).is_empty());
         assert_eq!(cache.apps.len(), 1);
+    }
+
+    #[test]
+    fn newest_package_dates_an_app_and_package_zero_dates_nothing() {
+        let acquired = BTreeMap::from([(0, 50), (1, 100), (2, 300), (99, 999)]);
+        let packages = BTreeMap::from([(0, vec![10, 13]), (1, vec![10, 11]), (2, vec![10])]);
+        let times = app_acquisition_times(&acquired, &packages);
+        assert_eq!(times, BTreeMap::from([(10, 300), (11, 100)]));
+
+        let mut apps = vec![app(10), app(11), app(13)];
+        annotate_acquired(&mut apps, &times);
+        let dated: Vec<Option<u64>> = apps.iter().map(|a| a.acquired_at).collect();
+        assert_eq!(dated, vec![Some(300), Some(100), None]);
     }
 
     #[test]
