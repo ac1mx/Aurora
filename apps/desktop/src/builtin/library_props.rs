@@ -549,7 +549,6 @@ impl Library {
         if imported {
             ctx.toast(t!("Imported launch options from Steam"));
         }
-        let s = self.settings_mut(app);
         section(
             ui,
             t,
@@ -579,13 +578,13 @@ impl Library {
                 }
             },
         );
-        if entries.len() > 1 {
+        if entries.len() > 1 || !s.launch_entry.is_empty() {
             section(ui, t, t!("What to start"), t!("This game comes with several ways to start it, such as another renderer or a safe mode. When the official Steam client starts the game, it uses its own choice."), |ui| {
                 let label = |o: &model::LaunchOption| {
                     let command = client::launch_entry_key(o);
                     if o.description.is_empty() { command } else { format!("{} ({command})", o.description) }
                 };
-                let current = entries.iter().find(|o| client::launch_entry_key(o) == s.launch_entry).map_or_else(|| t!("Automatic").to_string(), label);
+                let current = entries.iter().find(|o| client::launch_entry_key(o) == s.launch_entry).map_or_else(|| if s.launch_entry.is_empty() { t!("Automatic").to_string() } else { s.launch_entry.clone() }, label);
                 egui::ComboBox::from_id_salt(("game-launch-entry", app)).selected_text(current).width(360.0).show_ui(ui, |ui| {
                     let mut changed = ui.selectable_value(&mut s.launch_entry, String::new(), t!("Automatic")).changed();
                     for o in &entries {

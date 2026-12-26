@@ -398,8 +398,7 @@ impl Store {
             self.query = None;
             self.tv_search = None;
             self.tags = None;
-            self.ratings.lock().unwrap().clear();
-            self.ai_notes.lock().unwrap().clear();
+            self.invalidate_ratings();
         }
         true
     }
@@ -475,14 +474,31 @@ impl Store {
         });
     }
 
+    fn invalidate_ratings(&mut self) {
+        // In-flight requests for the old locale or disclosure settings keep
+        // their own output maps and cannot populate the new cache.
+        self.ratings = Default::default();
+        self.ai_notes = Default::default();
+        self.ratings_pending.clear();
+        self.ratings_busy = Default::default();
+    }
+
     /// Fetch content descriptors for everything that asked this frame.
     fn flush_ratings(&mut self) {
         self.refresh_ai_flagged();
         if self.ratings_pending.is_empty() || *self.ratings_busy.lock().unwrap() {
             return;
         }
+        {
+            let loaded = self.ratings.lock().unwrap();
+            self.ratings_pending.retain(|id| !loaded.contains_key(id));
+        }
+        let count = self.ratings_pending.len().min(100);
+        if count == 0 {
+            return;
+        }
         *self.ratings_busy.lock().unwrap() = true;
-        let ids: Vec<AppId> = self.ratings_pending.drain(..).take(100).collect();
+        let ids: Vec<AppId> = self.ratings_pending.drain(..count).collect();
         let ai = self.hidden.contains(&AI_DISCLOSED);
         let (api, out, notes, busy, ctx) = (self.api.clone(), self.ratings.clone(), self.ai_notes.clone(), self.ratings_busy.clone(), self.egui.clone());
         self.rt.spawn(async move {
@@ -911,8 +927,7 @@ impl Extension for Store {
                     if *id == AI_DISCLOSED {
                         // Cached verdicts were fetched without the AI disclosure.
                         // New maps: a batch still running writes to the old ones.
-                        self.ratings = Default::default();
-                        self.ai_notes = Default::default();
+                        self.invalidate_ratings();
                     }
                 }
             }
@@ -2298,6 +2313,21 @@ mod tests {
         SUBNAV_ITEM_SPACING, SUBNAV_MAX_SEARCH_W, SUBNAV_MIN_SEARCH_W, SUBNAV_RIGHT_GAP,
         SUBNAV_SEARCH_LEADING_SPACE, SubnavMiddleLayout, View, plan_subnav_middle, view_arg,
     };
+
+    #[test]
+    fn stale_ratings_cannot_override_a_new_filter_or_locale() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut store = super::Store::new(runtime.handle().clone(), Default::default());
+        let old = store.ratings.clone();
+        store.hidden.insert(super::AI_DISCLOSED);
+        store.invalidate_ratings();
+        old.lock().unwrap().insert(620, vec![]);
+        assert_eq!(store.safe(620), None);
+        store.ratings.lock().unwrap().insert(620, vec![super::AI_DISCLOSED]);
+        assert_eq!(store.safe(620), Some(false));
+        store.sync_locale_to("de".into());
+        assert_eq!(store.safe(620), None);
+    }
 
     #[test]
     fn encodes_discovery_routes() {

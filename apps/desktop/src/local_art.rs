@@ -1,4 +1,4 @@
-//! Loads the library art kept on this computer: pictures chosen in Aurora
+//! Loads local library art chosen in Aurora.
 //!
 //! There is deliberately no general `file://` image loader, because web pages,
 //! chat and profiles can name any picture address. This one only opens files

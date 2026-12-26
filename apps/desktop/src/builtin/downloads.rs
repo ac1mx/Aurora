@@ -128,8 +128,7 @@ impl Extension for Downloads {
     fn on_event(&mut self, event: &client::Event, ctx: &mut Ctx) {
         match event {
             client::Event::LoggedIn { .. } => {
-                self.sent = None;
-                self.region_sent = false;
+                self.reset_session();
             }
             client::Event::Regions(list) => {
                 self.regions = Some(list.clone());
@@ -275,6 +274,13 @@ impl Downloads {
             ctx.send(client::Command::ProbeRegions);
         }
         self.regions.iter().flatten().map(|r| (if r.cell_id == 0 { format!("host:{}", r.host) } else { r.cell_id.to_string() }, r.name.clone())).collect()
+    }
+
+    // Settings sent before sign-in may have been ignored by the login loop.
+    fn reset_session(&mut self) {
+        self.sent = None;
+        self.sent_update_check = None;
+        self.region_sent = false;
     }
 
     fn sync_limits(&mut self, ctx: &Ctx) {
@@ -752,4 +758,18 @@ fn notes(ui: &mut Ui, t: &Theme, d: &model::DownloadStatus) {
         t!("{n} parts of this game were skipped (your license doesn't include them)", n = d.notes.len())
     };
     ui.label(w::text(format!("{}  {text}", ui::icons::INFO), 12.0, t.text_faint)).on_hover_text(d.notes.join("\n"));
+}
+
+#[test]
+fn sign_in_resends_the_saved_update_interval_even_when_off() {
+    let mut downloads = Downloads::new(Default::default());
+    let old: DownloadSettings = serde_json::from_str("{}").unwrap();
+    assert_eq!(old.update_check_minutes, 60);
+    for minutes in UPDATE_CHECK_MINUTES {
+        downloads.settings.update_check_minutes = minutes;
+        downloads.sent_update_check = Some(minutes);
+        downloads.reset_session();
+        assert_eq!(downloads.sent_update_check, None);
+        assert_eq!(downloads.settings.update_check_minutes, minutes);
+    }
 }

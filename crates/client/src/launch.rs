@@ -434,16 +434,16 @@ fn app_launch_entry(app: AppId) -> Option<String> {
 /// Windows) that runs here.
 pub fn launch_entries(app: &OwnedApp, install_dir: &Path) -> Vec<model::LaunchOption> {
     // The Properties window asks every frame; this reads Steam's config.
-    type Entries = (Instant, AppId, Vec<model::LaunchOption>);
+    type Entries = (Instant, AppId, PathBuf, Vec<model::LaunchOption>);
     static CACHE: Mutex<Option<Entries>> = Mutex::new(None);
     let mut cache = CACHE.lock().unwrap();
-    if let Some((at, id, entries)) = cache.as_ref() {
-        if *id == app.app_id && at.elapsed() < Duration::from_secs(5) {
+    if let Some((at, id, path, entries)) = cache.as_ref() {
+        if *id == app.app_id && path == install_dir && at.elapsed() < Duration::from_secs(5) {
             return entries.clone();
         }
     }
     let entries = launch_entries_uncached(app, install_dir);
-    *cache = Some((Instant::now(), app.app_id, entries.clone()));
+    *cache = Some((Instant::now(), app.app_id, install_dir.to_path_buf(), entries.clone()));
     entries
 }
 
@@ -3803,6 +3803,8 @@ mod tests {
         let picked = || launch_option(&app, &dir).map(launch_entry_key).unwrap();
         #[cfg(target_os = "linux")]
         assert_eq!(launch_entries(&app, &dir).iter().map(launch_entry_key).collect::<Vec<_>>(), ["game", "game-vk", "game -safe"]);
+        #[cfg(target_os = "linux")]
+        assert!(launch_entries(&app, &dir.join("missing")).is_empty());
         assert_eq!(picked(), "game");
         set_app_launch_entry(app.app_id, "game-vk");
         assert_eq!(picked(), "game-vk");

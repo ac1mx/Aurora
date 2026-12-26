@@ -142,6 +142,14 @@ fn section_query(id: &str) -> Option<(&'static str, Filters)> {
     Some((title, Filters { sort, only_discounted: id == "specials", coming_soon: id == "coming_soon", ..Default::default() }))
 }
 
+fn price_bound(bound: Option<u64>, currency: i32) -> String {
+    match bound {
+        None => t!("Any price").to_string(),
+        Some(0) => t!("Free").to_string(),
+        Some(max) => format!("≤ {}", model::format_money(max as i64, currency)),
+    }
+}
+
 impl Store {
     /// "See all" of a store shelf. Steam's own sections list every match in
     /// pages (the front page only gets a short preview); personal shelves are
@@ -181,7 +189,7 @@ impl Store {
                 let count = if let Rest::Total(n) = rest { Some(t!("{n} games", n = super::thousands(*n))) } else { None };
                 w::page_title(ui, t, &title, count.as_deref());
                 // Steam already left out the hidden kinds of content.
-                let items: Vec<_> = items.iter().filter(|i| self.safe(i.app_id) == Some(true)).cloned().map(super::query_card).collect();
+                let items: Vec<_> = items.iter().filter(|i| !self.ai_filter_on() || self.safe(i.app_id) == Some(true)).cloned().map(super::query_card).collect();
                 self.grid(ui, t, state, &items.iter().collect::<Vec<_>>());
                 let to = pager(ui, t, page, *rest);
                 self.section_page.insert(id.to_string(), to);
@@ -214,7 +222,7 @@ impl Store {
             ui.spacing_mut().item_spacing.x = 24.0;
             ui.vertical(|ui| {
                 ui.set_width(250.0);
-                self.filter_panel(ui, t);
+                self.filter_panel(ui, t, crate::builtin::inventory::wallet_currency(ctx));
             });
             ui.vertical(|ui| {
                 let Some((_, _, slot)) = &self.query else { return };
@@ -248,7 +256,7 @@ impl Store {
         });
     }
 
-    fn filter_panel(&mut self, ui: &mut Ui, t: &Theme) {
+    fn filter_panel(&mut self, ui: &mut Ui, t: &Theme, currency: i32) {
         let before = self.filters.clone();
         let active = browse_filter_count(&self.filters, self.hide_owned);
         let mut hide_owned = self.hide_owned;
@@ -262,17 +270,11 @@ impl Store {
             });
             ui.add_space(10.0);
             ui.label(w::caption_text(t, t!("PRICE")));
-            let options: [(Option<u32>, bool, &str); 6] = [
-                (None, false, "Any price"),
-                (None, true, "Free"),
-                (Some(500), false, "Under $5"),
-                (Some(1000), false, "Under $10"),
-                (Some(2000), false, "Under $20"),
-                (Some(4000), false, "Under $40"),
-            ];
-            for (max, free, label) in options {
+            for bound in [None, Some(0), Some(500), Some(1000), Some(2000), Some(4000)] {
+                let free = bound == Some(0);
+                let max = bound.filter(|&p| p > 0);
                 let on = f.max_price == max && f.only_free == free;
-                if w::radio(ui, t, on, i18n::tr_dyn(label)).clicked() {
+                if w::radio(ui, t, on, price_bound(bound.map(u64::from), currency)).clicked() {
                     f.max_price = max;
                     f.only_free = free;
                 }
@@ -687,8 +689,8 @@ impl Store {
                     }
                     ui.add_space(10.0);
                     ui.label(w::caption_text(t, t!("PRICE")));
-                    for (max, label) in [(None, "Any price"), (Some(0), "Free"), (Some(500), "Under $5"), (Some(1000), "Under $10"), (Some(2000), "Under $20"), (Some(4000), "Under $40")] {
-                        if w::radio(ui, t, v.max_price == max, i18n::tr_dyn(label)).clicked() {
+                    for max in [None, Some(0), Some(500), Some(1000), Some(2000), Some(4000)] {
+                        if w::radio(ui, t, v.max_price == max, price_bound(max, crate::builtin::inventory::wallet_currency(ctx))).clicked() {
                             v.max_price = max;
                         }
                     }
@@ -1387,6 +1389,12 @@ mod tests {
         assert!(!f("new_releases").only_discounted && !f("new_releases").coming_soon);
         assert!(f("coming_soon").coming_soon);
         assert!(section_query("you-friends").is_none());
+    }
+
+    #[test]
+    fn price_bounds_use_the_wallet_currency() {
+        assert_eq!(super::price_bound(Some(500), 1), "≤ $5.00");
+        assert_eq!(super::price_bound(Some(500), 3), "≤ 5,00€");
     }
 
     #[test]
