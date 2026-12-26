@@ -1101,7 +1101,7 @@ fn unrelated_shortcut_survives_creation_and_removal() {
     let link = create_shortcut_in(&dir, 620, "Portal 2", None).unwrap();
     assert_ne!(original, link);
     assert_eq!(create_shortcut_in(&dir, 620, "Portal 2", None).unwrap(), link);
-    assert_eq!(remove_shortcuts_in(&[dir.clone()], 620), 1);
+    assert_eq!(remove_shortcuts_in(std::slice::from_ref(&dir), 620), 1);
     assert_eq!(std::fs::read_to_string(original).unwrap(), contents);
     std::fs::remove_dir_all(dir).unwrap();
 }

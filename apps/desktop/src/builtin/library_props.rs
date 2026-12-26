@@ -130,6 +130,12 @@ pub fn logo(app: AppId) -> String {
 impl Library {
     pub(super) fn properties_window(&mut self, ui: &Ui, t: &Theme, ctx: &mut Ctx) {
         let Some(app_id) = self.props.as_ref().map(|p| p.app) else { return };
+        // On a cold properties deep link let the root upload its font atlas
+        // before the immediate child viewport paints with the same texture.
+        if ui.ctx().cumulative_frame_nr() == 0 {
+            ui.ctx().request_repaint();
+            return;
+        }
         let name = ctx.state.app_name(app_id).map(String::from).or_else(|| ctx.local.games.iter().find(|g| g.app_id == app_id).map(|g| g.name.clone())).unwrap_or_default();
         let installed = ctx.local.games.iter().find(|g| g.app_id == app_id).cloned();
         let owned = ctx.state.apps.as_ref().and_then(|a| a.get(&app_id)).cloned();
@@ -189,12 +195,11 @@ impl Library {
             {
                 p.uninstall_dir = Some(dir);
             }
-            if let Some(mut dlg) = self.props.as_mut().and_then(|p| p.storage_dialog.take()) {
-                if dlg.show(ui, t, ctx, "props")
-                    && let Some(p) = &mut self.props
-                {
-                    p.storage_dialog = Some(dlg);
-                }
+            if let Some(mut dlg) = self.props.as_mut().and_then(|p| p.storage_dialog.take())
+                && dlg.show(ui, t, ctx, "props")
+                && let Some(p) = &mut self.props
+            {
+                p.storage_dialog = Some(dlg);
             }
         });
         if close {

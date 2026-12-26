@@ -302,7 +302,7 @@ impl Extension for Inventory {
             ui.horizontal_wrapped(|ui| {
                 ui.label(w::text(t!("Sort"), 13.0, t.text_faint));
                 for (sort, label) in [(Sort::Newest, t!("Newest")), (Sort::Name, t!("Name")), (Sort::Kind, t!("Type")), (Sort::Price, t!("Price"))] {
-                    if w::chip(ui, &t, &label, self.sort == sort).clicked() {
+                    if w::chip(ui, &t, label, self.sort == sort).clicked() {
                         self.sort = sort;
                     }
                 }

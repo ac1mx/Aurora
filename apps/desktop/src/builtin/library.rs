@@ -3939,6 +3939,13 @@ impl Library {
     }
 }
 
+// LocalState::games is deduplicated by App ID. Check the post-uninstall
+// manifests directly, preserving shortcuts if a drive cannot be inspected.
+fn has_game_manifest(libraries: &[PathBuf], id: AppId) -> bool {
+    let manifest = format!("appmanifest_{id}.acf");
+    libraries.iter().any(|lib| lib.join("steamapps").join(&manifest).try_exists().unwrap_or(true))
+}
+
 /// A game being uninstalled in the background.
 struct Uninstalling {
     name: String,
@@ -3957,7 +3964,7 @@ impl Library {
             match job.result.lock().unwrap().take() {
                 Some(Ok(())) => {
                     // A game shortcut targets the App ID across all libraries.
-                    if ctx.local.games.iter().any(|other| other.app_id == id && other.install_dir != job.install_dir) {
+                    if has_game_manifest(&ctx.local.libraries, id) {
                         ctx.toast(t!("Removed {name} from {path}", name = name, path = job.install_dir.display()));
                     } else if crate::links::remove_desktop_shortcuts(id) > 0 {
                         ctx.toast(t!("{name} was uninstalled and its desktop shortcut removed", name = name));
@@ -5575,6 +5582,23 @@ mod themed_library_tests {
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(dir).unwrap();
         std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn cleanup_waits_until_the_last_library_manifest_is_gone() {
+        let root = std::env::temp_dir().join(format!("aurora-duplicates-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let libraries = [root.join("first"), root.join("second")];
+        for lib in &libraries {
+            let apps = lib.join("steamapps");
+            std::fs::create_dir_all(&apps).unwrap();
+            std::fs::write(apps.join("appmanifest_620.acf"), b"fixture").unwrap();
+        }
+        for (idx, lib) in libraries.iter().enumerate() {
+            std::fs::remove_file(lib.join("steamapps/appmanifest_620.acf")).unwrap();
+            assert_eq!(has_game_manifest(&libraries, 620), idx == 0);
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

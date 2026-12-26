@@ -336,13 +336,11 @@ impl Servers {
             .is_some_and(|(_, _, l)| l.favorites.iter().any(|s| s.addr == addr))
     }
 
-    fn toggle_favorite(&mut self, ctx: &Ctx, entry: &GameServerEntry) {
+    fn toggle_favorite(&mut self, ctx: &mut Ctx, entry: &GameServerEntry) {
         let root = Self::steam_root(ctx);
         let acct = Self::account_id(ctx);
-        if self.is_favorite(&entry.addr) {
-            if let Ok(lists) = local::servers::remove_favorite(&root, acct, &entry.addr) {
-                self.local_lists = Some((root, acct, lists));
-            }
+        let result = if self.is_favorite(&entry.addr) {
+            local::servers::remove_favorite(&root, acct, &entry.addr)
         } else {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -355,9 +353,11 @@ impl Servers {
                 game_dir: entry.game_dir.clone(),
                 last_played: now,
             };
-            if let Ok(lists) = local::servers::add_favorite(&root, acct, saved) {
-                self.local_lists = Some((root, acct, lists));
-            }
+            local::servers::add_favorite(&root, acct, saved)
+        };
+        match result {
+            Ok(lists) => self.local_lists = Some((root, acct, lists)),
+            Err(err) => ctx.toast(err.to_string()),
         }
     }
 

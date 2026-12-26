@@ -9,9 +9,9 @@ use egui::{Align, Align2, CornerRadius, Key, Layout, Margin, Rect, Sense, Stroke
 use extensions::{Action, Ctx, Extension, Manifest, PageSpec};
 use model::{GroupChatId, PersonaState, SteamId, art};
 use std::collections::{HashMap, HashSet};
+use ui::{Theme, icons, widgets as w};
 
 pub type DirectDrafts = HashMap<(SteamId, SteamId), String>;
-use ui::{Theme, icons, widgets as w};
 
 #[derive(Default)]
 pub struct Community {
@@ -226,8 +226,7 @@ impl Community {
         let rect = ui.max_rect();
         ui.painter().hline(rect.x_range(), ui.cursor().top(), Stroke::new(1.0, t.border));
         egui::Frame::new().inner_margin(Margin::symmetric(24, 12)).show(ui, |ui| {
-            let h = ui.available_height();
-            if let Some(a) = chat_body(ui, t, ctx.state, &client_of(ctx), id, &mut self.input, h, false) {
+            if let Some(a) = chat_body(ui, t, ctx.state, &client_of(ctx), id, &mut self.input, false) {
                 ctx.act(a);
             }
         });
@@ -322,7 +321,8 @@ pub(super) fn chat_attachment_menu(ui: &mut Ui, t: &Theme, client: &impl Sender,
 
 /// Message list plus composer. Used by Community, the Friends window and
 /// the overlay. Returns a game invite the user chose to join.
-pub fn chat_body(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sender, friend: SteamId, drafts: &mut DirectDrafts, height: f32, in_overlay: bool) -> Option<Action> {
+pub fn chat_body(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sender, friend: SteamId, drafts: &mut DirectDrafts, in_overlay: bool) -> Option<Action> {
+    let height = ui.available_height();
     let key = (state.steam_id, friend);
     let input = drafts.entry(key).or_default();
     let empty = Vec::new();
@@ -1045,9 +1045,10 @@ mod tests {
         let mut drafts = DirectDrafts::from([((1, 2), "private".into())]);
         for (me, friend, expected) in [(1, 3, ""), (4, 2, ""), (1, 2, "private")] {
             state.steam_id = me;
-            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-                chat_body(ui, &Theme::default(), &state, &NoSend, friend, &mut drafts, 480.0, false);
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                chat_body(ui, &Theme::default(), &state, &NoSend, friend, &mut drafts, false);
             });
+            output.textures_delta.clear();
             assert_eq!(drafts[&(me, friend)], expected);
         }
     }
@@ -1101,8 +1102,7 @@ mod tests {
                         ui.separator();
                         ui.horizontal(|ui| ui.label("status"));
                         ui.add_space(6.0);
-                        let h = ui.available_height();
-                        let _ = chat_body(ui, &t, &state, &NoSend, friend, &mut input, h, false);
+                        let _ = chat_body(ui, &t, &state, &NoSend, friend, &mut input, false);
                     });
                 heights.push(r.map(|r| r.response.rect.height()).unwrap_or(0.0));
             });

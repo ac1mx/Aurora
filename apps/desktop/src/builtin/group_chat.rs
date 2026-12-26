@@ -1246,9 +1246,10 @@ mod tests {
         group.drafts.insert((1, 10, 100), "general".into());
         for (id, room, expected) in [(10, 200, ""), (20, 100, ""), (10, 100, "general")] {
             group.chat_id = Some(room);
-            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 group_view(ui, &Theme::default(), &state, &NoSend, id, &mut group, &mut vec![], false, 480.0);
             });
+            output.textures_delta.clear();
             assert_eq!(group.drafts[&(1, id, room)], expected);
         }
     }

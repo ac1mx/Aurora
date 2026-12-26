@@ -37,6 +37,7 @@ pub struct LoginForm {
     pub connection_error: Option<crate::offline_ui::ConnectionError>,
     /// Which field receives desktop OSK / Big Picture login text input.
     pub(crate) osk_field: Option<LoginField>,
+    osk_selection: Option<(LoginField, egui::text::CCursorRange)>,
     /// `None` follows `app.has_touchscreen()`; `Some(b)` is an explicit user toggle.
     pub(crate) osk_manual: Option<bool>,
     pub(crate) osk: crate::bigpicture::login::OskState,
@@ -348,6 +349,7 @@ fn form_and_qr(app: &mut SteamApp, ui: &mut Ui, t: &Theme, phase: &Phase) {
             ui.add_enabled_ui(!busy, |ui| {
                 label(ui, t, t!("Sign in with account name"));
                 let name = ui.add(egui::TextEdit::singleline(&mut app.login.account).id(LoginField::Account.id()).font(w::font(15.0)).desired_width(f32::INFINITY).margin(vec2(12.0, 9.0))).with_edit_menu();
+                remember_selection(&mut app.login, LoginField::Account, &name);
                 if name.gained_focus() || name.clicked() {
                     app.login.osk_field = Some(LoginField::Account);
                 }
@@ -366,6 +368,7 @@ fn form_and_qr(app: &mut SteamApp, ui: &mut Ui, t: &Theme, phase: &Phase) {
                             .desired_width(pass_w)
                             .margin(vec2(12.0, 9.0)),
                     ).with_edit_menu();
+                    remember_selection(&mut app.login, LoginField::Password, &pass);
                     if pass.gained_focus() || pass.clicked() {
                         app.login.osk_field = Some(LoginField::Password);
                     }
@@ -469,8 +472,15 @@ impl LoginField {
     }
 }
 
-// Keyboard clicks transfer focus. Retain the field's selection in character
-// offsets and put the cursor immediately after the newly inserted text.
+// egui collapses the selection on pointer-down outside the field, before
+// the keyboard button reports its click on release.
+fn remember_selection(form: &mut LoginForm, field: LoginField, response: &egui::Response) {
+    if response.has_focus() {
+        form.osk_selection = egui::TextEdit::load_state(&response.ctx, response.id)
+            .and_then(|state| state.cursor.char_range())
+            .map(|range| (field, range));
+    }
+}
 fn edit_selection(ctx: &egui::Context, form: &mut LoginForm, field: LoginField, key: crate::bigpicture::login::OskKey) {
     use crate::bigpicture::login::OskKey;
     use egui::text::{CCursor, CCursorRange};
@@ -482,7 +492,11 @@ fn edit_selection(ctx: &egui::Context, form: &mut LoginForm, field: LoginField, 
         LoginField::GuardCode => &mut form.code,
     };
     let len = text.chars().count();
-    let range = state.cursor.char_range().map(|r| { let r = r.as_sorted_char_range(); r.start.0..r.end.0 }).unwrap_or(len..len);
+    let saved = form.osk_selection.take().filter(|(owner, _)| *owner == field);
+    let range = saved.map(|(_, range)| range).or_else(|| state.cursor.char_range()).map(|r| {
+        let range = r.as_sorted_char_range();
+        range.start.0..range.end.0
+    }).unwrap_or(len..len);
     let mut start = range.start.min(len);
     let mut end = range.end.min(len);
     let mut insert = String::new();
@@ -618,6 +632,7 @@ fn guard(app: &mut SteamApp, ui: &mut Ui, t: &Theme, guards: &[Guard]) {
                 .desired_width(f32::INFINITY)
                 .margin(vec2(12.0, if osk_open { 8.0 } else { 12.0 })),
         ).with_edit_menu();
+        remember_selection(&mut app.login, LoginField::GuardCode, &field);
         if field.gained_focus() || field.clicked() {
             app.login.osk_field = Some(LoginField::GuardCode);
         }
@@ -684,7 +699,9 @@ mod tests {
             state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(a), CCursor::new(b))));
             egui::TextEdit::store_state(&ctx, field.id(), state);
         };
-        select(LoginField::Account, 1, 3);
+        // The field lost focus to a keyboard button and egui collapsed its selection.
+        form.osk_selection = Some((LoginField::Account, CCursorRange::two(CCursor::new(1usize), CCursor::new(3usize))));
+        select(LoginField::Account, 3, 3);
         edit_selection(&ctx, &mut form, LoginField::Account, OskKey::Char('λ'));
         assert_eq!(form.account, "éλb");
         edit_selection(&ctx, &mut form, LoginField::Account, OskKey::Del);

@@ -1564,25 +1564,16 @@ impl GlutinWindowContext {
         log::debug!("trying to create glutin Display with config: {config_template_builder:?}");
 
         // Create GL display. This may probably create a window too on most platforms. Definitely on `MS windows`. Never on Android.
-        let attributes = egui_winit::apply_monitor_to_window_attributes(
-            egui_winit::create_winit_window_attributes(egui_ctx, viewport_builder.clone()),
-            &viewport_builder,
-            event_loop,
-        );
-        #[cfg(windows)]
-        let attributes = {
-            // winit treats the title-bar and taskbar icons independently.
-            // Set ICON_BIG too, before Explorer can pick the launching game's .lnk.
-            use winit::platform::windows::WindowAttributesExtWindows;
-            let taskbar_icon = attributes.window_icon.clone();
-            attributes.with_taskbar_icon(taskbar_icon)
-        };
         let display_builder = glutin_winit::DisplayBuilder::new()
             // we might want to expose this option to users in the future. maybe using an env var or using native_options.
             //
             // The justification for FallbackEgl over PreferEgl is at https://github.com/emilk/egui/pull/2526#issuecomment-1400229576 .
             .with_preference(glutin_winit::ApiPreference::FallbackEgl)
-            .with_window_attributes(Some(attributes));
+            .with_window_attributes(Some(egui_winit::apply_monitor_to_window_attributes(
+                egui_winit::create_winit_window_attributes(egui_ctx, viewport_builder.clone()),
+                &viewport_builder,
+                event_loop,
+            )));
 
         let (window, gl_config) = {
             profiling::scope!("DisplayBuilder::build");

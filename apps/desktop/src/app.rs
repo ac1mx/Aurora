@@ -1868,6 +1868,7 @@ impl eframe::App for SteamApp {
     /// left an invisible process behind, and the next launch handed itself to
     /// that stuck copy. Give the tasks a moment and stop waiting for them.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.overlay.flush_notes();
         if let Some(mut watcher) = self.native_appearance.take() {
             watcher.shutdown();
         }
