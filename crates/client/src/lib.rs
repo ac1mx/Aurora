@@ -346,6 +346,8 @@ pub enum Command {
     DownloadRegion { cell_id: Option<u32>, host: Option<String> },
     /// Speed limit (KB/s, 0 = none) and parallel chunk downloads.
     DownloadLimits { limit_kbps: u64, concurrency: u32 },
+    /// How often to look for new game builds while signed in; 0 turns it off.
+    UpdateCheckInterval { minutes: u32 },
     /// Unsubscribe from a workshop item (Steam removes it from the game).
     UnsubscribeWorkshop { app_id: AppId, file_id: u64 },
     /// Browse a game's Workshop. `query_type` is Steam's
@@ -541,6 +543,7 @@ impl std::fmt::Debug for Command {
             Command::ProbeRegions => f.write_str("ProbeRegions"),
             Command::DownloadRegion { cell_id, host } => f.debug_struct("DownloadRegion").field("cell_id", cell_id).field("host", host).finish(),
             Command::DownloadLimits { limit_kbps, concurrency } => f.debug_struct("DownloadLimits").field("limit_kbps", limit_kbps).field("concurrency", concurrency).finish(),
+            Command::UpdateCheckInterval { minutes } => f.debug_struct("UpdateCheckInterval").field("minutes", minutes).finish(),
             Command::UnsubscribeWorkshop { app_id, file_id } => f.debug_struct("UnsubscribeWorkshop").field("app_id", app_id).field("file_id", file_id).finish(),
             Command::WorkshopQuery { request_id, app_id, query_type, page, search, days, tags } => f.debug_struct("WorkshopQuery").field("request_id", request_id).field("app_id", app_id).field("query_type", query_type).field("page", page).field("search", search).field("days", days).field("tags", tags).finish(),
             Command::WorkshopSubscribe { app_id, file_id } => f.debug_struct("WorkshopSubscribe").field("app_id", app_id).field("file_id", file_id).finish(),

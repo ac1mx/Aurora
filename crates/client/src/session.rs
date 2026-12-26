@@ -5,7 +5,7 @@ use auth::{Device, Guard, PendingAuth};
 use model::{AppId, OwnedApp, Persona, PersonaState, Relationship, SteamId};
 use net::{Connection, Packet, emsg, eresult};
 use proto::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -495,6 +495,18 @@ fn cloud_lock(account: SteamId, app: AppId) -> std::sync::Arc<tokio::sync::Mutex
     lock
 }
 
+/// How often to ask Steam for new game builds while signed in, until the
+/// app sets its own interval.
+const DEFAULT_UPDATE_CHECK: Duration = Duration::from_secs(60 * 60);
+
+/// The update-check timer for this interval; the first check waits a full period.
+fn update_check_timer(every: Option<Duration>) -> Option<tokio::time::Interval> {
+    let every = every.filter(|d| !d.is_zero())?;
+    let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    Some(timer)
+}
+
 /// Data the online loop keeps between messages.
 struct Online {
     conn: Connection,
@@ -543,6 +555,12 @@ struct Online {
     apps_fresh: bool,
     /// Only the newest license snapshot may replace the library.
     license_revision: u64,
+    /// Owned packages and their access tokens, as Steam last sent them on
+    /// this connection, with each package's acquisition time.
+    licenses: Vec<(u32, u64)>,
+    acquired: BTreeMap<u32, u64>,
+    /// How often to look for new game builds while signed in (`None`: never).
+    update_check: Option<Duration>,
     /// Games whose files are being verified, with the check's progress.
     verifying: HashMap<AppId, std::sync::Arc<local::manage::Progress>>,
     limit_kbps: u64,
@@ -688,6 +706,9 @@ async fn online(
         downloads_restored: false,
         apps_fresh: false,
         license_revision: 0,
+        licenses: Vec::new(),
+        acquired: BTreeMap::new(),
+        update_check: Some(DEFAULT_UPDATE_CHECK),
         verifying: HashMap::new(),
         active: None,
         limit_kbps: 0,
@@ -739,6 +760,7 @@ async fn online(
     let mut connecting = false;
     let mut hb = tokio::time::interval(Duration::from_secs(info.heartbeat.clamp(5, 60) as u64));
     hb.tick().await;
+    let mut update_tick = update_check_timer(st.update_check);
 
     if offline_start {
         match offline::load_account(me) {
@@ -1751,6 +1773,13 @@ async fn online(
                         p.limit_kbps.store(limit_kbps, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
+                Some(Command::UpdateCheckInterval { minutes }) => {
+                    let every = (minutes > 0).then(|| Duration::from_secs(u64::from(minutes) * 60));
+                    if every != st.update_check {
+                        st.update_check = every;
+                        update_tick = update_check_timer(every);
+                    }
+                }
                 Some(Command::UnsubscribeWorkshop { app_id, file_id }) => st.unsubscribe(app_id, file_id, sink),
                 Some(Command::WorkshopQuery { request_id, app_id, query_type, page, search, days, tags }) => {
                     st.workshop_query(request_id, app_id, query_type, page, search, days, tags, sink)
@@ -2022,6 +2051,30 @@ async fn online(
                     }
                 }
             }
+            // Steam only sends licenses at sign-in; new builds are found by asking.
+            _ = async {
+                match update_tick.as_mut() {
+                    Some(timer) => {
+                        timer.tick().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                if st.link == Link::Online && st.apps_fresh && !st.licenses.is_empty() {
+                    // Same stamp as the license list it came from: a newer list
+                    // or connection still wins over this refresh.
+                    let stamp = (st.generation, st.license_revision);
+                    let (conn, licenses, acquired, tx, me) = (st.conn.clone(), st.licenses.clone(), st.acquired.clone(), apps_tx.clone(), st.me);
+                    tokio::spawn(async move {
+                        match pics::resolve(&conn, &licenses, &acquired, me).await {
+                            Ok(apps) => {
+                                let _ = tx.send((stamp, Ok(apps)));
+                            }
+                            Err(e) => tracing::warn!("update check failed: {e}"),
+                        }
+                    });
+                }
+            }
             _ = hb.tick() => {
                 if st.link == Link::Online {
                     if conn.send(emsg::CLIENT_HEARTBEAT, &CMsgClientHeartBeat { send_reply: Some(false) }).is_err() {
@@ -2139,6 +2192,8 @@ impl Online {
                 self.license_revision += 1;
                 let stamp = (self.generation, self.license_revision);
                 sink(Event::Licenses { count: licenses.len() });
+                self.licenses = licenses.clone();
+                self.acquired = acquired.clone();
                 let (conn, tx, me) = (self.conn.clone(), apps_tx.clone(), self.me);
                 tokio::spawn(async move {
                     let result = if licenses.is_empty() { Ok(Vec::new()) } else { pics::resolve(&conn, &licenses, &acquired, me).await };
@@ -4194,6 +4249,8 @@ impl Online {
         }
         self.conn = Connection::closed();
         self.generation += 1;
+        self.licenses.clear();
+        self.acquired.clear();
         self.probing = false;
         self.from_offline = false;
         self.playing_blocked = false;
@@ -4218,6 +4275,8 @@ impl Online {
         tracing::info!("reconnected to Steam");
         self.conn = conn;
         self.generation += 1;
+        self.licenses.clear();
+        self.acquired.clear();
         self.last_rx = std::time::Instant::now();
         self.probing = false;
         self.from_offline = false;
@@ -4889,6 +4948,9 @@ mod reorder_tests {
             downloads_restored: false,
             apps_fresh: false,
             license_revision: 0,
+            licenses: Vec::new(),
+            acquired: std::collections::BTreeMap::new(),
+            update_check: None,
             verifying: HashMap::new(),
             active: None,
             limit_kbps: 0,

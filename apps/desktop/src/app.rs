@@ -762,7 +762,11 @@ impl SteamApp {
                         self.navigate(page, arg);
                     }
                 }
-                Action::Toast(text) => self.toast(now, text, ""),
+                Action::Toast(text) => {
+                    // Queueing many games at once says so once.
+                    self.toasts.retain(|t| t.title != text || !t.body.is_empty());
+                    self.toast(now, text, "");
+                }
                 Action::SetTheme(t) => self.prefs.theme = t,
                 Action::SetZoom(z) => self.prefs.zoom = z.clamp(0.7, 2.0),
                 Action::SetEnabled { id, enabled } => {

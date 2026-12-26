@@ -225,6 +225,11 @@ impl<'a> Ctx<'a> {
     pub fn extensions(&self) -> Vec<ExtensionInfo> {
         self.registry.info()
     }
+    /// [`Registry::with_ext`] for another extension, from inside this one.
+    pub fn with_ext<T: 'static, R>(&mut self, id: &str, f: impl FnOnce(&mut T, &mut Ctx) -> R) -> Option<R> {
+        let env = Env { state: self.state, local: self.local, theme: self.theme, zoom: self.zoom, client: self.client, actions: &mut *self.actions };
+        self.registry.with_ext(id, env, f)
+    }
 
     /// Let every other enabled extension add buttons for this game.
     pub fn game_actions(&mut self, app_id: AppId, ui: &mut egui::Ui) {
