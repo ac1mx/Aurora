@@ -51,6 +51,9 @@ pub struct Prefs {
     /// The first-launch language question was answered.
     pub language_asked: bool,
     pub close_to_tray: bool,
+    /// The system's title bar and borders instead of our own (chrome.rs).
+    #[serde(default)]
+    pub system_title_bar: bool,
     /// Show the account picker at startup instead of signing in automatically.
     pub ask_account: bool,
     #[serde(default = "yes")]
@@ -65,6 +68,9 @@ pub struct Prefs {
     pub wants_offline: bool,
     /// Start in offline mode by itself when Steam can't be reached.
     pub auto_offline: bool,
+    /// The status to sign in with (`None`: the one used last).
+    #[serde(default)]
+    pub startup_status: Option<model::PersonaState>,
     /// Friends pinned to the top of the list ("Favorites"), like Steam.
     #[serde(default)]
     pub favorite_friends: Vec<u64>,
@@ -115,6 +121,9 @@ pub struct Prefs {
     /// Watch active theme files on disk and hot-reload on change.
     #[serde(default)]
     pub hot_reload_themes: bool,
+    /// Opt-in translucent Windows DWM backdrop (Mica, Acrylic, Mica Alt).
+    #[serde(default)]
+    pub window_backdrop: crate::backdrop::WindowBackdrop,
     /// Compact single-column library Small Mode (`View -> Small Mode`).
     #[serde(default)]
     pub small_mode: bool,
@@ -161,6 +170,7 @@ impl Default for Prefs {
             language: None,
             language_asked: false,
             close_to_tray: true,
+            system_title_bar: false,
             ask_account: false,
             auto_updates: true,
             cloud: true,
@@ -168,6 +178,7 @@ impl Default for Prefs {
             toast_notifications: true,
             wants_offline: false,
             auto_offline: false,
+            startup_status: None,
             favorite_friends: Vec::new(),
             scroll_speed: 2.0,
             smooth_scroll: true,
@@ -185,6 +196,7 @@ impl Default for Prefs {
             win_maximized: false,
             active_theme_id: None,
             hot_reload_themes: false,
+            window_backdrop: crate::backdrop::WindowBackdrop::Off,
             small_mode: false,
             bigpicture_start: false,
             bigpicture_start_explicit: false,
@@ -268,6 +280,8 @@ pub struct SteamApp {
     last_ime_allowed: Option<bool>,
     pub tray: crate::tray::Tray,
     taskbar: crate::taskbar::Taskbar,
+    backdrop: crate::backdrop::BackdropController,
+    applied_backdrop: crate::backdrop::WindowBackdrop,
     flags: crate::builtin::settings::SharedFlags,
     pub friends_window: crate::friends_window::FriendsWindow,
     links: std::sync::mpsc::Receiver<crate::links::LinkRequest>,
@@ -384,6 +398,7 @@ impl SteamApp {
             crate::demo::spawn(rt.handle(), &local, sink)
         } else {
             let c = Client::spawn(rt.handle(), sink);
+            client::set_startup_status(prefs.startup_status);
             // Tell the session the setting before it signs in and would otherwise
             // resume saved downloads on its own.
             c.send(Command::SetAutoDownloads(prefs.auto_updates));
@@ -392,6 +407,7 @@ impl SteamApp {
 
         let flags = std::sync::Arc::new(std::sync::Mutex::new(crate::builtin::settings::AppFlags {
             close_to_tray: prefs.close_to_tray,
+            system_title_bar: prefs.system_title_bar,
             ask_account: prefs.ask_account,
             auto_updates: prefs.auto_updates,
             cloud: prefs.cloud,
@@ -400,12 +416,14 @@ impl SteamApp {
             scroll_speed: prefs.scroll_speed,
             smooth_scroll: prefs.smooth_scroll,
             cap_fps: prefs.cap_fps,
+            startup_status: prefs.startup_status,
             drm_host_ack: prefs.drm_host_ack,
             overlay_enabled: prefs.overlay_enabled,
             fps_counter: prefs.fps_counter,
             fps_high_contrast: prefs.fps_high_contrast,
             show_whats_new: prefs.show_whats_new,
             steam_profile_ui: prefs.steam_profile_ui,
+            window_backdrop: prefs.window_backdrop,
         }));
         client::set_proton_override(prefs.proton_override.clone());
         client::set_app_protons(prefs.proton_per_app.clone());
@@ -480,6 +498,8 @@ impl SteamApp {
             last_ime_allowed: None,
             tray: crate::tray::Tray::new(cc),
             taskbar: crate::taskbar::Taskbar::new(cc),
+            backdrop: crate::backdrop::BackdropController::new(cc),
+            applied_backdrop: crate::backdrop::WindowBackdrop::Off,
             flags,
             friends_window: Default::default(),
             links: crate::links::listen(cc.egui_ctx.clone()),
@@ -698,8 +718,9 @@ impl SteamApp {
                         a.busy = false;
                         a.result = Some(r.clone());
                     }
-                    if r.is_ok() {
-                        self.client.send(Command::SetPersonaState(self.state.me().map(|m| m.state).unwrap_or(model::PersonaState::Online)));
+                    // Not a status we don't know yet: it would replace the saved one.
+                    if let Some(state) = self.state.me().map(|m| m.state).filter(|s| r.is_ok() && *s != model::PersonaState::Offline) {
+                        self.client.send(Command::SetPersonaState(state));
                     }
                 }
                 _ => {}
@@ -762,7 +783,11 @@ impl SteamApp {
                         self.navigate(page, arg);
                     }
                 }
-                Action::Toast(text) => self.toast(now, text, ""),
+                Action::Toast(text) => {
+                    // Queueing many games at once says so once.
+                    self.toasts.retain(|t| t.title != text || !t.body.is_empty());
+                    self.toast(now, text, "");
+                }
                 Action::SetTheme(t) => self.prefs.theme = t,
                 Action::SetZoom(z) => self.prefs.zoom = z.clamp(0.7, 2.0),
                 Action::SetEnabled { id, enabled } => {
@@ -907,6 +932,7 @@ impl SteamApp {
             let native = st.manager.uses_native_appearance();
             if !st.dirty && st.revision == self.synced_revision && !native && !st.hot_reload
                 && !self.prefs.hot_reload_themes && self.applied_theme.as_ref() == Some(&self.prefs.theme)
+                && self.applied_backdrop == self.prefs.window_backdrop
                 && st.manager.resolved.as_ref().is_none_or(|theme| {
                     let want_wrap = if theme.background_fit == themes::BackgroundFit::Tile {
                         egui::TextureWrapMode::Repeat
@@ -992,6 +1018,15 @@ impl SteamApp {
             *self.library_layout.lock().unwrap() = nodes;
         }
         self.synced_revision = rev;
+        self.backdrop.sync(self.prefs.window_backdrop, active_theme.dark);
+        let glass = self.backdrop.is_active(self.prefs.window_backdrop);
+        crate::backdrop::set_glass(glass);
+        let active_theme = if glass {
+            crate::backdrop::apply_backdrop_theme(active_theme, self.prefs.window_backdrop)
+        } else {
+            active_theme
+        };
+        self.applied_backdrop = self.prefs.window_backdrop;
         self.prefs.theme = active_theme;
 
         if self.applied_theme.as_ref() != Some(&self.prefs.theme) {
@@ -1207,7 +1242,13 @@ impl SteamApp {
                 Some(g) => {
                     let now = ctx.input(|i| i.time);
                     self.launch_popup = Some(crate::launch_popup::LaunchPopup::new(id, g.name.clone(), now));
-                    self.client.send(Command::Launch { app_id: id, install_dir: g.install_dir.clone(), args: client::LaunchArgs::default() });
+                    // Shortcuts use these links: same launch options as the Play button.
+                    let env = Env {
+                        state: &self.state, local: &self.local, theme: &self.prefs.theme,
+                        zoom: self.prefs.zoom, client: &self.client, actions,
+                    };
+                    let args = self.registry.with_ext::<crate::builtin::library::Library, _>("library", env, |lib, _| lib.launch_args_for(id)).unwrap_or_default();
+                    self.client.send(Command::Launch { app_id: id, install_dir: g.install_dir.clone(), args });
                 }
                 None => actions.push(nav("library", Some(format!("install:{id}")))),
             },
@@ -1481,6 +1522,8 @@ impl eframe::App for SteamApp {
         {
             let f = *self.flags.lock().unwrap();
             self.prefs.close_to_tray = f.close_to_tray;
+            self.prefs.system_title_bar = f.system_title_bar;
+            crate::chrome::set_system_frame(&ctx, f.system_title_bar);
             self.prefs.ask_account = f.ask_account;
             if self.prefs.auto_updates != f.auto_updates {
                 self.client.send(Command::SetAutoDownloads(f.auto_updates));
@@ -1491,12 +1534,20 @@ impl eframe::App for SteamApp {
             self.prefs.scroll_speed = f.scroll_speed;
             self.prefs.smooth_scroll = f.smooth_scroll;
             self.prefs.cap_fps = f.cap_fps;
+            if self.prefs.startup_status != f.startup_status {
+                self.prefs.startup_status = f.startup_status;
+                client::set_startup_status(f.startup_status);
+            }
             self.prefs.drm_host_ack = f.drm_host_ack;
             self.prefs.overlay_enabled = f.overlay_enabled;
             self.prefs.fps_counter = f.fps_counter;
             self.prefs.fps_high_contrast = f.fps_high_contrast;
             self.prefs.show_whats_new = f.show_whats_new;
             self.prefs.steam_profile_ui = f.steam_profile_ui;
+            if self.prefs.window_backdrop != f.window_backdrop {
+                self.prefs.window_backdrop = f.window_backdrop;
+                ctx.request_repaint();
+            }
             #[cfg(not(windows))]
             {
                 self.prefs.precompile_shaders = client::shaders::precompile();
@@ -2082,6 +2133,22 @@ mod tests {
         let json = serde_json::to_string(&prefs).unwrap();
         let restored: Prefs = serde_json::from_str(&json).unwrap();
         assert!(restored.small_mode);
+    }
+
+    #[test]
+    fn prefs_window_backdrop_defaults_off_and_roundtrips() {
+        use crate::backdrop::WindowBackdrop;
+
+        let legacy: Prefs = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.window_backdrop, WindowBackdrop::Off);
+        assert_eq!(Prefs::default().window_backdrop, WindowBackdrop::Off);
+
+        for mode in WindowBackdrop::ALL {
+            let prefs = Prefs { window_backdrop: mode, ..Default::default() };
+            let json = serde_json::to_string(&prefs).unwrap();
+            let restored: Prefs = serde_json::from_str(&json).unwrap();
+            assert_eq!(restored.window_backdrop, mode);
+        }
     }
 }
 

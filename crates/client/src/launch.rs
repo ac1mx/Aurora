@@ -376,9 +376,88 @@ fn select_launch_option<'a>(
     best.map(|(opt, _, _)| opt)
 }
 
+/// Can the installed `branch` start with this option?
+fn option_usable(opt: &model::LaunchOption, install_dir: &Path, branch: &str) -> bool {
+    opt.matches_branch(branch) && safe_install_rel(install_dir, &opt.executable).is_some_and(|p| p.is_file())
+}
+
+/// The player's choice among `candidates` ([`set_app_launch_entry`]) while it
+/// can start, else [`select_launch_option`]'s pick.
+fn chosen_launch_option<'a>(
+    app: AppId,
+    candidates: impl Iterator<Item = &'a model::LaunchOption> + Clone,
+    install_dir: &Path,
+    branch: &str,
+) -> Option<&'a model::LaunchOption> {
+    app_launch_entry(app)
+        .and_then(|key| candidates.clone().find(|o| launch_entry_key(o) == key && option_usable(o, install_dir, branch)))
+        .or_else(|| select_launch_option(candidates, install_dir, branch))
+}
+
 fn launch_option<'a>(app: &'a OwnedApp, install_dir: &Path) -> Option<&'a model::LaunchOption> {
     let branch = local::manage::installed_branch_for(app.app_id, install_dir);
-    select_launch_option(app.launch.iter().filter(|o| o.runs_on_this_os()), install_dir, &branch)
+    chosen_launch_option(app.app_id, app.launch.iter().filter(|o| o.runs_on_this_os()), install_dir, &branch)
+}
+
+/// Per-game choice among several launch entries (another renderer, a safe
+/// mode…), by [`launch_entry_key`].
+static LAUNCH_ENTRIES: Mutex<std::collections::BTreeMap<AppId, String>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// Identifies one of a game's launch entries: its command line.
+pub fn launch_entry_key(opt: &model::LaunchOption) -> String {
+    format!("{} {}", opt.executable, opt.arguments).trim().to_string()
+}
+
+pub fn set_app_launch_entries(map: std::collections::BTreeMap<AppId, String>) {
+    *LAUNCH_ENTRIES.lock().unwrap() = map;
+    *MODE_CACHE.lock().unwrap() = None;
+}
+
+/// Start this game with one of its launch entries; empty = automatic.
+pub fn set_app_launch_entry(app: AppId, key: &str) {
+    let mut map = LAUNCH_ENTRIES.lock().unwrap();
+    if key.is_empty() {
+        map.remove(&app);
+    } else {
+        map.insert(app, key.to_string());
+    }
+    drop(map);
+    // Another program can need another way to start (Steam DRM).
+    *MODE_CACHE.lock().unwrap() = None;
+}
+
+fn app_launch_entry(app: AppId) -> Option<String> {
+    LAUNCH_ENTRIES.lock().unwrap().get(&app).cloned()
+}
+
+/// The installed launch entries to choose from, for the build (Linux or
+/// Windows) that runs here.
+pub fn launch_entries(app: &OwnedApp, install_dir: &Path) -> Vec<model::LaunchOption> {
+    // The Properties window asks every frame; this reads Steam's config.
+    type Entries = (Instant, AppId, PathBuf, Vec<model::LaunchOption>);
+    static CACHE: Mutex<Option<Entries>> = Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap();
+    if let Some((at, id, path, entries)) = cache.as_ref()
+        && *id == app.app_id && path == install_dir && at.elapsed() < Duration::from_secs(5)
+    {
+        return entries.clone();
+    }
+    let entries = launch_entries_uncached(app, install_dir);
+    *cache = Some((Instant::now(), app.app_id, install_dir.to_path_buf(), entries.clone()));
+    entries
+}
+
+fn launch_entries_uncached(app: &OwnedApp, install_dir: &Path) -> Vec<model::LaunchOption> {
+    #[cfg(not(windows))]
+    let runs_here = {
+        let Ok(plan) = linux::plan(app, install_dir) else { return Vec::new() };
+        if plan.uses_proton() { linux::is_windows_option } else { linux::is_native_option }
+    };
+    #[cfg(windows)]
+    let runs_here = model::LaunchOption::runs_on_this_os;
+    let branch = local::manage::installed_branch_for(app.app_id, install_dir);
+    let mut seen = std::collections::HashSet::new();
+    app.launch.iter().filter(|o| runs_here(o) && option_usable(o, install_dir, &branch) && seen.insert(launch_entry_key(o))).cloned().collect()
 }
 
 fn executable(app: &OwnedApp, install_dir: &Path) -> Option<PathBuf> {
@@ -699,7 +778,7 @@ pub fn spawn_with_steamclient(app: &OwnedApp, install_dir: &Path, args: &LaunchA
     }
     apply_hotkey_env(&mut cmd);
     let ctrl_override = crate::pads::effective_controller_override(app.app_id, args.controller);
-    let ctrl_settings = crate::pads::settings();
+    let ctrl_settings = crate::pads::launch_settings(app, ctrl_override);
     for (k, v) in steam_input_env_vars(ctrl_override, &ctrl_settings, pads) {
         cmd.env(k, v);
     }
@@ -736,12 +815,12 @@ pub fn spawn_with_steamclient(app: &OwnedApp, install_dir: &Path, args: &LaunchA
 /// Start a non-Steam game the player added (program path, launch options).
 /// A path pasted with quotes ("Copy as path") works too.
 ///
-/// Linux: Windows programs run with Proton (the global choice, else Steam's
-/// default), in a prefix of their own like Steam's shortcuts; anything else
+/// Linux: Windows programs run with Proton (`proton`, the player's choice for
+/// this game, else the global choice, else Steam's default), in a prefix of their own like Steam's shortcuts; anything else
 /// runs directly (made executable first if it isn't). Windows: shortcuts,
 /// batch files and programs that need admin rights start through the shell,
 /// which gives no process to wait for (`None`).
-pub fn spawn_non_steam(exe: &str, args: &str, steam_app_id: Option<u32>) -> Result<Option<Child>, String> {
+pub fn spawn_non_steam(exe: &str, args: &str, steam_app_id: Option<u32>, proton: Option<&str>) -> Result<Option<Child>, String> {
     let exe = PathBuf::from(exe.trim().trim_matches('"'));
     if !exe.exists() {
         return Err(format!("{} doesn't exist", exe.display()));
@@ -750,13 +829,13 @@ pub fn spawn_non_steam(exe: &str, args: &str, steam_app_id: Option<u32>) -> Resu
     let opts = UserOptions::parse(args);
     #[cfg(not(windows))]
     {
-        let mut cmd = linux::non_steam(&exe, &opts.args, steam_app_id)?;
+        let mut cmd = linux::non_steam(&exe, &opts.args, steam_app_id, proton)?;
         cmd.current_dir(&dir);
         return opts.wrap(cmd).spawn().map(Some).map_err(|e| format!("couldn't start {}: {e}", exe.display()));
     }
     #[cfg(windows)]
     {
-        let _ = steam_app_id;
+        let _ = (steam_app_id, proton);
         let ext = exe.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         if ext == "exe" {
             let mut cmd = Command::new(&exe);
@@ -772,6 +851,17 @@ pub fn spawn_non_steam(exe: &str, args: &str, steam_app_id: Option<u32>) -> Resu
             tracing::warn!("launch options: variables and wrappers don't apply to {} (opened through the Windows shell)", exe.display());
         }
         win::shell_open(&exe, &opts.args_line(), &dir).map(|()| None)
+    }
+}
+
+/// Whether a non-Steam game runs with Proton: a Windows program, on Linux.
+pub fn non_steam_uses_proton(exe: &str) -> bool {
+    #[cfg(not(windows))]
+    return linux::is_windows_program(Path::new(exe.trim().trim_matches('"')));
+    #[cfg(windows)]
+    {
+        let _ = exe;
+        false
     }
 }
 
@@ -1238,6 +1328,10 @@ pub fn swap_begin_both(token: &str, dll64: Option<&Path>, dll32: Option<&Path>, 
         running: Default::default(),
     });
     let pid = std::process::id();
+    #[cfg(windows)]
+    if let Err(error) = crate::launch_query::ensure_queryable() {
+        tracing::warn!("A game may be unable to query Aurora’s process. Start Aurora normally from Explorer: {error}");
+    }
     let apply = (|| -> Result<(), String> {
         if let Some(d64) = dll64 {
             let s = d64.to_string_lossy().into_owned();
@@ -2941,19 +3035,19 @@ mod linux {
         o.executable.to_lowercase().ends_with(".exe") || o.executable.to_lowercase().ends_with(".bat")
     }
 
+    pub fn is_native_option(o: &LaunchOption) -> bool {
+        o.os_list.split(',').any(|x| x.trim() == "linux") || (o.os_list.is_empty() && !is_windows_exe(o))
+    }
+
+    pub fn is_windows_option(o: &LaunchOption) -> bool {
+        o.os_list.split(',').any(|x| x.trim() == "windows") || (o.os_list.is_empty() && is_windows_exe(o))
+    }
+
     /// The Linux and the Windows launch options, if the game has them.
     fn builds<'a>(app: &'a OwnedApp, install_dir: &Path) -> (Option<&'a LaunchOption>, Option<&'a LaunchOption>) {
         let branch = local::manage::installed_branch_for(app.app_id, install_dir);
-        let native = super::select_launch_option(
-            app.launch.iter().filter(|o| o.os_list.split(',').any(|x| x.trim() == "linux") || (o.os_list.is_empty() && !is_windows_exe(o))),
-            install_dir,
-            &branch,
-        );
-        let windows = super::select_launch_option(
-            app.launch.iter().filter(|o| o.os_list.split(',').any(|x| x.trim() == "windows") || (o.os_list.is_empty() && is_windows_exe(o))),
-            install_dir,
-            &branch,
-        )
+        let native = super::chosen_launch_option(app.app_id, app.launch.iter().filter(|o| is_native_option(o)), install_dir, &branch);
+        let windows = super::chosen_launch_option(app.app_id, app.launch.iter().filter(|o| is_windows_option(o)), install_dir, &branch)
         .or_else(|| super::select_launch_option(app.launch.iter().filter(|o| o.os_list.is_empty()), install_dir, &branch));
         (native, windows)
     }
@@ -3008,7 +3102,7 @@ mod linux {
     }
 
     /// A Windows program (by extension, or a PE file's "MZ")?
-    fn is_windows_program(exe: &Path) -> bool {
+    pub fn is_windows_program(exe: &Path) -> bool {
         let ext = exe.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         if matches!(ext.as_str(), "exe" | "bat" | "cmd" | "msi" | "com") {
             return true;
@@ -3033,17 +3127,22 @@ mod linux {
         (fnv_id, aurora_dir)
     }
 
+    /// The Proton for a non-Steam game: the player's choice for it, then their
+    /// global choice in Aurora, then Steam's mapping, then the best installed.
+    pub fn non_steam_tool(root: &Path, id: u32, proton: Option<&str>) -> Option<CompatTool> {
+        let find = |name: &str| compat::compat_tools(root).into_iter().find(|t| t.name.eq_ignore_ascii_case(name));
+        proton.and_then(find).or_else(|| super::proton_override().as_deref().and_then(find)).or_else(|| compat::tool_for(root, id))
+    }
+
     /// The command for a non-Steam game (see `super::spawn_non_steam`).
-    pub fn non_steam(exe: &Path, args: &[String], steam_app_id: Option<u32>) -> Result<Command, String> {
+    pub fn non_steam(exe: &Path, args: &[String], steam_app_id: Option<u32>, proton: Option<&str>) -> Result<Command, String> {
         use std::os::unix::process::CommandExt;
         let mut cmd = if is_windows_program(exe) {
             let root = local::find_steam_root().ok_or("Windows games need a Steam install for Proton")?;
             let aurora_data = directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust").ok_or("no data folder")?.data_dir().to_path_buf();
             let resolved_id = steam_app_id.filter(|&id| id != 0).or_else(|| local::shortcuts::app_id_for_exe(&root, None, exe));
             let (id, data) = resolve_non_steam_compat(exe, &root, &aurora_data, resolved_id);
-            let tool = super::proton_override()
-                .and_then(|name| compat::compat_tools(&root).into_iter().find(|t| t.name.eq_ignore_ascii_case(&name)))
-                .or_else(|| compat::tool_for(&root, id))
+            let tool = non_steam_tool(&root, id, proton)
                 .ok_or("No Proton is installed. Install one in Steam (Library → Tools → Proton).")?;
             std::fs::create_dir_all(&data).map_err(|e| format!("couldn't create the Proton prefix: {e}"))?;
             tracing::info!("launching non-Steam game {} with {}", exe.display(), tool.display);
@@ -3685,6 +3784,45 @@ mod tests {
     }
 
     #[test]
+    fn a_chosen_launch_entry_starts_while_it_is_installed() {
+        let dir = std::env::temp_dir().join(format!("sir-launch-entry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["game", "game-vk"] {
+            std::fs::write(dir.join(f), b"").unwrap();
+        }
+        let os = if cfg!(windows) { "windows" } else if cfg!(target_os = "macos") { "macos" } else { "linux" };
+        let opt = |exe: &str, args: &str, os: &str| model::LaunchOption { executable: exe.into(), arguments: args.into(), os_list: os.into(), ..Default::default() };
+        let mut beta = opt("game", "-beta", os);
+        beta.beta_key = "beta".into();
+        let app = OwnedApp {
+            app_id: 4_000_000_214,
+            launch: vec![opt("game", "", os), opt("game-vk", "", os), opt("game", "-safe", os), opt("gone", "", os), opt("game", "", os), beta, opt("game", "-other", "other")],
+            ..Default::default()
+        };
+        let picked = || launch_option(&app, &dir).map(launch_entry_key).unwrap();
+        #[cfg(target_os = "linux")]
+        assert_eq!(launch_entries(&app, &dir).iter().map(launch_entry_key).collect::<Vec<_>>(), ["game", "game-vk", "game -safe"]);
+        #[cfg(target_os = "linux")]
+        assert!(launch_entries(&app, &dir.join("missing")).is_empty());
+        assert_eq!(picked(), "game");
+        set_app_launch_entry(app.app_id, "game-vk");
+        assert_eq!(picked(), "game-vk");
+        #[cfg(target_os = "linux")]
+        assert_eq!(linux::plan(&app, &dir).unwrap().exe(&dir), dir.join("game-vk"));
+        // Not on disk, another branch's, or no longer offered: automatic.
+        for other in ["gone", "game -beta", "removed.exe"] {
+            set_app_launch_entry(app.app_id, other);
+            assert_eq!(picked(), "game");
+        }
+        set_app_launch_entry(app.app_id, "game -safe");
+        assert_eq!(picked(), "game -safe");
+        set_app_launch_entry(app.app_id, "");
+        assert_eq!(picked(), "game");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn executable_follows_installed_manifest_branch() {
         let root = std::env::temp_dir().join(format!("sir-manifest-branch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -4104,6 +4242,36 @@ mod tests {
 
     #[cfg(not(windows))]
     #[test]
+    fn non_steam_game_uses_its_own_proton() {
+        let root = std::env::temp_dir().join(format!("sir-nonsteam-tool-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for name in ["GE-Test-A", "GE-Test-B"] {
+            let dir = root.join("compatibilitytools.d").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("proton"), "").unwrap();
+            std::fs::write(
+                dir.join("compatibilitytool.vdf"),
+                format!("\"compatibilitytools\" {{ \"compat_tools\" {{ \"{name}\" {{ \"install_path\" \".\" \"display_name\" \"{name}\" }} }} }}"),
+            )
+            .unwrap();
+        }
+        let id = 3_000_000_123;
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::write(
+            root.join("config/config.vdf"),
+            format!("\"InstallConfigStore\" {{ \"Software\" {{ \"Valve\" {{ \"Steam\" {{ \"CompatToolMapping\" {{ \"{id}\" {{ \"name\" \"GE-Test-A\" }} }} }} }} }} }}"),
+        )
+        .unwrap();
+        let tool = |choice| linux::non_steam_tool(&root, id, choice).unwrap().name;
+        // No choice: Steam's mapping. A choice wins over it, unless it was uninstalled.
+        assert_eq!(tool(None), "GE-Test-A");
+        assert_eq!(tool(Some("ge-test-b")), "GE-Test-B");
+        assert_eq!(tool(Some("GE-Removed")), "GE-Test-A");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
     fn non_steam_compat_prefers_steam_prefix() {
         let base = std::env::temp_dir().join(format!("sir-nonsteam-compat-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -4166,7 +4334,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
         let opts = format!("AURORA_T=on '{}' %command% -a \"b c\"", wrapper.display());
-        let mut child = spawn_non_steam(&game.to_string_lossy(), &opts, None).unwrap().unwrap();
+        let mut child = spawn_non_steam(&game.to_string_lossy(), &opts, None, None).unwrap().unwrap();
         assert!(child.wait().unwrap().success());
         assert_eq!(std::fs::read_to_string(&out).unwrap().trim(), "on yes -a b c");
         let _ = std::fs::remove_dir_all(dir);

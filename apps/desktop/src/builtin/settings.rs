@@ -80,6 +80,8 @@ impl FpsCorner {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AppFlags {
     pub close_to_tray: bool,
+    /// The system's title bar and borders instead of our own.
+    pub system_title_bar: bool,
     pub ask_account: bool,
     /// Master switch: keep games updated automatically (like Steam's).
     pub auto_updates: bool,
@@ -94,6 +96,8 @@ pub struct AppFlags {
     pub smooth_scroll: bool,
     /// Draw the main window at most 60 times a second.
     pub cap_fps: bool,
+    /// The status to sign in with (`None`: the one used last).
+    pub startup_status: Option<model::PersonaState>,
     /// The one-time Steam-DRM launch notice has been shown and accepted.
     pub drm_host_ack: bool,
     /// Enable the in-game overlay.
@@ -105,6 +109,8 @@ pub struct AppFlags {
     /// Show the "What's new" news shelf on the library home.
     pub show_whats_new: bool,
     pub steam_profile_ui: bool,
+    /// Opt-in Windows DWM glass backdrop (Mica, Acrylic, Mica Alt).
+    pub window_backdrop: crate::backdrop::WindowBackdrop,
 }
 
 pub type SharedFlags = std::sync::Arc<std::sync::Mutex<AppFlags>>;
@@ -213,7 +219,7 @@ impl Extension for Settings {
                 w::centered(ui, 820.0, 32.0, |ui| match self.section {
                     Section::Account if self.acct.view != Default::default() => self.acct.show(ui, &t, ctx),
                     Section::Account => account(ui, &t, ctx, &mut self.acct),
-                    Section::Friends => friends_chat(ui, &t, ctx),
+                    Section::Friends => friends_chat(ui, &t, ctx, &self.flags),
                     Section::Family => self.acct.family(ui, &t, ctx),
                     Section::Security => security(ui, &t, ctx, &mut self.acct),
                     Section::Notifications => notifications(ui, &t, &self.flags),
@@ -221,7 +227,7 @@ impl Extension for Settings {
                     Section::Downloads => downloads(ui, &t, ctx, &self.flags),
                     Section::Cloud => cloud(ui, &t, &self.flags),
                     Section::Accessibility => accessibility(ui, &t, ctx, &self.flags),
-                    Section::Appearance => appearance(ui, &t, ctx, &self.themes, &mut self.confirm_uninstall, &mut self.option_hex_bufs),
+                    Section::Appearance => appearance(ui, &t, ctx, &self.flags, &self.themes, &mut self.confirm_uninstall, &mut self.option_hex_bufs),
                     Section::Plugins => {
                         w::page_title(ui, &t, t!("Plugins"), Some(t!("Scripts you install yourself. Each one runs in a sandbox and only gets the permissions you approve.")));
                         ctx.settings_for("plugins", ui);
@@ -349,8 +355,31 @@ fn account(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, pages: &mut super::settings_ac
     });
 }
 
-fn friends_chat(ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
+/// The name of a "Status when Aurora starts" choice.
+pub(crate) fn startup_status_label(s: Option<model::PersonaState>) -> String {
+    s.map_or_else(|| t!("Same as last time").to_string(), |s| i18n::tr_dyn(s.label()).to_string())
+}
+
+fn startup_status(ui: &mut Ui, t: &Theme, flags: &SharedFlags) {
+    let mut status = flags.lock().unwrap().startup_status;
+    egui::Frame::new().fill(t.surface).corner_radius(t.corner_small()).inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(w::text_medium(t!("Status when Aurora starts"), 14.0, t.text));
+        ui.add(egui::Label::new(w::text(t!("With Invisible, friends see you as offline, and you can still chat."), 12.5, t.text_dim)).wrap());
+        ui.add_space(6.0);
+        egui::ComboBox::from_id_salt("startup-status").selected_text(startup_status_label(status)).width(220.0).show_ui(ui, |ui| {
+            for s in std::iter::once(None).chain(model::PersonaState::SELECTABLE.map(Some)) {
+                ui.selectable_value(&mut status, s, startup_status_label(s));
+            }
+        });
+    });
+    ui.add_space(6.0);
+    flags.lock().unwrap().startup_status = status;
+}
+
+fn friends_chat(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, flags: &SharedFlags) {
     w::page_title(ui, t, t!("Friends & Chat"), None);
+    startup_status(ui, t, flags);
     let code = (ctx.state.steam_id & 0xFFFF_FFFF).to_string();
     if info_row(ui, t, t!("Your friend code"), &code, Some(t!("Copy"))) {
         ui.ctx().copy_text(code);
@@ -616,6 +645,7 @@ fn appearance(
     ui: &mut Ui,
     t: &Theme,
     ctx: &mut Ctx,
+    flags: &SharedFlags,
     themes_state: &crate::app::SharedThemeManager,
     confirm_uninstall: &mut Option<String>,
     option_hex_bufs: &mut std::collections::HashMap<String, String>,
@@ -711,6 +741,26 @@ fn appearance(
     if let Some(err) = script_error {
         ui.add_space(10.0);
         theme_warning_banner(ui, t, "theme.rhai script error", &err);
+    }
+
+    #[cfg(not(windows))]
+    let _ = flags;
+    #[cfg(windows)]
+    {
+        ui.add_space(14.0);
+        w::card(t).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(w::text_semibold(t!("Window backdrop"), 15.0, t.text));
+            ui.add_space(8.0);
+            let mut f = flags.lock().unwrap();
+            ui.horizontal_wrapped(|ui| {
+                for mode in crate::backdrop::WindowBackdrop::ALL {
+                    if w::chip(ui, t, mode.label(), f.window_backdrop == mode).clicked() {
+                        f.window_backdrop = mode;
+                    }
+                }
+            });
+        });
     }
 
     ui.add_space(16.0);
@@ -1052,6 +1102,7 @@ fn interface(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, flags: &SharedFlags, handler
         };
         row(ui, t!("Close to tray"), t!("Keep Aurora running in the system tray when you close the window."), &mut f.close_to_tray);
         row(ui, t!("Ask which account to use"), t!("Show the account picker at startup instead of signing in automatically."), &mut f.ask_account);
+        row(ui, t!("Use the system title bar"), t!("Show your system's title bar and window borders instead of Aurora's own."), &mut f.system_title_bar);
     });
     *flags.lock().unwrap() = f;
     if cfg!(windows) {

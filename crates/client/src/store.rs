@@ -13,7 +13,7 @@
 //! Legacy tokens stored inline in `accounts.json` are also migrated
 //! automatically on first load.
 
-use model::SteamId;
+use model::{PersonaState, SteamId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -26,6 +26,9 @@ pub struct SavedAccount {
     pub persona_name: String,
     #[serde(default)]
     pub avatar_hash: Option<String>,
+    /// The status the player chose last, set again at the next sign-in.
+    #[serde(default)]
+    pub persona_state: Option<PersonaState>,
     /// From the credential store ([`credentials`]); empty from [`load`] and
     /// [`find`]. Read from old plaintext files only to move it out of them.
     #[serde(default, skip_serializing)]
@@ -42,6 +45,7 @@ impl std::fmt::Debug for SavedAccount {
             .field("steam_id", &self.steam_id)
             .field("persona_name", &self.persona_name)
             .field("avatar_hash", &self.avatar_hash)
+            .field("persona_state", &self.persona_state)
             .field("refresh_token", &"[REDACTED]")
             .field("guard_data", &self.guard_data.as_ref().map(|_| "[REDACTED]"))
             .finish()
@@ -373,6 +377,9 @@ fn upsert_with(dir: &Path, backend: &impl SecretBackend, mut acc: SavedAccount) 
         if acc.avatar_hash.is_none() {
             acc.avatar_hash = old.avatar_hash.clone();
         }
+        if acc.persona_state.is_none() {
+            acc.persona_state = old.persona_state;
+        }
     }
     list.retain(|a| !a.account_name.eq_ignore_ascii_case(&acc.account_name));
     list.insert(0, acc);
@@ -597,6 +604,7 @@ mod tests {
             steam_id: 76561198000000001,
             persona_name: "Alice".into(),
             avatar_hash: None,
+            persona_state: None,
             refresh_token: "eyJhbGciOi.secret_refresh".into(),
             guard_data: Some("guard_machine_secret".into()),
         };
@@ -723,6 +731,7 @@ mod tests {
             steam_id: 76561198000000001,
             persona_name: "Alice".into(),
             avatar_hash: Some("deadbeef".into()),
+            persona_state: None,
             refresh_token: token.into(),
             guard_data: guard.map(str::to_string),
         }
@@ -743,6 +752,20 @@ mod tests {
         update_with(&dir, &UnexpectedKeyring, "alice", |acc| acc.persona_name = "changed".into());
         assert_eq!(find_with(&dir, &UnexpectedKeyring, "alice").unwrap().persona_name, "changed");
         assert_eq!(credentials_with(&dir, &UnexpectedKeyring, "Alice").unwrap().refresh_token, "fallback");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn chosen_status_survives_a_restart_and_a_new_sign_in() {
+        let dir = temp_store_dir("persona-state");
+        let keyring = MockKeyring::available();
+        upsert_with(&dir, &keyring, sample_account("Alice", "tok-1", None));
+        assert_eq!(find_with(&dir, &keyring, "alice").unwrap().persona_state, None);
+        update_with(&dir, &keyring, "alice", |a| a.persona_state = Some(PersonaState::Invisible));
+        assert_eq!(find_with(&dir, &keyring, "alice").unwrap().persona_state, Some(PersonaState::Invisible));
+        // A password or QR sign-in doesn't know the status: the saved one stays.
+        upsert_with(&dir, &keyring, sample_account("Alice", "tok-2", None));
+        assert_eq!(find_with(&dir, &keyring, "alice").unwrap().persona_state, Some(PersonaState::Invisible));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -51,6 +51,7 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context) {
     let mut close = false;
     let mut stop = false;
     ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("launch-popup"), builder, |ui, _| {
+        crate::backdrop::solid_base(ui, &t);
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(t.chrome).stroke(Stroke::new(1.0, t.border)).inner_margin(Margin::same(18)))
             .show(ui, |ui| {

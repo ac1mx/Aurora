@@ -251,6 +251,7 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context) {
         let mut close = (m.had_focus && focused == Some(false)) || ui.input(|i| i.key_pressed(egui::Key::Escape));
         let data = m.data.clone();
         let t = data.theme.clone();
+        crate::backdrop::solid_base(ui, &t);
         let mut picked = None;
         let mut used = 0.0;
         // Fill the whole window (Windows rounds its corners itself); a rounded

@@ -70,6 +70,8 @@ pub(crate) enum ChatTarget {
 pub(crate) enum Page {
     Tab(Tab),
     Game(AppId),
+    /// A non-Steam game, by its place in the library's list.
+    NonSteam(usize),
     GameManage(AppId),
     Controller(AppId),
     Notifications,
@@ -147,7 +149,10 @@ pub(crate) enum LibraryFilter {
 }
 
 pub(crate) struct LibraryEntry {
+    /// 0 for a non-Steam game.
     pub id: AppId,
+    /// A non-Steam game's place in the library's list.
+    pub non_steam: Option<usize>,
     pub name: String,
     pub installed: bool,
     pub runs: bool,

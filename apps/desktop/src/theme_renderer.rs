@@ -512,6 +512,9 @@ fn render_shell_node(rctx: &mut ShellRenderCtx<'_, '_, '_>, ui: &mut Ui, node: &
             ui.label(egui::RichText::new(text).font(font).color(color));
         }
 
+        // The system's title bar has its own close, minimize and maximize.
+        Node::Button { action, .. } if action.starts_with("window:") && crate::chrome::system_frame(ui.ctx()) => {}
+
         Node::Button { label, icon, action, style } => {
             let resp = render_styled_button(ui, &t, label, icon.as_deref(), style);
             if resp.clicked() {

@@ -17,6 +17,8 @@ pub mod read_cache;
 pub mod ingame;
 pub mod ipc;
 mod launch;
+#[cfg(windows)]
+mod launch_query;
 #[cfg(not(windows))]
 pub mod shaders;
 mod installscript;
@@ -75,9 +77,10 @@ pub use pads::{
     set_settings as set_controller_settings, settings as controller_settings, subscribe_launcher_pads,
     trigger_touchpad_haptic, trigger_test_rumble, virtual_pad_available, virtual_pad_backend, virtual_pad_hint,
 };
-pub use launch::{LaunchArgs, LaunchMode, LaunchRoute, STEAM_DRM, acknowledge_anti_cheat, app_launch_route, app_overlay_enabled, mode as launch_mode, mode_cached as launch_mode_cached, mode_peek as launch_mode_peek, overlay_enabled, proton_builds, proton_override, app_proton, app_protons, default_proton, native_build, NATIVE, DEFAULT_PROTON, non_steam_compat_data, safe_connect_args, set_app_launch_route, set_app_launch_routes, set_app_overlay, set_app_proton, set_app_protons, set_anti_cheat_acknowledged, set_overlay_disabled_apps, set_overlay_enabled, set_overlay_hotkeys, set_prefer_official as launch_through_steam, set_proton_override, set_steam_setting, steam_setting, steam_settings_locked, SteamSetting, apply_steam_prefs, gameplay_downloads, set_gameplay_downloads, spawn_non_steam};
+pub use launch::{LaunchArgs, LaunchMode, LaunchRoute, STEAM_DRM, acknowledge_anti_cheat, app_launch_route, app_overlay_enabled, mode as launch_mode, mode_cached as launch_mode_cached, mode_peek as launch_mode_peek, overlay_enabled, proton_builds, proton_override, app_proton, app_protons, default_proton, launch_entries, launch_entry_key, native_build, set_app_launch_entries, set_app_launch_entry, NATIVE, DEFAULT_PROTON, non_steam_compat_data, non_steam_uses_proton, safe_connect_args, set_app_launch_route, set_app_launch_routes, set_app_overlay, set_app_proton, set_app_protons, set_anti_cheat_acknowledged, set_overlay_disabled_apps, set_overlay_enabled, set_overlay_hotkeys, set_prefer_official as launch_through_steam, set_proton_override, set_steam_setting, steam_setting, steam_settings_locked, SteamSetting, apply_steam_prefs, gameplay_downloads, set_gameplay_downloads, spawn_non_steam};
 pub use state::State;
 pub use store::SavedAccount;
+pub use session::set_startup_status;
 
 use model::{
     AppId, ChatGroup, ChatGroupMember, ChatMessage, ChatRoomChannel, ChatRoomId, GroupBanInfo, GroupChatId, GroupInviteInfo, GroupInviteLink,
@@ -346,6 +349,8 @@ pub enum Command {
     DownloadRegion { cell_id: Option<u32>, host: Option<String> },
     /// Speed limit (KB/s, 0 = none) and parallel chunk downloads.
     DownloadLimits { limit_kbps: u64, concurrency: u32 },
+    /// How often to look for new game builds while signed in; 0 turns it off.
+    UpdateCheckInterval { minutes: u32 },
     /// Unsubscribe from a workshop item (Steam removes it from the game).
     UnsubscribeWorkshop { app_id: AppId, file_id: u64 },
     /// Browse a game's Workshop. `query_type` is Steam's
@@ -541,6 +546,7 @@ impl std::fmt::Debug for Command {
             Command::ProbeRegions => f.write_str("ProbeRegions"),
             Command::DownloadRegion { cell_id, host } => f.debug_struct("DownloadRegion").field("cell_id", cell_id).field("host", host).finish(),
             Command::DownloadLimits { limit_kbps, concurrency } => f.debug_struct("DownloadLimits").field("limit_kbps", limit_kbps).field("concurrency", concurrency).finish(),
+            Command::UpdateCheckInterval { minutes } => f.debug_struct("UpdateCheckInterval").field("minutes", minutes).finish(),
             Command::UnsubscribeWorkshop { app_id, file_id } => f.debug_struct("UnsubscribeWorkshop").field("app_id", app_id).field("file_id", file_id).finish(),
             Command::WorkshopQuery { request_id, app_id, query_type, page, search, days, tags } => f.debug_struct("WorkshopQuery").field("request_id", request_id).field("app_id", app_id).field("query_type", query_type).field("page", page).field("search", search).field("days", days).field("tags", tags).finish(),
             Command::WorkshopSubscribe { app_id, file_id } => f.debug_struct("WorkshopSubscribe").field("app_id", app_id).field("file_id", file_id).finish(),

@@ -5,7 +5,7 @@ use auth::{Device, Guard, PendingAuth};
 use model::{AppId, OwnedApp, Persona, PersonaState, Relationship, SteamId};
 use net::{Connection, Packet, emsg, eresult};
 use proto::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -386,6 +386,7 @@ async fn session(login: Login, cmds: &mut Cmds, sink: &Sink, next: &mut Option<C
                 steam_id: tokens.steam_id,
                 persona_name: String::new(),
                 avatar_hash: None,
+                persona_state: None,
                 refresh_token: tokens.refresh_token,
                 guard_data: tokens.guard_data,
             }
@@ -402,6 +403,7 @@ async fn session(login: Login, cmds: &mut Cmds, sink: &Sink, next: &mut Option<C
                 steam_id: tokens.steam_id,
                 persona_name: String::new(),
                 avatar_hash: None,
+                persona_state: None,
                 refresh_token: tokens.refresh_token,
                 guard_data: tokens.guard_data,
             }
@@ -495,6 +497,18 @@ fn cloud_lock(account: SteamId, app: AppId) -> std::sync::Arc<tokio::sync::Mutex
     lock
 }
 
+/// How often to ask Steam for new game builds while signed in, until the
+/// app sets its own interval.
+const DEFAULT_UPDATE_CHECK: Duration = Duration::from_secs(60 * 60);
+
+/// The update-check timer for this interval; the first check waits a full period.
+fn update_check_timer(every: Option<Duration>) -> Option<tokio::time::Interval> {
+    let every = every.filter(|d| !d.is_zero())?;
+    let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    Some(timer)
+}
+
 /// Data the online loop keeps between messages.
 struct Online {
     conn: Connection,
@@ -543,6 +557,15 @@ struct Online {
     apps_fresh: bool,
     /// Only the newest license snapshot may replace the library.
     license_revision: u64,
+    /// Owned packages and their access tokens, as Steam last sent them on
+    /// this connection, with each package's acquisition time.
+    licenses: Vec<(u32, u64)>,
+    acquired: BTreeMap<u32, u64>,
+    /// How often to look for new game builds while signed in (`None`: never).
+    update_check: Option<Duration>,
+    /// The library being asked from Steam (again after a failure), stopped
+    /// when a newer request, a new connection or a sign-out replaces it.
+    library_load: tokio::task::JoinSet<()>,
     /// Games whose files are being verified, with the check's progress.
     verifying: HashMap<AppId, std::sync::Arc<local::manage::Progress>>,
     limit_kbps: u64,
@@ -581,7 +604,8 @@ struct Online {
     /// When Steam last sent anything (to spot a connection gone silent).
     last_rx: std::time::Instant,
     probing: bool,
-    /// The status the player chose (set again after reconnecting).
+    /// The status the player chose (set again after reconnecting
+    /// and at the next sign-in).
     persona_state: PersonaState,
     /// Games running while not connected: (start, in offline mode).
     unconnected_play: HashMap<AppId, (u64, bool)>,
@@ -688,6 +712,10 @@ async fn online(
         downloads_restored: false,
         apps_fresh: false,
         license_revision: 0,
+        licenses: Vec::new(),
+        acquired: BTreeMap::new(),
+        update_check: Some(DEFAULT_UPDATE_CHECK),
+        library_load: Default::default(),
         verifying: HashMap::new(),
         active: None,
         limit_kbps: 0,
@@ -709,7 +737,8 @@ async fn online(
         generation: 0,
         last_rx: std::time::Instant::now(),
         probing: false,
-        persona_state: PersonaState::Online,
+        // From the store: `account` lacks it after a password or QR sign-in.
+        persona_state: starting_status(startup_status(), store::find(&account.account_name).and_then(|a| a.persona_state)),
         unconnected_play: HashMap::new(),
         auto_paused: false,
         auto_downloads: true,
@@ -739,6 +768,7 @@ async fn online(
     let mut connecting = false;
     let mut hb = tokio::time::interval(Duration::from_secs(info.heartbeat.clamp(5, 60) as u64));
     hb.tick().await;
+    let mut update_tick = update_check_timer(st.update_check);
 
     if offline_start {
         match offline::load_account(me) {
@@ -954,6 +984,7 @@ async fn online(
                 }
                 Some(Command::SetPersonaState(s)) => {
                     st.persona_state = s;
+                    store::update(&st.account, |a| a.persona_state = Some(s));
                     let _ = set_persona(&conn, s);
                 }
                 Some(Command::JoinRunningGame { app_id, friend, connect }) => {
@@ -1751,6 +1782,13 @@ async fn online(
                         p.limit_kbps.store(limit_kbps, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
+                Some(Command::UpdateCheckInterval { minutes }) => {
+                    let every = (minutes > 0).then(|| Duration::from_secs(u64::from(minutes) * 60));
+                    if every != st.update_check {
+                        st.update_check = every;
+                        update_tick = update_check_timer(every);
+                    }
+                }
                 Some(Command::UnsubscribeWorkshop { app_id, file_id }) => st.unsubscribe(app_id, file_id, sink),
                 Some(Command::WorkshopQuery { request_id, app_id, query_type, page, search, days, tags }) => {
                     st.workshop_query(request_id, app_id, query_type, page, search, days, tags, sink)
@@ -1947,7 +1985,9 @@ async fn online(
                     }
                 }
                 let had_rp = st.rich_presence.remove(&app_id).is_some_and(|p| !p.is_empty());
-                if st.remove_playing(app_id) && st.link == Link::Online && !st.playing_blocked {
+                // An empty list goes out even while blocked: the resync after a
+                // block skips it, and Steam would keep the closed game.
+                if st.remove_playing(app_id) && st.link == Link::Online && (!st.playing_blocked || st.playing.is_empty()) {
                     if had_rp && !st.playing.is_empty() {
                         let broadcast = rich_presence_broadcast_targets(&st.friends, &st.personas);
                         crate::ipc::rich_presence(&conn, app_id, &[], &broadcast);
@@ -2022,6 +2062,31 @@ async fn online(
                     }
                 }
             }
+            // Steam only sends licenses at sign-in; new builds are found by asking.
+            _ = async {
+                match update_tick.as_mut() {
+                    Some(timer) => {
+                        timer.tick().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                while st.library_load.try_join_next().is_some() {}
+                if st.link == Link::Online && st.apps_fresh && !st.licenses.is_empty() && st.library_load.is_empty() {
+                    // Same stamp as the license list it came from: a newer list
+                    // or connection still wins over this refresh.
+                    let stamp = (st.generation, st.license_revision);
+                    let (conn, licenses, acquired, tx, me) = (st.conn.clone(), st.licenses.clone(), st.acquired.clone(), apps_tx.clone(), st.me);
+                    st.library_load.spawn(async move {
+                        match pics::resolve(&conn, &licenses, &acquired, me).await {
+                            Ok(apps) => {
+                                let _ = tx.send((stamp, Ok(apps)));
+                            }
+                            Err(e) => tracing::warn!("update check failed: {e}"),
+                        }
+                    });
+                }
+            }
             _ = hb.tick() => {
                 if st.link == Link::Online {
                     if conn.send(emsg::CLIENT_HEARTBEAT, &CMsgClientHeartBeat { send_reply: Some(false) }).is_err() {
@@ -2051,6 +2116,30 @@ async fn sleep_until(at: Option<tokio::time::Instant>) {
         Some(t) => tokio::time::sleep_until(t).await,
         None => std::future::pending().await,
     }
+}
+
+static STARTUP_STATUS: std::sync::Mutex<Option<PersonaState>> = std::sync::Mutex::new(None);
+
+/// The status to sign in with, whatever it was last time (`None`: as last time).
+pub fn set_startup_status(s: Option<PersonaState>) {
+    *STARTUP_STATUS.lock().unwrap() = s;
+}
+
+fn startup_status() -> Option<PersonaState> {
+    *STARTUP_STATUS.lock().unwrap()
+}
+
+fn starting_status(setting: Option<PersonaState>, last: Option<PersonaState>) -> PersonaState {
+    setting.or(last).unwrap_or(PersonaState::Online)
+}
+
+#[cfg(test)]
+#[test]
+fn startup_setting_wins_over_the_last_status() {
+    use PersonaState::*;
+    assert_eq!(starting_status(None, None), Online);
+    assert_eq!(starting_status(None, Some(Away)), Away);
+    assert_eq!(starting_status(Some(Invisible), Some(Online)), Invisible);
 }
 
 fn set_persona(conn: &Connection, s: PersonaState) -> Result<(), Error> {
@@ -2109,12 +2198,31 @@ fn rich_presence_broadcast_targets(
     ids
 }
 
+/// Whether a friend from Steam's friends list needs their persona requested.
+/// The full list comes once per connection: ask for everyone then, since the
+/// personas we have are from before (a lost connection, the offline cache) and
+/// Steam sends a new connection no updates for friends it didn't ask about.
+/// Later changes to the list only need the friends we don't know yet.
+fn needs_persona(incremental: bool, known: Option<&Persona>) -> bool {
+    !incremental || known.is_none_or(|p| p.name.is_empty())
+}
+
 fn is_individual(id: SteamId) -> bool {
     (id >> 52) & 0xF == 1
 }
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Why a game that isn't in the library can't start. `loaded`: the library is
+/// complete (or offline, where nothing more will come), so waiting won't help.
+fn missing_app_message(loaded: bool) -> &'static str {
+    if loaded {
+        "Steam doesn't list this game in your library, so Aurora can't start it. Check that you're signed in to the account that owns it."
+    } else {
+        "Library is still loading, try again in a moment"
+    }
 }
 
 impl Online {
@@ -2128,6 +2236,7 @@ impl Online {
         match p.emsg {
             emsg::CLIENT_LICENSE_LIST => {
                 let list: CMsgClientLicenseList = p.body()?;
+                let acquired = crate::license::acquisition_times(&list, self.me);
                 let licenses = match crate::license::owned_packages(list, self.me) {
                     Ok(licenses) => licenses,
                     Err(e) => {
@@ -2138,10 +2247,31 @@ impl Online {
                 self.license_revision += 1;
                 let stamp = (self.generation, self.license_revision);
                 sink(Event::Licenses { count: licenses.len() });
+                self.licenses = licenses.clone();
+                self.acquired = acquired.clone();
                 let (conn, tx, me) = (self.conn.clone(), apps_tx.clone(), self.me);
-                tokio::spawn(async move {
-                    let result = if licenses.is_empty() { Ok(Vec::new()) } else { pics::resolve(&conn, &licenses, me).await };
-                    let _ = tx.send((stamp, result));
+                // Drop any previous refresh and its retry timer. Already queued
+                // replies are checked against both connection and license revision.
+                self.library_load = Default::default();
+                self.library_load.spawn(async move {
+                    let mut attempt = 0u32;
+                    loop {
+                        let result = if licenses.is_empty() { Ok(Vec::new()) } else { pics::resolve(&conn, &licenses, &acquired, me).await };
+                        match result {
+                            Ok(apps) => {
+                                let _ = tx.send((stamp, Ok(apps)));
+                                return;
+                            }
+                            Err(e) => {
+                                tracing::warn!("could not load the library: {e}");
+                                if attempt == 0 && tx.send((stamp, Err(e))).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        attempt = attempt.saturating_add(1);
+                        tokio::time::sleep(Duration::from_secs(u64::from(backoff(attempt)))).await;
+                    }
                 });
             }
             emsg::CLIENT_FRIENDS_LIST => {
@@ -2159,8 +2289,7 @@ impl Online {
                     if rel == Relationship::None {
                         self.friends.remove(&id);
                     } else {
-                        // Unknown, or known without a name (e.g. from the offline cache).
-                        if self.personas.get(&id).is_none_or(|p| p.name.is_empty()) {
+                        if needs_persona(list.bincremental(), self.personas.get(&id)) {
                             new_ids.push(id);
                         }
                         self.friends.insert(id, rel);
@@ -3358,11 +3487,7 @@ impl Online {
             return Ok(());
         }
         let Some(app) = self.app_for_launch(app_id) else {
-            sink(Event::Error(if self.apps_fresh || self.link != Link::Online {
-                "Steam has no record of this game for your account, so it can't be started from here.".into()
-            } else {
-                "Library is still loading, try again in a moment".into()
-            }));
+            sink(Event::Error(missing_app_message(self.apps_fresh || self.link == Link::Offline).into()));
             return Ok(());
         };
         if self.running.contains_key(&app_id) {
@@ -3494,7 +3619,7 @@ impl Online {
                     Err("steamclient DLL missing".to_string())
                 };
                 let ctrl_override = crate::pads::effective_controller_override(app_id, args.controller);
-                let input_decision = crate::pads::resolve_steam_input(ctrl_override, &crate::pads::settings().families);
+                let input_decision = crate::pads::resolve_steam_input(ctrl_override, &crate::pads::launch_settings(app, ctrl_override).families);
                 let pads = (swapped.is_ok() && input_decision.enabled && input_decision.use_shm_bridge)
                     .then(crate::pads::start)
                     .flatten();
@@ -4192,7 +4317,11 @@ impl Online {
             self.save_cache();
         }
         self.conn = Connection::closed();
+        // The next connection brings the licenses again.
+        self.library_load.abort_all();
         self.generation += 1;
+        self.licenses.clear();
+        self.acquired.clear();
         self.probing = false;
         self.from_offline = false;
         self.playing_blocked = false;
@@ -4217,6 +4346,8 @@ impl Online {
         tracing::info!("reconnected to Steam");
         self.conn = conn;
         self.generation += 1;
+        self.licenses.clear();
+        self.acquired.clear();
         self.last_rx = std::time::Instant::now();
         self.probing = false;
         self.from_offline = false;
@@ -4716,6 +4847,19 @@ mod tests {
     }
 
     #[test]
+    fn a_new_connection_asks_for_every_friend_again() {
+        let known = model::Persona { steam_id: 1, name: "Ferris".into(), ..Default::default() };
+        let nameless = model::Persona { steam_id: 1, ..Default::default() };
+        // The full list after a reconnect: what we know may be out of date.
+        assert!(super::needs_persona(false, Some(&known)));
+        assert!(super::needs_persona(false, None));
+        // Changes to the list: only friends we don't know yet.
+        assert!(!super::needs_persona(true, Some(&known)));
+        assert!(super::needs_persona(true, Some(&nameless)));
+        assert!(super::needs_persona(true, None));
+    }
+
+    #[test]
     fn trading_cards_know_their_set() {
         let card = [("Game", "app_365360"), ("item_class", "item_class_2"), ("cardborder", "cardborder_0")];
         assert_eq!(super::card_set(card.iter().copied(), "365360-The Goblins"), Some((365360, false)));
@@ -4888,6 +5032,10 @@ mod reorder_tests {
             downloads_restored: false,
             apps_fresh: false,
             license_revision: 0,
+            library_load: Default::default(),
+            licenses: Vec::new(),
+            acquired: std::collections::BTreeMap::new(),
+            update_check: None,
             verifying: HashMap::new(),
             active: None,
             limit_kbps: 0,

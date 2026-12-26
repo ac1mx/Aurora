@@ -22,7 +22,7 @@ const EVERY_ACCOUNT_PACKAGE: u32 = 0;
 
 /// Bump when [`parse_app`] reads something new, so saved libraries are
 /// fetched again in full instead of missing the new field.
-const PARSE_VERSION: u32 = 3;
+const PARSE_VERSION: u32 = 4;
 /// A full refresh at least this often, whatever the change numbers say.
 const FULL_EVERY: u64 = 7 * 24 * 60 * 60;
 
@@ -55,7 +55,14 @@ fn unix_now() -> u64 {
 
 /// The library for these licenses. With a saved library, only the packages
 /// and apps that changed since are fetched (falls back to everything).
-pub async fn resolve(conn: &Connection, licenses: &[(u32, u64)], steam_id: model::SteamId) -> Result<Vec<OwnedApp>> {
+/// `acquired` holds each package's acquisition time (see
+/// [`crate::license::acquisition_times`]) and dates the apps it contains.
+pub async fn resolve(
+    conn: &Connection,
+    licenses: &[(u32, u64)],
+    acquired: &BTreeMap<u32, u64>,
+    steam_id: model::SteamId,
+) -> Result<Vec<OwnedApp>> {
     let started = std::time::Instant::now();
     let path = cache_path(steam_id);
     let saved: Option<Cache> = crate::offline::read(&path)
@@ -75,12 +82,34 @@ pub async fn resolve(conn: &Connection, licenses: &[(u32, u64)], steam_id: model
     cache.parse_version = PARSE_VERSION;
     cache.app_version = env!("CARGO_PKG_VERSION").to_string();
     let mut apps = library_apps(&cache);
+    annotate_acquired(&mut apps, &app_acquisition_times(acquired, &cache.packages));
     if current != 0 {
         tokio::task::spawn_blocking(move || crate::offline::write(&path, &cache));
     }
     apps.sort_by_cached_key(|a| a.name.to_lowercase());
     tracing::info!("library: {} apps in {:.1} s ({how})", apps.len(), started.elapsed().as_secs_f32());
     Ok(apps)
+}
+
+/// Newest acquisition time per app, through the package -> app map. Package 0
+/// is on every account, so its apps get no date from it.
+fn app_acquisition_times(acquired: &BTreeMap<u32, u64>, packages: &BTreeMap<u32, Vec<AppId>>) -> BTreeMap<AppId, u64> {
+    let mut out: BTreeMap<AppId, u64> = BTreeMap::new();
+    for (package, &created) in acquired {
+        if *package == EVERY_ACCOUNT_PACKAGE {
+            continue;
+        }
+        for app in packages.get(package).into_iter().flatten() {
+            out.entry(*app).and_modify(|t| *t = (*t).max(created)).or_insert(created);
+        }
+    }
+    out
+}
+
+fn annotate_acquired(apps: &mut [OwnedApp], acquired: &BTreeMap<AppId, u64>) {
+    for app in apps {
+        app.acquired_at = acquired.get(&app.app_id).copied();
+    }
 }
 
 /// The cached apps the account owns. Package 0 is on every account and lists
@@ -180,12 +209,12 @@ fn apps_to_fetch(cache: &mut Cache, changed: &HashSet<AppId>) -> Vec<AppId> {
 /// "seen" so they aren't asked for again until they change.
 async fn fetch_apps(conn: &Connection, cache: &mut Cache, ids: Vec<AppId>) -> Result<()> {
     let tokens = app_tokens(conn, &ids).await?;
-    let apps = app_info(conn, &ids, &tokens).await?;
-    cache_app_info(cache, ids, apps);
+    let (apps, failed) = app_info(conn, &ids, &tokens).await?;
+    cache_app_info(cache, ids, apps, &failed);
     Ok(())
 }
 
-fn cache_app_info(cache: &mut Cache, ids: Vec<AppId>, apps: Vec<OwnedApp>) {
+fn cache_app_info(cache: &mut Cache, ids: Vec<AppId>, apps: Vec<OwnedApp>, failed: &[AppId]) {
     // Product metadata can describe public apps; only the requested IDs
     // derived from the account's licenses can enter the ownership cache.
     let mut missing: HashSet<AppId> = ids.into_iter().collect();
@@ -198,6 +227,10 @@ fn cache_app_info(cache: &mut Cache, ids: Vec<AppId>, apps: Vec<OwnedApp>) {
         } else {
             cache.others.insert(a.app_id);
         }
+    }
+    // A failed fetch is still unknown. Ask for it again at the next refresh.
+    for id in failed {
+        missing.remove(id);
     }
     cache.others.extend(missing);
 }
@@ -262,11 +295,12 @@ async fn app_tokens(conn: &Connection, ids: &[AppId]) -> Result<HashMap<AppId, u
     Ok(out)
 }
 
+/// These apps' info, and the apps whose separate download failed.
 async fn app_info(
     conn: &Connection,
     ids: &[AppId],
     tokens: &HashMap<AppId, u64>,
-) -> Result<Vec<OwnedApp>> {
+) -> Result<(Vec<OwnedApp>, Vec<AppId>)> {
     use futures_util::stream::{self, StreamExt, TryStreamExt};
     let http = crate::http();
     // A few batches at once instead of one after another.
@@ -314,15 +348,21 @@ async fn app_info(
         }
     }
     // Those downloads run 16 at a time instead of one by one.
-    let fetched: Vec<Option<OwnedApp>> = stream::iter(remote.into_iter().map(|(id, h, sha)| {
+    let fetched: Vec<(AppId, Option<String>)> = stream::iter(remote.into_iter().map(|(id, h, sha)| {
         let http = http.clone();
-        async move { fetch_http(&http, &h, id, &sha).await.and_then(|t| parse_app(id, t.trim_end_matches('\0'))) }
+        async move { (id, fetch_http(&http, &h, id, &sha).await) }
     }))
     .buffer_unordered(16)
     .collect()
     .await;
-    out.extend(fetched.into_iter().flatten());
-    Ok(out)
+    let mut failed = Vec::new();
+    for (id, text) in fetched {
+        match text {
+            Some(t) => out.extend(parse_app(id, t.trim_end_matches('\0'))),
+            None => failed.push(id),
+        }
+    }
+    Ok((out, failed))
 }
 
 /// One app's whole PICS app info (the `appinfo` object), with its access token.
@@ -348,18 +388,18 @@ pub async fn raw_app_info(conn: &Connection, id: AppId) -> Option<vdf::Obj> {
 
 /// One app's public info (no ownership needed), if it's a game.
 pub async fn public_app(conn: &Connection, id: AppId) -> Option<OwnedApp> {
-    app_info(conn, &[id], &HashMap::new()).await.ok()?.into_iter().find(|a| a.app_id == id && a.name != "Unknown")
+    app_info(conn, &[id], &HashMap::new()).await.ok()?.0.into_iter().find(|a| a.app_id == id && a.name != "Unknown")
 }
 
 /// Names of any apps, from their public info (no ownership needed).
 pub async fn names(conn: &Connection, ids: &[AppId]) -> Result<Vec<(AppId, String)>> {
-    let apps = app_info(conn, ids, &HashMap::new()).await?;
+    let (apps, _) = app_info(conn, ids, &HashMap::new()).await?;
     Ok(apps.into_iter().filter(|a| a.name != "Unknown").map(|a| (a.app_id, a.name)).collect())
 }
 
 /// `(dlc, parent game, name)` for the DLC among `ids`, from their public info.
 pub async fn dlc_parents(conn: &Connection, ids: &[AppId]) -> Result<Vec<(AppId, AppId, String)>> {
-    let apps = app_info(conn, ids, &HashMap::new()).await?;
+    let (apps, _) = app_info(conn, ids, &HashMap::new()).await?;
     Ok(apps.into_iter().filter_map(|a| a.parent.map(|p| (a.app_id, p, a.name))).collect())
 }
 
@@ -491,6 +531,7 @@ fn parse_app(id: AppId, text: &str) -> Option<OwnedApp> {
         name: common.str("name").unwrap_or("Unknown").to_string(),
         kind: common.str("type").unwrap_or_default().to_lowercase(),
         launch,
+        steam_input_mask: Some(info.obj("config").and_then(|c| c.u64("steamconfigurator3rdpartynative")).unwrap_or(0)),
         icon: common.str("icon").or(common.str("clienticon")).filter(|s| !s.is_empty()).map(String::from),
         parent: common.u64("parent").map(|p| p as AppId).filter(|p| *p != 0),
         install_dir: info.path(&["config"]).and_then(|c| c.str("installdir")).unwrap_or_default().to_string(),
@@ -500,6 +541,7 @@ fn parse_app(id: AppId, text: &str) -> Option<OwnedApp> {
         cloud: parse_cloud(info),
         store_assets: common.obj("header_image").is_some() || common.str("store_asset_mtime").is_some() || common.obj("library_assets").is_some(),
         art: art_paths(common),
+        acquired_at: None,
         categories: common.obj("category").map(|c| c.iter().filter_map(|(k, _)| k.strip_prefix("category_")?.parse().ok()).collect()).unwrap_or_default(),
         genres: common.obj("genres").map(|g| g.iter().filter_map(|(_, v)| v.as_str()?.parse().ok()).collect()).unwrap_or_default(),
         deck: common.obj("steam_deck_compatibility").and_then(|d| d.u64("category")).unwrap_or(0) as u8,
@@ -780,7 +822,7 @@ mod cache_tests {
     #[test]
     fn product_metadata_does_not_establish_ownership() {
         let mut cache = Cache::default();
-        cache_app_info(&mut cache, vec![10, 11], vec![app(10), app(10), app(20)]);
+        cache_app_info(&mut cache, vec![10, 11], vec![app(10), app(10), app(20)], &[]);
         assert_eq!(cache.apps.iter().map(|a| a.app_id).collect::<Vec<_>>(), [10]);
         assert_eq!(cache.others, BTreeSet::from([11]));
     }
@@ -859,11 +901,35 @@ mod cache_tests {
     }
 
     #[test]
+    fn apps_that_failed_to_download_are_asked_for_again() {
+        let mut cache = Cache { packages: BTreeMap::from([(1, vec![10, 11, 12, 13])]), ..Default::default() };
+        let config = OwnedApp { kind: "config".into(), ..app(11) };
+        // 10 is a game, 11 isn't shown, 12 has no info, 13's download failed.
+        cache_app_info(&mut cache, vec![10, 11, 12, 13], vec![app(10), config], &[13]);
+        assert_eq!(cache.apps.iter().map(|a| a.app_id).collect::<Vec<_>>(), vec![10]);
+        assert_eq!(cache.others, BTreeSet::from([11, 12]));
+        assert_eq!(apps_to_fetch(&mut cache, &HashSet::new()), vec![13]);
+    }
+
+    #[test]
     fn nothing_changed_fetches_nothing() {
         let mut cache = Cache { packages: BTreeMap::from([(1, vec![10])]), apps: vec![app(10)], ..Default::default() };
         assert!(stale_packages(&mut cache, &[(1, 0)], &HashSet::new()).is_empty());
         assert!(apps_to_fetch(&mut cache, &HashSet::new()).is_empty());
         assert_eq!(cache.apps.len(), 1);
+    }
+
+    #[test]
+    fn newest_package_dates_an_app_and_package_zero_dates_nothing() {
+        let acquired = BTreeMap::from([(0, 50), (1, 100), (2, 300), (99, 999)]);
+        let packages = BTreeMap::from([(0, vec![10, 13]), (1, vec![10, 11]), (2, vec![10])]);
+        let times = app_acquisition_times(&acquired, &packages);
+        assert_eq!(times, BTreeMap::from([(10, 300), (11, 100)]));
+
+        let mut apps = vec![app(10), app(11), app(13)];
+        annotate_acquired(&mut apps, &times);
+        let dated: Vec<Option<u64>> = apps.iter().map(|a| a.acquired_at).collect();
+        assert_eq!(dated, vec![Some(300), Some(100), None]);
     }
 
     #[test]

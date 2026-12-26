@@ -32,6 +32,7 @@ enum Load<T> {
     Ready(T),
     Failed(String),
 }
+type QueryPage = Shared<Arc<(Vec<store::query::QueryItem>, more::Rest)>>;
 type Shared<T> = Arc<Mutex<Load<T>>>;
 type StoreFront = (Vec<Item>, Vec<Section>);
 
@@ -121,6 +122,8 @@ pub struct Store {
     hero: usize,
     hero_changed: f64,
     shelf_page: HashMap<String, usize>,
+    /// The page shown in each full section list (Top Sellers, Specials…).
+    section_page: HashMap<String, u32>,
     shot: usize,
     /// The strip item last scrolled into view, so a new pick gets centered once.
     shot_centered: Option<usize>,
@@ -131,7 +134,10 @@ pub struct Store {
     drawn_frame: u64,
     filters: store::query::Filters,
     browse_page: u32,
-    query: Option<(store::query::Filters, u32, Shared<Arc<(Vec<store::query::QueryItem>, u64)>>)>,
+    reset_page_scroll: bool,
+    /// Where each Browse page starts in Steam's list, with a price limit.
+    page_starts: Vec<u32>,
+    query: Option<(store::query::Filters, u32, QueryPage)>,
     hide_owned: bool,
     wish: more::WishView,
     wish_items: Option<(Vec<AppId>, Shared<Arc<[store::query::QueryItem]>>)>,
@@ -214,6 +220,8 @@ impl Store {
             demo_wish_added: Vec::new(),
             filters: Default::default(),
             browse_page: 0,
+            reset_page_scroll: false,
+            page_starts: Vec::new(),
             query: None,
             hide_owned: false,
             wish: Default::default(),
@@ -236,6 +244,7 @@ impl Store {
             hero: 0,
             hero_changed: 0.0,
             shelf_page: HashMap::new(),
+            section_page: HashMap::new(),
             shot: 0,
             shot_centered: None,
             trailer: None,
@@ -392,8 +401,7 @@ impl Store {
             self.query = None;
             self.tv_search = None;
             self.tags = None;
-            self.ratings.lock().unwrap().clear();
-            self.ai_notes.lock().unwrap().clear();
+            self.invalidate_ratings();
         }
         true
     }
@@ -469,14 +477,31 @@ impl Store {
         });
     }
 
+    fn invalidate_ratings(&mut self) {
+        // In-flight requests for the old locale or disclosure settings keep
+        // their own output maps and cannot populate the new cache.
+        self.ratings = Default::default();
+        self.ai_notes = Default::default();
+        self.ratings_pending.clear();
+        self.ratings_busy = Default::default();
+    }
+
     /// Fetch content descriptors for everything that asked this frame.
     fn flush_ratings(&mut self) {
         self.refresh_ai_flagged();
         if self.ratings_pending.is_empty() || *self.ratings_busy.lock().unwrap() {
             return;
         }
+        {
+            let loaded = self.ratings.lock().unwrap();
+            self.ratings_pending.retain(|id| !loaded.contains_key(id));
+        }
+        let count = self.ratings_pending.len().min(100);
+        if count == 0 {
+            return;
+        }
         *self.ratings_busy.lock().unwrap() = true;
-        let ids: Vec<AppId> = self.ratings_pending.drain(..).take(100).collect();
+        let ids: Vec<AppId> = self.ratings_pending.drain(..count).collect();
         let ai = self.hidden.contains(&AI_DISCLOSED);
         let (api, out, notes, busy, ctx) = (self.api.clone(), self.ratings.clone(), self.ai_notes.clone(), self.ratings_busy.clone(), self.egui.clone());
         self.rt.spawn(async move {
@@ -515,6 +540,10 @@ impl Store {
         // so Back returns to the previous store page.
         if !self.in_nav && view != self.view {
             self.nav_out = Some(view_arg(&view));
+            // Back keeps the page you were on; opening a section starts at the top.
+            if let View::Section(id) = &view {
+                self.section_page.remove(id);
+            }
         }
         self.view = view;
     }
@@ -804,7 +833,13 @@ impl Extension for Store {
         }
         let url = self.page_url(ctx.state.steam_id);
         crate::links::page_url_menu(ui, &url);
-        egui::ScrollArea::vertical().id_salt(("store", view_key(&self.view))).auto_shrink([false, false]).show(ui, |ui| {
+        let mut scroll = egui::ScrollArea::vertical().id_salt(("store", view_key(&self.view))).auto_shrink([false, false]);
+        // The filter column can stay taller than the viewport during a page
+        // request. Reset explicitly so the first results are visible.
+        if std::mem::take(&mut self.reset_page_scroll) {
+            scroll = scroll.vertical_scroll_offset(0.0);
+        }
+        scroll.show(ui, |ui| {
             // Paint game background art from the very top of the page so the
             // Store sub-bar and Discovery Queue bar merge seamlessly into it.
             let bg_app = match &self.view {
@@ -900,8 +935,8 @@ impl Extension for Store {
                     self.hidden.insert(*id);
                     if *id == AI_DISCLOSED {
                         // Cached verdicts were fetched without the AI disclosure.
-                        self.ratings.lock().unwrap().clear();
-                        self.ai_notes.lock().unwrap().clear();
+                        // New maps: a batch still running writes to the old ones.
+                        self.invalidate_ratings();
                     }
                 }
             }
@@ -1439,17 +1474,6 @@ impl Store {
         if see_all {
             self.open(View::Section(s.id.clone()));
         }
-    }
-
-    fn section(&mut self, ui: &mut Ui, t: &Theme, state: &client::State, id: &str) {
-        let Some(Ok(front)) = self.front_data() else {
-            w::loading(ui, t, t!("Loading…"));
-            return;
-        };
-        let Some(s) = front.1.iter().find(|s| s.id == id) else { return };
-        let items: Vec<_> = s.items.iter().filter(|i| self.safe(i.app_id) == Some(true)).collect();
-        w::page_title(ui, t, &i18n::tr_dyn(&s.title), Some(&t!("{n} games", n = items.len())));
-        self.grid(ui, t, state, &items);
     }
 
     fn grid(&mut self, ui: &mut Ui, t: &Theme, state: &client::State, items: &[&Item]) {
@@ -2298,6 +2322,21 @@ mod tests {
         SUBNAV_ITEM_SPACING, SUBNAV_MAX_SEARCH_W, SUBNAV_MIN_SEARCH_W, SUBNAV_RIGHT_GAP,
         SUBNAV_SEARCH_LEADING_SPACE, SubnavMiddleLayout, View, plan_subnav_middle, view_arg,
     };
+
+    #[test]
+    fn stale_ratings_cannot_override_a_new_filter_or_locale() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut store = super::Store::new(runtime.handle().clone(), Default::default());
+        let old = store.ratings.clone();
+        store.hidden.insert(super::AI_DISCLOSED);
+        store.invalidate_ratings();
+        old.lock().unwrap().insert(620, vec![]);
+        assert_eq!(store.safe(620), None);
+        store.ratings.lock().unwrap().insert(620, vec![super::AI_DISCLOSED]);
+        assert_eq!(store.safe(620), Some(false));
+        store.sync_locale_to("de".into());
+        assert_eq!(store.safe(620), None);
+    }
 
     #[test]
     fn encodes_discovery_routes() {

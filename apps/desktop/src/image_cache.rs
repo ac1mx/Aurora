@@ -112,6 +112,7 @@ impl ImageCache {
             let trim_dir = dir.clone();
             rt.spawn_blocking(move || trim(&trim_dir));
         });
+        crate::local_art::install(ctx);
         ctx.add_bytes_loader(Arc::new(Self {
             dir,
             rt,

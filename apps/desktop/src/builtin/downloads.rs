@@ -23,6 +23,19 @@ pub struct DownloadSettings {
     pub show_bits: bool,
     /// Parallel chunk downloads.
     pub connections: u32,
+    /// Minutes between checks for new game builds while signed in; 0 is off.
+    pub update_check_minutes: u32,
+}
+
+/// The update-check intervals Settings offers, in minutes (0 is off).
+const UPDATE_CHECK_MINUTES: [u32; 8] = [0, 15, 30, 60, 180, 360, 720, 1440];
+
+fn update_check_label(minutes: u32) -> String {
+    match minutes {
+        0 => t!("Off").to_string(),
+        m if m < 60 => t!("{n} min", n = m).to_string(),
+        m => t!("{n} h", n = m / 60).to_string(),
+    }
 }
 
 impl Default for DownloadSettings {
@@ -37,6 +50,7 @@ impl Default for DownloadSettings {
             schedule_to: 7,
             show_bits: false,
             connections: 16,
+            update_check_minutes: 60,
         }
     }
 }
@@ -50,6 +64,7 @@ pub struct Downloads {
     settings: DownloadSettings,
     /// Last limits sent to the engine.
     sent: Option<(u64, u32)>,
+    sent_update_check: Option<u32>,
     /// Downloads we paused because a game started.
     auto_paused: Vec<model::AppId>,
     /// Network and disk speed (bytes/s), one sample a second, for the graph.
@@ -71,7 +86,7 @@ fn running(state: &client::State) -> impl Iterator<Item = &model::DownloadStatus
 
 impl Downloads {
     pub fn new(flags: super::settings::SharedFlags) -> Self {
-        Self { flags, regions: None, probing: false, region_sent: false, settings: Default::default(), sent: None, auto_paused: Vec::new(), history: Default::default(), last_sample: None, dragging: None, pending_order: None }
+        Self { flags, regions: None, probing: false, region_sent: false, settings: Default::default(), sent: None, sent_update_check: None, auto_paused: Vec::new(), history: Default::default(), last_sample: None, dragging: None, pending_order: None }
     }
 
     /// Record the current speeds once a second while anything runs; the
@@ -113,8 +128,7 @@ impl Extension for Downloads {
     fn on_event(&mut self, event: &client::Event, ctx: &mut Ctx) {
         match event {
             client::Event::LoggedIn { .. } => {
-                self.sent = None;
-                self.region_sent = false;
+                self.reset_session();
             }
             client::Event::Regions(list) => {
                 self.regions = Some(list.clone());
@@ -158,9 +172,11 @@ impl Extension for Downloads {
                 ui.add_space(20.0);
                 self.active(ui, &t, ctx);
 
+                // Newer builds the manifest's own state doesn't show.
+                let updates = ctx.with_ext::<super::library::Library, _>("library", |lib, cx| lib.games_needing_update(cx)).unwrap_or_default();
                 // Games already downloading or queued are listed above, not here.
                 let busy = |id: model::AppId| running(ctx.state).any(|d| d.app_id == id) || ctx.state.download_queue.contains(&id);
-                let mut queue: Vec<_> = ctx.local.games.iter().filter(|g| matches!(g.state, InstallState::UpdateRequired | InstallState::Downloading) && !busy(g.app_id)).collect();
+                let mut queue: Vec<_> = ctx.local.games.iter().filter(|g| (matches!(g.state, InstallState::UpdateRequired | InstallState::Downloading) || updates.iter().any(|u| u.0 == g.app_id)) && !busy(g.app_id)).collect();
                 queue.sort_by(|a, b| model::cmp_ignore_case(&a.name, &b.name));
                 w::section(ui, &t, &t!("Up next ({n})", n = queue.len()), None);
                 if queue.is_empty() {
@@ -174,6 +190,16 @@ impl Extension for Downloads {
                             });
                         });
                     });
+                }
+                if queue.len() > 1 {
+                    if w::button(ui, &t, Some(icons::DOWNLOAD), t!("Download all"), w::Kind::Primary, w::Size::Sm).clicked() {
+                        let refused = queue.iter().map(|g| g.app_id).filter(|id| !ctx.request(&format!("update:{id}"))).collect::<Vec<_>>();
+                        if let Some(id) = refused.first() {
+                            // No library to ask (turned off): its page does it.
+                            ctx.navigate("library", Some(format!("update:{id}")));
+                        }
+                    }
+                    ui.add_space(8.0);
                 }
                 for g in &queue {
                     row(ui, &t, ctx, g.app_id, &g.name, &if g.state == InstallState::Downloading { t!("Downloading").to_string() } else { t!("Update required").to_string() }, &ui::bytes(g.size_on_disk), true);
@@ -250,6 +276,13 @@ impl Downloads {
         self.regions.iter().flatten().map(|r| (if r.cell_id == 0 { format!("host:{}", r.host) } else { r.cell_id.to_string() }, r.name.clone())).collect()
     }
 
+    // Settings sent before sign-in may have been ignored by the login loop.
+    fn reset_session(&mut self) {
+        self.sent = None;
+        self.sent_update_check = None;
+        self.region_sent = false;
+    }
+
     fn sync_limits(&mut self, ctx: &Ctx) {
         if !self.region_sent && ctx.state.steam_id != 0 {
             self.region_sent = true;
@@ -259,6 +292,11 @@ impl Downloads {
         if self.sent != Some(want) {
             ctx.send(client::Command::DownloadLimits { limit_kbps: want.0, concurrency: want.1 });
             self.sent = Some(want);
+        }
+        let minutes = self.settings.update_check_minutes;
+        if self.sent_update_check != Some(minutes) {
+            ctx.send(client::Command::UpdateCheckInterval { minutes });
+            self.sent_update_check = Some(minutes);
         }
     }
 
@@ -527,6 +565,16 @@ impl Downloads {
                 });
                 ui.end_row();
 
+                ui.label(w::text_medium(t!("Check for game updates"), 14.0, t.text));
+                ui.horizontal_wrapped(|ui| {
+                    for minutes in UPDATE_CHECK_MINUTES {
+                        if w::chip(ui, t, &update_check_label(minutes), s.update_check_minutes == minutes).clicked() {
+                            s.update_check_minutes = minutes;
+                        }
+                    }
+                });
+                ui.end_row();
+
                 ui.label(w::text_medium(t!("Allow downloads while playing"), 14.0, t.text));
                 ui.add(super::settings::toggle(&mut s.while_playing));
                 ui.end_row();
@@ -710,4 +758,18 @@ fn notes(ui: &mut Ui, t: &Theme, d: &model::DownloadStatus) {
         t!("{n} parts of this game were skipped (your license doesn't include them)", n = d.notes.len())
     };
     ui.label(w::text(format!("{}  {text}", ui::icons::INFO), 12.0, t.text_faint)).on_hover_text(d.notes.join("\n"));
+}
+
+#[test]
+fn sign_in_resends_the_saved_update_interval_even_when_off() {
+    let mut downloads = Downloads::new(Default::default());
+    let old: DownloadSettings = serde_json::from_str("{}").unwrap();
+    assert_eq!(old.update_check_minutes, 60);
+    for minutes in UPDATE_CHECK_MINUTES {
+        downloads.settings.update_check_minutes = minutes;
+        downloads.sent_update_check = Some(minutes);
+        downloads.reset_session();
+        assert_eq!(downloads.sent_update_check, None);
+        assert_eq!(downloads.settings.update_check_minutes, minutes);
+    }
 }

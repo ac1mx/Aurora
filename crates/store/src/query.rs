@@ -52,7 +52,8 @@ pub struct Filters {
     pub sort: Sort,
     pub tags: Vec<u32>,
     pub exclude_tags: Vec<u32>,
-    /// In cents, in the store's currency.
+    /// In cents, in the store's currency. Steam's query has no such filter:
+    /// use [`StoreClient::query_under`].
     pub max_price: Option<u32>,
     pub only_discounted: bool,
     pub only_free: bool,
@@ -122,6 +123,18 @@ pub struct QueryItem {
     pub discount_ends: u64,
 }
 
+/// The query's price filter. Steam ignores fields it doesn't know.
+fn price_filters(f: &Filters) -> serde_json::Map<String, serde_json::Value> {
+    let mut price = serde_json::Map::new();
+    if f.only_discounted {
+        price.insert("min_discount_percent".into(), 1.into());
+    }
+    if f.only_free {
+        price.insert("only_free_items".into(), true.into());
+    }
+    price
+}
+
 impl StoreClient {
     /// One page of results and the total number of matches.
     pub async fn query(&self, f: &Filters, start: u32, count: u32) -> Result<(Vec<QueryItem>, u64)> {
@@ -143,16 +156,7 @@ impl StoreClient {
         if !f.exclude_tags.is_empty() {
             filters["tagids_exclude"] = serde_json::json!(f.exclude_tags);
         }
-        let mut price = serde_json::Map::new();
-        if let Some(max) = f.max_price {
-            price.insert("max_price_cents".into(), max.into());
-        }
-        if f.only_discounted {
-            price.insert("only_discounted".into(), true.into());
-        }
-        if f.only_free {
-            price.insert("only_free_items".into(), true.into());
-        }
+        let price = price_filters(f);
         if !price.is_empty() {
             filters["price_filters"] = price.into();
         }
@@ -179,7 +183,56 @@ impl StoreClient {
     }
 }
 
+/// How many results [`StoreClient::query_under`] looks through at once, and
+/// how many times it asks for more before it returns what it has.
+const SCAN: u32 = 200;
+const MAX_SCANS: u32 = 8;
+
+/// The games in `items` that cost at most `max`, with their place in the
+/// list, up to `count`; and where to go on after them.
+fn take_under(items: Vec<QueryItem>, max: u32, start: u32, count: usize) -> (Vec<QueryItem>, u32) {
+    let mut next = start + items.len() as u32;
+    let mut out = Vec::new();
+    for (i, item) in items.into_iter().enumerate() {
+        if item.is_free || item.price.final_.is_some_and(|p| p <= max.into()) {
+            out.push(item);
+            if out.len() == count {
+                next = start + i as u32 + 1;
+                break;
+            }
+        }
+    }
+    (out, next)
+}
+
 impl StoreClient {
+    /// Up to `count` results within `f.max_price`, from place `start` in the
+    /// full list, and where the next page starts (`None` at the end). Steam
+    /// can't filter by price, so this reads on until the page is full.
+    pub async fn query_under(&self, f: &Filters, start: u32, count: u32) -> Result<(Vec<QueryItem>, Option<u32>)> {
+        let max = f.max_price.unwrap_or(u32::MAX);
+        let (mut out, mut at) = (Vec::new(), start);
+        for _ in 0..MAX_SCANS {
+            let (items, total) = self.query(f, at, SCAN).await?;
+            if items.is_empty() {
+                return Ok((out, None));
+            }
+            // Steam can leave items out of a page, so count what was asked for.
+            let end = at + SCAN;
+            let got = items.len() as u32;
+            let (found, next) = take_under(items, max, at, count as usize - out.len());
+            out.extend(found);
+            at = if next == at + got { end } else { next };
+            if u64::from(at) >= total {
+                return Ok((out, None));
+            }
+            if out.len() == count as usize {
+                break;
+            }
+        }
+        Ok((out, Some(at)))
+    }
+
     /// Cards (price, art, reviews) for specific apps, e.g. a wishlist.
     pub async fn items(&self, ids: &[AppId]) -> Result<Vec<QueryItem>> {
         let mut out = Vec::new();
@@ -279,7 +332,7 @@ impl From<RawItem> for QueryItem {
         let parse = |s: &Option<String>| s.as_deref().and_then(|v| v.parse::<u64>().ok());
         let (final_, initial, discount) = match &bpo {
             Some(b) => (parse(&b.final_price_in_cents), parse(&b.original_price_in_cents), b.discount_pct.unwrap_or(0)),
-            None => (Some(0), None, 0),
+            None => (i.is_free.unwrap_or(false).then_some(0), None, 0),
         };
         let reviews = i.reviews.and_then(|r| r.summary_filtered);
         QueryItem {
@@ -287,7 +340,14 @@ impl From<RawItem> for QueryItem {
             name: i.name,
             header,
             capsule,
-            price: Price { initial: initial.or(final_), final_, discount, currency: String::new() },
+            price: Price {
+                initial: initial.or(final_),
+                final_,
+                discount,
+                currency: String::new(),
+                formatted: bpo.as_ref().and_then(|b| b.formatted_final_price.clone()),
+                formatted_initial: bpo.as_ref().and_then(|b| b.formatted_original_price.clone()),
+            },
             formatted_price: bpo.as_ref().and_then(|b| b.formatted_final_price.clone()),
             formatted_original: bpo.as_ref().filter(|b| b.discount_pct.unwrap_or(0) > 0).and_then(|b| b.formatted_original_price.clone()),
             package_id: bpo.as_ref().and_then(|b| b.packageid),
@@ -465,6 +525,45 @@ struct RawPlatforms {
 #[cfg(test)]
 mod package_tests {
     use super::*;
+
+    #[test]
+    fn only_free_items_are_free() {
+        // Trimmed from a real IStoreBrowseService/GetItems answer (country KZ).
+        let json = r#"{"response":{"store_items":[{"appid":4165890,"type":10,"name":"Steam Frame"},{"appid":570,"type":0,"name":"Dota 2","is_free":true}]}}"#;
+        let r: GetItems = serde_json::from_str(json).unwrap();
+        let labels: Vec<String> = r.response.store_items.into_iter().map(|i| QueryItem::from(i).price.label()).collect();
+        assert_eq!(labels, ["", "Free"]);
+    }
+
+    #[test]
+    fn price_limit_keeps_affordable_games_and_the_place_to_go_on() {
+        let item = |id: u32, cents: Option<u32>| {
+            let bpo = cents.map(|c| serde_json::json!({ "final_price_in_cents": c.to_string() }));
+            QueryItem::from(serde_json::from_value::<RawItem>(serde_json::json!({ "appid": id, "name": "", "is_free": cents.is_none(), "best_purchase_option": bpo })).unwrap())
+        };
+        let items = || vec![item(1, Some(499)), item(2, Some(1999)), item(3, None), item(4, Some(500)), item(5, Some(501))];
+        let ids = |v: &[QueryItem]| v.iter().map(|i| i.app_id).collect::<Vec<_>>();
+        let (found, next) = take_under(items(), 500, 200, 48);
+        assert_eq!((ids(&found), next), (vec![1, 3, 4], 205));
+        // Full after two: the next page starts right after the second one.
+        let (found, next) = take_under(items(), 500, 200, 2);
+        assert_eq!((ids(&found), next), (vec![1, 3], 203));
+    }
+
+    #[test]
+    fn discounted_only_uses_steams_field() {
+        let f = Filters { only_discounted: true, ..Default::default() };
+        assert_eq!(serde_json::Value::from(price_filters(&f)), serde_json::json!({ "min_discount_percent": 1 }));
+    }
+
+    #[test]
+    fn keeps_steams_price_text() {
+        // Trimmed from a real IStoreQueryService/Query answer (country PL).
+        let json = r#"{"response":{"store_items":[{"appid":1326470,"name":"Sons Of The Forest","best_purchase_option":{"packageid":463209,"final_price_in_cents":"3752","original_price_in_cents":"13899","formatted_final_price":"37,52 zł","formatted_original_price":"138,99 zł","discount_pct":73}}]}}"#;
+        let r: Envelope = serde_json::from_str(json).unwrap();
+        let q = QueryItem::from(r.response.store_items.into_iter().next().unwrap());
+        assert_eq!((q.price.label().as_str(), q.price.original_label().as_deref()), ("37,52 zł", Some("138,99 zł")));
+    }
 
     #[test]
     fn reads_package_ids_from_id() {
