@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.0.0-rc14](https://github.com/ac1mx/Aurora/compare/v1.0.0-rc13...v1.0.0-rc14) (2026-12-26)
+
+### Desktop fixes
+
+* Opening a game from a Windows shortcut now gives Aurora its own taskbar identity and icon. The shortcut keeps the game's artwork.
+* Direct and group chat drafts stay with their account, recipient and channel, including in detached chat and the overlay.
+* Creating a desktop shortcut preserves unrelated same-name files. Uninstalling one of several copies keeps the shortcut for the remaining copies. The confirmation opens in the window where you started the uninstall.
+* Steam Support stacks its panels in small windows, including when restoring the last page. Navigation and inventory controls adapt to available space and interface scaling.
+* Overlay text input survives delayed redraws and closing the overlay saves pending note edits. The login keyboard respects the cursor, selected text and Steam Guard code length.
+* Big Picture uses account history for recently played games. Changing pages clears stale install requests and Escape dismisses the install prompt.
+* Server favorites report save failures and reject malformed App IDs. Steam artwork can load through a configured HTTPS proxy. Linux hides the Windows-only link registration setting.
+
+### Also included since rc13
+
+* Per-game launch routing, Library sidebar grouping, an optional Store AI content filter, and improvements to controller hot-plugging, rich presence, artwork and Windows audio.
+
 ## [1.0.0-rc13](https://github.com/ac1mx/Aurora/compare/v1.0.0-rc12...v1.0.0-rc13) (2026-12-14)
 
 ### Fixes
