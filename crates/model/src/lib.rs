@@ -100,6 +100,9 @@ pub struct OwnedApp {
     pub name: String,
     pub kind: String,
     pub launch: Vec<LaunchOption>,
+    /// Steam's per-game controller opt-in bits. Absent on older cached entries.
+    #[serde(default)]
+    pub steam_input_mask: Option<u64>,
     /// Icon hash for [`art::icon`].
     #[serde(default)]
     pub icon: Option<String>,

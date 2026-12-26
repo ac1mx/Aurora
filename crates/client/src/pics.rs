@@ -22,7 +22,7 @@ const EVERY_ACCOUNT_PACKAGE: u32 = 0;
 
 /// Bump when [`parse_app`] reads something new, so saved libraries are
 /// fetched again in full instead of missing the new field.
-const PARSE_VERSION: u32 = 3;
+const PARSE_VERSION: u32 = 4;
 /// A full refresh at least this often, whatever the change numbers say.
 const FULL_EVERY: u64 = 7 * 24 * 60 * 60;
 
@@ -531,6 +531,7 @@ fn parse_app(id: AppId, text: &str) -> Option<OwnedApp> {
         name: common.str("name").unwrap_or("Unknown").to_string(),
         kind: common.str("type").unwrap_or_default().to_lowercase(),
         launch,
+        steam_input_mask: Some(info.obj("config").and_then(|c| c.u64("steamconfigurator3rdpartynative")).unwrap_or(0)),
         icon: common.str("icon").or(common.str("clienticon")).filter(|s| !s.is_empty()).map(String::from),
         parent: common.u64("parent").map(|p| p as AppId).filter(|p| *p != 0),
         install_dir: info.path(&["config"]).and_then(|c| c.str("installdir")).unwrap_or_default().to_string(),

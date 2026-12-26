@@ -778,7 +778,7 @@ pub fn spawn_with_steamclient(app: &OwnedApp, install_dir: &Path, args: &LaunchA
     }
     apply_hotkey_env(&mut cmd);
     let ctrl_override = crate::pads::effective_controller_override(app.app_id, args.controller);
-    let ctrl_settings = crate::pads::settings();
+    let ctrl_settings = crate::pads::launch_settings(app, ctrl_override);
     for (k, v) in steam_input_env_vars(ctrl_override, &ctrl_settings, pads) {
         cmd.env(k, v);
     }
@@ -1328,6 +1328,10 @@ pub fn swap_begin_both(token: &str, dll64: Option<&Path>, dll32: Option<&Path>, 
         running: Default::default(),
     });
     let pid = std::process::id();
+    #[cfg(windows)]
+    if let Err(error) = crate::launch_query::ensure_queryable() {
+        tracing::warn!("A game may be unable to query Aurora’s process. Start Aurora normally from Explorer: {error}");
+    }
     let apply = (|| -> Result<(), String> {
         if let Some(d64) = dll64 {
             let s = d64.to_string_lossy().into_owned();

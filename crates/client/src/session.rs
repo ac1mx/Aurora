@@ -3619,7 +3619,7 @@ impl Online {
                     Err("steamclient DLL missing".to_string())
                 };
                 let ctrl_override = crate::pads::effective_controller_override(app_id, args.controller);
-                let input_decision = crate::pads::resolve_steam_input(ctrl_override, &crate::pads::settings().families);
+                let input_decision = crate::pads::resolve_steam_input(ctrl_override, &crate::pads::launch_settings(app, ctrl_override).families);
                 let pads = (swapped.is_ok() && input_decision.enabled && input_decision.use_shm_bridge)
                     .then(crate::pads::start)
                     .flatten();

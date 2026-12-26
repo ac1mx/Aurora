@@ -250,6 +250,31 @@ pub fn settings() -> ControllerSettings {
     settings_lock().lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+// Steam's native controller mask uses bit 1 for Xbox. Apply it only to
+// automatic layouts. Preserve the user's explicit layout and other families.
+pub(crate) fn launch_settings(app: &model::OwnedApp, controller: u8) -> ControllerSettings {
+    let mut cfg = settings();
+    if controller == 0 && app.steam_input_mask.is_some_and(|mask| mask & 2 == 0)
+        && crate::input_config::app_binding(app.app_id) == crate::input_config::BindingChoice::Auto
+    {
+        cfg.families.xbox = false;
+    }
+    cfg
+}
+
+#[test]
+fn native_xbox_games_leave_other_families_alone() {
+    let mut app = model::OwnedApp { app_id: 2420110, steam_input_mask: Some(12), ..Default::default() };
+    let global = settings().families;
+    assert_eq!(launch_settings(&app, 0).families.bitmask(), global.bitmask() & !FAMILY_XBOX);
+    assert_eq!(launch_settings(&app, 1).families.bitmask(), global.bitmask());
+    assert!(!resolve_steam_input(2, &launch_settings(&app, 2).families).enabled);
+    app.steam_input_mask = Some(14);
+    assert_eq!(launch_settings(&app, 0).families.bitmask(), global.bitmask());
+    app.steam_input_mask = None;
+    assert_eq!(launch_settings(&app, 0).families.bitmask(), global.bitmask());
+}
+
 pub fn set_settings(mut next: ControllerSettings) {
     next.calibration = next.calibration.clamped();
     *settings_lock().lock().unwrap_or_else(|e| e.into_inner()) = next;

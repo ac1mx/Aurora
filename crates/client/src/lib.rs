@@ -17,6 +17,8 @@ pub mod read_cache;
 pub mod ingame;
 pub mod ipc;
 mod launch;
+#[cfg(windows)]
+mod launch_query;
 #[cfg(not(windows))]
 pub mod shaders;
 mod installscript;

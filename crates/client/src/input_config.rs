@@ -370,6 +370,20 @@ async fn workshop_file(conn: &Connection, _app_id: AppId, id: u64) -> Option<Str
     community::download_text(conn, id, None).await.ok()
 }
 
+// Older metadata omits the restriction. An explicitly empty list is disabled.
+fn public_config(branches: Option<&str>) -> bool {
+    branches.is_none_or(|s| s.split(',').any(|b| matches!(b.trim(), "default" | "public")))
+}
+
+#[test]
+fn public_config_accepts_default_but_not_disabled_or_beta_only() {
+    assert!(public_config(None));
+    assert!(public_config(Some("test, default")));
+    assert!(public_config(Some("public")));
+    assert!(!public_config(Some("")));
+    assert!(!public_config(Some("test")));
+}
+
 /// Official configurations from the app info:
 /// `config/steamcontrollerconfigdetails/<file id>/controller_type`.
 async fn official_list(conn: &Connection, app_id: AppId) -> Vec<(usize, u64, String)> {
@@ -379,8 +393,7 @@ async fn official_list(conn: &Connection, app_id: AppId) -> Vec<(usize, u64, Str
         .iter()
         .filter_map(|(id, v)| {
             let kind = v.as_obj()?.str("controller_type").unwrap_or_default();
-            let branches = v.as_obj()?.str("enabled_branches").unwrap_or("public");
-            (branches.is_empty() || branches.split(',').any(|b| b.trim() == "public")).then_some(())?;
+            public_config(v.as_obj()?.str("enabled_branches")).then_some(())?;
             let order = TYPES.iter().position(|t| *t == kind).unwrap_or(TYPES.len());
             Some((order, id.parse().ok()?, kind.to_string()))
         })
