@@ -63,6 +63,31 @@ mod imp {
     use windows::Win32::UI::Shell::{ITaskbarList3, TBPF_INDETERMINATE, TBPF_NOPROGRESS, TBPF_NORMAL, TBPF_PAUSED, TaskbarList};
     use windows::core::IUnknown;
 
+    // A .lnk can supply a game icon and the game can already be active when
+    // eframe tries GetActiveWindow. Target Aurora's actual HWND on both backends.
+    fn install_window_icons(hwnd: HWND) {
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_SHARED, LoadImageW,
+            SM_CXICON, SM_CXSMICON, SendMessageW, WM_SETICON,
+        };
+        // SAFETY: build.rs embeds icon resource 1 in the current executable.
+        // LR_SHARED keeps the handles valid for the process lifetime.
+        unsafe {
+            let module = GetModuleHandleW(std::ptr::null());
+            if module.is_null() {
+                return;
+            }
+            for (kind, metric) in [(ICON_BIG, SM_CXICON), (ICON_SMALL, SM_CXSMICON)] {
+                let size = GetSystemMetrics(metric);
+                let icon = LoadImageW(module, std::ptr::without_provenance(1), IMAGE_ICON, size, size, LR_SHARED);
+                if !icon.is_null() {
+                    SendMessageW(hwnd.0, WM_SETICON, kind as usize, icon as isize);
+                }
+            }
+        }
+    }
+
     pub struct Taskbar {
         hwnd: HWND,
         bar: Option<ITaskbarList3>,
@@ -82,6 +107,7 @@ mod imp {
             let Some(hwnd) = hwnd else {
                 return Self { hwnd: HWND(std::ptr::null_mut()), bar: None, com_inited: false, last: TaskbarState::None };
             };
+            install_window_icons(hwnd);
             // SAFETY: COM initialization and ITaskbarList3 creation on the UI thread.
             let com_inited = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
             let bar: Option<ITaskbarList3> = unsafe { CoCreateInstance(&TaskbarList, None::<&IUnknown>, CLSCTX_INPROC_SERVER) }

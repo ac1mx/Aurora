@@ -859,8 +859,20 @@ impl GlowWinitRunning<'_> {
             let Some(egui_winit) = viewport.egui_winit.as_mut() else {
                 return Ok(EventResult::Wait);
             };
-            let raw_input = egui_winit.take_egui_input(window);
+            // An overdue redraw can trigger a logic-only tick while the
+            // compositor still owes us a real frame. Deferred children (e.g.
+            // overlay Notes) have no logic callback to consume their input.
+            // Leave their events queued until the UI actually runs.
             let viewport_ui_cb = viewport.viewport_ui_cb.clone();
+            let raw_input = if mode == PassMode::LogicOnly
+                && viewport_ui_cb.is_some()
+                && !wants_paint
+                && !is_visible
+            {
+                egui::RawInput::default()
+            } else {
+                egui_winit.take_egui_input(window)
+            };
 
             // If the root viewport isn't visible (or its Wayland frame callback was withheld
             // while covered by a maximized child window like Friends & Chat), still run the

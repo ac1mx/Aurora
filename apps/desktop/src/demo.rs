@@ -7,6 +7,8 @@ use model::{
     GroupServerMessage, MessageReaction, OwnedApp, Persona, PersonaState, Relationship, steam_id_to_account,
 };
 
+const DEMO_LEVEL: u32 = 18;
+
 pub fn events(local: &local::LocalState) -> Vec<Event> {
     const BASE: u64 = 76561197960265728;
     let me = BASE + 1;
@@ -57,7 +59,7 @@ pub fn events(local: &local::LocalState) -> Vec<Event> {
     let mut events = vec![
         Event::LoggedIn { steam_id: me, account: "demo".into() },
         Event::AccountInfo { persona_name: "You".into(), country: "US".into() },
-        Event::Level(27),
+        Event::Level(DEMO_LEVEL),
         Event::Licenses { count: apps.len() },
         Event::Apps(apps),
         Event::Friends((0..friends.len()).map(|i| (BASE + 100 + i as u64, Relationship::Friend)).collect()),
@@ -501,7 +503,7 @@ fn inventory(me: u64, now: u64) -> Vec<Event> {
     out.push(Event::Badges {
         steam_id: me,
         result: Ok(model::Badges {
-            level: 18,
+            level: DEMO_LEVEL,
             xp: "1,915 XP".into(),
             next: "85 XP to reach Level 19".into(),
             progress: 0.6,

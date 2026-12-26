@@ -14,7 +14,7 @@ pub struct FriendsWindow {
     pub open: bool,
     pub chat: Option<ChatTarget>,
     pub group_ui: GroupUiState,
-    input: String,
+    input: crate::builtin::community::DirectDrafts,
     pending: Vec<Action>,
 }
 
@@ -204,8 +204,7 @@ fn chat(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>, id: SteamId)
         });
     });
     ui.separator();
-    let h = ui.available_height();
-    actions.extend(crate::builtin::community::chat_body(ui, &t, &app.state, &app.client, id, &mut app.friends_window.input, h, false));
+    actions.extend(crate::builtin::community::chat_body(ui, &t, &app.state, &app.client, id, &mut app.friends_window.input, false));
 }
 
 fn group_panel(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>, group_id: GroupChatId) {

@@ -58,7 +58,7 @@ pub fn show_with_theme(
         .frame(egui::Frame::new().fill(t.chrome).corner_radius(bot_round).inner_margin(Margin::symmetric(16, 0)))
         .show(ui, |ui| status_bar(app, ui, &t));
 
-    if app.prefs.friends_open && app.prefs.page != "community" {
+    if app.prefs.friends_open && app.prefs.page != "community" && ui.available_width() >= 1000.0 {
         egui::Panel::right("friends")
             .exact_size(290.0)
             .resizable(false)
@@ -154,7 +154,35 @@ fn top_bar(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>
     let rect = ui.max_rect();
     // Empty parts of the bar move the window (we draw our own title bar).
     crate::chrome::drag_area(ui, rect.expand2(vec2(10.0, 0.0)), true);
-    ui.horizontal_centered(|ui| {
+    // Reserve the actual width of the account and window controls first.
+    let drawer_available = rect.width() >= 990.0;
+    let mut right = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(Layout::right_to_left(Align::Center)));
+    {
+        let ui = &mut right;
+        ui.spacing_mut().item_spacing.x = 6.0;
+        crate::chrome::window_buttons(ui, t, TOP_BAR, true);
+        ui.add_space(6.0);
+        account_menu(app, ui, t, actions);
+        crate::offline_ui::badge(app, ui, t);
+        // Like Steam: no wallet button while it's empty.
+        if let Some((balance, currency)) = app.state.wallet.filter(|(b, _)| *b > 0 || app.state.wallet_pending > 0) {
+            wallet_button(ui, t, balance, currency, app.state.wallet_pending, actions);
+        }
+        let unread = app.state.total_unread();
+        if rect.width() >= 680.0 && w::icon_button_sized(ui, t, icons::MONITOR, t!("Big Picture mode"), false, 0, CTRL).clicked() {
+            app.bigpicture.enter(ui.ctx());
+        }
+        notifications_button(app, ui, t, actions);
+        let fr = w::icon_button_sized(ui, t, icons::USERS, t!("Friends"), drawer_available && app.prefs.friends_open, unread, CTRL);
+        if fr.clicked() && !drawer_available {
+            app.friends_window.open = true;
+        } else if fr.clicked() {
+            app.prefs.friends_open = !app.prefs.friends_open;
+        }
+        friends_hover(app, ui, t, &fr, actions);
+    }
+    let left = Rect::from_min_max(rect.min, egui::pos2(right.min_rect().left() - 6.0, rect.bottom()));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(left).layout(Layout::left_to_right(Align::Center)), |ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         ui.add_space(4.0);
         app_menu(app, ui, t, actions);
@@ -162,6 +190,46 @@ fn top_bar(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>
 
         let pages = app.registry.pages();
         let current = app.prefs.page.clone();
+        let tabs_width: f32 = pages.iter().filter(|p| p.placement == Placement::Main)
+            .map(|p| ui.painter().layout_no_wrap(i18n::tr_dyn(&p.title).to_string(), w::font_medium(13.5), t.text).size().x + 52.0)
+            .sum();
+        let plugin_width = if pages.iter().any(|p| p.placement == Placement::Apps) {
+            ui.painter().layout_no_wrap(format!("{} {}", t!("Plugins"), icons::CARET_DOWN), w::font_medium(13.5), t.text).size().x + 52.0
+        } else { 0.0 };
+        if tabs_width + plugin_width > ui.available_width() {
+            let nav = w::icon_button_sized(ui, t, icons::LIST, t!("View"), false, 0, CTRL);
+            egui::Popup::menu(&nav).width(230.0).show(|ui| {
+                for p in pages.iter().filter(|p| matches!(p.placement, Placement::Main | Placement::Apps)) {
+                    let items = tab_menu_items(app, &p.id);
+                    let label = i18n::tr_dyn(&p.title);
+                    if items.is_empty() {
+                        if w::menu_item(ui, t, &p.icon, &label).clicked() {
+                            actions.push(Action::Navigate { page: p.id.clone(), arg: None });
+                        }
+                        continue;
+                    }
+                    let sub = w::submenu_item(ui, t, &p.icon, &label);
+                    egui::containers::menu::SubMenu::new().show(ui, &sub, |ui| {
+                        ui.set_min_width(210.0);
+                        if w::menu_item(ui, t, &p.icon, &label).clicked() {
+                            actions.push(Action::Navigate { page: p.id.clone(), arg: None });
+                            ui.close();
+                        }
+                        for item in &items {
+                            if let Some((icon, title, page, arg)) = item {
+                                if w::menu_item(ui, t, icon, title).clicked() {
+                                    actions.push(Action::Navigate { page: page.to_string(), arg: arg.clone() });
+                                    ui.close();
+                                }
+                            } else {
+                                w::menu_separator(ui, t);
+                            }
+                        }
+                    });
+                }
+            });
+            return;
+        }
         for p in pages.iter().filter(|p| p.placement == Placement::Main) {
             let icon = (!p.icon.is_empty()).then_some(p.icon.as_str());
             let tab = w::nav_tab_icon(ui, t, icon, &i18n::tr_dyn(&p.title), current == p.id, TOP_BAR);
@@ -186,28 +254,6 @@ fn top_bar(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>
                 }
             });
         }
-
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            crate::chrome::window_buttons(ui, t, TOP_BAR, true);
-            ui.add_space(6.0);
-            account_menu(app, ui, t, actions);
-            crate::offline_ui::badge(app, ui, t);
-            // Like Steam: no wallet button while it's empty.
-            if let Some((balance, currency)) = app.state.wallet.filter(|(b, _)| *b > 0 || app.state.wallet_pending > 0) {
-                wallet_button(ui, t, balance, currency, app.state.wallet_pending, actions);
-            }
-            let unread = app.state.total_unread();
-            if w::icon_button_sized(ui, t, icons::MONITOR, t!("Big Picture mode"), false, 0, CTRL).clicked() {
-                app.bigpicture.enter(ui.ctx());
-            }
-            notifications_button(app, ui, t, actions);
-            let fr = w::icon_button_sized(ui, t, icons::USERS, t!("Friends"), app.prefs.friends_open, unread, CTRL);
-            if fr.clicked() {
-                app.prefs.friends_open = !app.prefs.friends_open;
-            }
-            friends_hover(app, ui, t, &fr, actions);
-        });
     });
 }
 
@@ -771,6 +817,9 @@ pub(crate) fn wallet_button(ui: &mut Ui, t: &Theme, balance: i64, currency: i32,
     if pending > 0 {
         label = format!("{label}  ·  +{}", model::format_money(pending, currency));
     }
+    if ui.ctx().content_rect().width() < 1100.0 {
+        label = icons::COINS.to_string();
+    }
     let r = ui.add(egui::Button::new(w::text_medium(label, 13.0, t.text)).fill(t.raised).stroke(Stroke::NONE).corner_radius(t.corner_small()).min_size(vec2(0.0, CTRL)));
     let r = r.on_hover_text(t!("Steam Wallet"));
     egui::Popup::menu(&r).show(|ui| {
@@ -810,7 +859,8 @@ pub(crate) fn wallet_button(ui: &mut Ui, t: &Theme, balance: i64, currency: i32,
 
 /// The logo is a menu, like Steam's "Steam" menu.
 fn app_menu(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>) {
-    let galley = ui.painter().layout_no_wrap(i18n::BRAND.into(), w::font_bold(15.0), t.text);
+    let brand = if ui.ctx().content_rect().width() < 680.0 { "" } else { i18n::BRAND };
+    let galley = ui.painter().layout_no_wrap(brand.into(), w::font_bold(15.0), t.text);
     let (rect, resp) = ui.allocate_exact_size(vec2(24.0 + 8.0 + galley.size().x + 28.0, CTRL), Sense::click());
     let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.1);
     ui.painter().rect_filled(rect, t.corner_small(), w::mix(egui::Color32::TRANSPARENT, t.surface_hover, hover));
@@ -975,6 +1025,7 @@ fn account_menu(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Ac
     // NEVKO's account button: avatar and name in one filled 32 px control,
     // the name in the status color (blue online, green in game).
     let name_color = if me.in_game() { t.in_game } else if me.state == PersonaState::Offline { t.text } else { color };
+    let short = if ui.ctx().content_rect().width() < 1100.0 { String::new() } else { short };
     let name_g = ui.painter().layout_no_wrap(short, w::font_medium(13.5), name_color);
     let (rect, resp) = ui.allocate_exact_size(vec2(6.0 + 24.0 + 8.0 + name_g.size().x + 28.0, CTRL), Sense::click());
     let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.1);

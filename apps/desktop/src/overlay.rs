@@ -110,7 +110,7 @@ pub struct Overlay {
     pub game: Option<(AppId, Instant)>,
     chat_with: Option<crate::builtin::group_chat::ChatTarget>,
     group_ui: crate::builtin::group_chat::GroupUiState,
-    input: String,
+    input: crate::builtin::community::DirectDrafts,
     notes: String,
     search: String,
     show_offline: bool,
@@ -212,7 +212,7 @@ impl Overlay {
             game: None,
             chat_with: None,
             group_ui: Default::default(),
-            input: String::new(),
+            input: Default::default(),
             notes: String::new(),
             search: String::new(),
             show_offline: false,
@@ -407,14 +407,19 @@ impl Overlay {
         self.achievement_notifications.enqueue_stored(app_id, achievements);
     }
 
-    fn flush_notes(&mut self) {
-        if let Some(app_id) = self.notes_app {
-            if self.notes_dirty.take().is_some() {
-                let path = notes_path(app_id);
-                if let Some(parent) = path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let _ = std::fs::write(path, &self.notes);
+    pub(crate) fn flush_notes(&mut self) {
+        let Some(app_id) = self.notes_app else { return };
+        if self.notes_dirty.is_none() {
+            return;
+        }
+        let path = notes_path(app_id);
+        let result = path.parent().map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(&path, &self.notes));
+        match result {
+            Ok(()) => self.notes_dirty = None,
+            Err(err) => {
+                tracing::warn!("Could not save overlay notes for {app_id}: {err}");
+                self.notes_dirty = Some(Instant::now());
             }
         }
     }
@@ -442,6 +447,8 @@ impl Overlay {
     }
 
     fn close(&mut self) {
+        // The deferred viewport can vanish before its debounce timer fires.
+        self.flush_notes();
         self.open = false;
         self.hypr_placed = false;
         let suspended = std::mem::take(&mut self.suspended);
@@ -485,6 +492,7 @@ impl Overlay {
                     return false;
                 }
                 // Alt+Tab already selected another window. Hide until the game returns.
+                self.flush_notes();
                 self.suspended = true;
                 self.game_front = false;
                 self.checked = None;
@@ -844,6 +852,7 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
     if !res.alive {
         tracing::info!("in-game overlay connection closed");
         app.overlay.ingame = None;
+        app.overlay.flush_notes();
         app.overlay.open = false;
         app.overlay.fps = None;
         app.overlay.checked = None;
@@ -862,6 +871,9 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
             app.overlay.game_window = 0;
         }
         None => {}
+    }
+    if res.opened == Some(false) {
+        app.overlay.flush_notes();
     }
     if let Some(ok) = res.screenshot_saved {
         if ok {
@@ -926,6 +938,9 @@ fn ingame_frame(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Actio
     }
     if close {
         app.overlay.open = false;
+    }
+    if active && !app.overlay.open {
+        app.overlay.flush_notes();
     }
     s.set_open(app.overlay.open);
     app.overlay.ingame = Some(s);
@@ -1994,8 +2009,7 @@ fn chat_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, actions: &mut
                 });
                 ui.add_space(6.0);
                 // Exactly the space the window has, so it never grows by itself.
-                let h = ui.available_height();
-                actions.extend(crate::builtin::community::chat_body(ui, t, &app.state, &app.client, id, &mut app.overlay.input, h, true));
+                actions.extend(crate::builtin::community::chat_body(ui, t, &app.state, &app.client, id, &mut app.overlay.input, true));
             });
         }
         crate::builtin::group_chat::ChatTarget::Group(gid) => {

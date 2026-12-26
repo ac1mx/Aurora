@@ -297,9 +297,15 @@ impl Extension for Inventory {
                 if w::chip(ui, &t, &format!("{}  {}", icons::COINS, t!("Show prices")), self.show_prices).on_hover_text(t!("Look up each item's market price (a few per second, so Steam doesn't block it)")).clicked() {
                     self.show_prices = !self.show_prices;
                 }
-                divider(ui);
+            });
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
                 ui.label(w::text(t!("Sort"), 13.0, t.text_faint));
-                w::segmented(ui, &t, &mut self.sort, &[(Sort::Newest, &t!("Newest")), (Sort::Name, &t!("Name")), (Sort::Kind, &t!("Type")), (Sort::Price, &t!("Price"))]);
+                for (sort, label) in [(Sort::Newest, t!("Newest")), (Sort::Name, t!("Name")), (Sort::Kind, t!("Type")), (Sort::Price, t!("Price"))] {
+                    if w::chip(ui, &t, label, self.sort == sort).clicked() {
+                        self.sort = sort;
+                    }
+                }
             });
             });
             if self.sort == Sort::Price {
@@ -386,8 +392,8 @@ impl Extension for Inventory {
             }
 
             let side = 360.0_f32.min(ui.available_width() * 0.42);
-            let grid_w = (ui.available_width() - side - 18.0).max(0.0);
-            let height = ui.available_height();
+            let grid_w = (ui.available_width() - side - 18.0 - 2.0 * ui.spacing().item_spacing.x).max(0.0);
+            let height = ui.available_height().max(0.0);
             let currency = wallet_currency(ctx);
             ui.horizontal_top(|ui| {
                 ui.allocate_ui_with_layout(vec2(grid_w, height), Layout::top_down(Align::Min), |ui| {
@@ -399,7 +405,7 @@ impl Extension for Inventory {
                     // Few, large tiles: 6 per row (5 when narrower).
                     let gap = 12.0;
                     let cols = if grid_w >= 900.0 { 6 } else if grid_w >= 520.0 { 5 } else { 3 };
-                    let tile = ((grid_w - gap * (cols - 1) as f32) / cols as f32).floor();
+                    let tile = ((grid_w - gap * (cols - 1) as f32) / cols as f32).floor().max(1.0);
                     let rows = items.len().div_ceil(cols);
                     egui::ScrollArea::vertical().id_salt(("inv", owner, app)).auto_shrink([false, false]).show_rows(ui, tile + gap, rows, |ui, range| {
                         for row in range {

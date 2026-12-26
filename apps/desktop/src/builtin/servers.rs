@@ -336,13 +336,11 @@ impl Servers {
             .is_some_and(|(_, _, l)| l.favorites.iter().any(|s| s.addr == addr))
     }
 
-    fn toggle_favorite(&mut self, ctx: &Ctx, entry: &GameServerEntry) {
+    fn toggle_favorite(&mut self, ctx: &mut Ctx, entry: &GameServerEntry) {
         let root = Self::steam_root(ctx);
         let acct = Self::account_id(ctx);
-        if self.is_favorite(&entry.addr) {
-            if let Ok(lists) = local::servers::remove_favorite(&root, acct, &entry.addr) {
-                self.local_lists = Some((root, acct, lists));
-            }
+        let result = if self.is_favorite(&entry.addr) {
+            local::servers::remove_favorite(&root, acct, &entry.addr)
         } else {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -355,9 +353,11 @@ impl Servers {
                 game_dir: entry.game_dir.clone(),
                 last_played: now,
             };
-            if let Ok(lists) = local::servers::add_favorite(&root, acct, saved) {
-                self.local_lists = Some((root, acct, lists));
-            }
+            local::servers::add_favorite(&root, acct, saved)
+        };
+        match result {
+            Ok(lists) => self.local_lists = Some((root, acct, lists)),
+            Err(err) => ctx.toast(err.to_string()),
         }
     }
 
@@ -820,7 +820,13 @@ impl Extension for Servers {
                 ui.horizontal(|ui| {
                     if w::button(ui, &t, Some(icons::PLUS), t!("Add"), w::Kind::Primary, w::Size::Sm).clicked() {
                         if local::servers::parse_ipv4_port(&addr_in).is_some() {
-                            let app_id = app_in.trim().parse::<AppId>().unwrap_or(0);
+                            let app_id = match parse_optional_app_id(&app_in) {
+                                Some(id) => id,
+                                None => {
+                                    self.add_error = Some(t!("Enter a numeric App ID or leave it blank.").to_string());
+                                    return;
+                                }
+                            };
                             let root = Self::steam_root(ctx);
                             let acct = Self::account_id(ctx);
                             let now = std::time::SystemTime::now()
@@ -834,8 +840,12 @@ impl Extension for Servers {
                                 game_dir: String::new(),
                                 last_played: now,
                             };
-                            if let Ok(lists) = local::servers::add_favorite(&root, acct, saved) {
-                                self.local_lists = Some((root, acct, lists));
+                            match local::servers::add_favorite(&root, acct, saved) {
+                                Ok(lists) => self.local_lists = Some((root, acct, lists)),
+                                Err(err) => {
+                                    self.add_error = Some(err.to_string());
+                                    return;
+                                }
                             }
                             self.tab = ServerTab::Favorites;
                             ctx.send(Command::QueryServer { addr: addr_in.trim().to_string() });
@@ -867,4 +877,17 @@ impl Extension for Servers {
             self.connect_server(ctx, &entry, pw.as_deref());
         }
     }
+}
+
+fn parse_optional_app_id(input: &str) -> Option<AppId> {
+    let value = input.trim();
+    if value.is_empty() { Some(0) } else { value.parse().ok() }
+}
+
+#[test]
+fn optional_app_id_rejects_invalid_numbers() {
+    assert_eq!(parse_optional_app_id("  "), Some(0));
+    assert_eq!(parse_optional_app_id(" 620 "), Some(620));
+    assert_eq!(parse_optional_app_id("oops"), None);
+    assert_eq!(parse_optional_app_id("4294967296"), None);
 }

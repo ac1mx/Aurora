@@ -50,6 +50,7 @@ pub struct Props {
     pub ws_selecting: bool,
     pub ws_selected: std::collections::BTreeSet<u64>,
     pub ws_confirm: bool,
+    pub(super) uninstall_dir: Option<std::path::PathBuf>,
     pub dlc_search: String,
     pub(super) storage_dialog: Option<super::super::storage_ui::StorageDialog>,
 }
@@ -129,13 +130,20 @@ pub fn logo(app: AppId) -> String {
 impl Library {
     pub(super) fn properties_window(&mut self, ui: &Ui, t: &Theme, ctx: &mut Ctx) {
         let Some(app_id) = self.props.as_ref().map(|p| p.app) else { return };
+        // On a cold properties deep link let the root upload its font atlas
+        // before the immediate child viewport paints with the same texture.
+        if ui.ctx().cumulative_frame_nr() == 0 {
+            ui.ctx().request_repaint();
+            return;
+        }
         let name = ctx.state.app_name(app_id).map(String::from).or_else(|| ctx.local.games.iter().find(|g| g.app_id == app_id).map(|g| g.name.clone())).unwrap_or_default();
         let installed = ctx.local.games.iter().find(|g| g.app_id == app_id).cloned();
         let owned = ctx.state.apps.as_ref().and_then(|a| a.get(&app_id)).cloned();
         let builder = egui::ViewportBuilder::default().with_title(&name).with_inner_size([860.0, 620.0]).with_min_inner_size([700.0, 480.0]);
         let mut close = false;
         ui.ctx().show_viewport_immediate(egui::ViewportId::from_hash_of(("props", app_id)), builder, |ui, _| {
-            if ui.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
+            let confirming = self.props.as_ref().is_some_and(|p| p.uninstall_dir.is_some());
+            if ui.input(|i| i.viewport().close_requested() || (!confirming && i.key_pressed(egui::Key::Escape))) {
                 close = true;
             }
             egui::Panel::left("props-nav")
@@ -180,12 +188,18 @@ impl Library {
             {
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
             }
-            if let Some(mut dlg) = self.props.as_mut().and_then(|p| p.storage_dialog.take()) {
-                if dlg.show(ui, t, ctx, "props")
-                    && let Some(p) = &mut self.props
-                {
-                    p.storage_dialog = Some(dlg);
-                }
+            if let Some(dir) = self.props.as_mut().and_then(|p| p.uninstall_dir.take())
+                && let Some(game) = installed.as_ref().filter(|g| g.install_dir == dir)
+                && !self.confirm_uninstall(ui, t, ctx, &name, game)
+                && let Some(p) = &mut self.props
+            {
+                p.uninstall_dir = Some(dir);
+            }
+            if let Some(mut dlg) = self.props.as_mut().and_then(|p| p.storage_dialog.take())
+                && dlg.show(ui, t, ctx, "props")
+                && let Some(p) = &mut self.props
+            {
+                p.storage_dialog = Some(dlg);
             }
         });
         if close {
@@ -712,8 +726,9 @@ impl Library {
         }
         ui.add_space(14.0);
         if w::button(ui, t, Some(icons::TRASH), t!("Uninstall…"), w::Kind::Danger, w::Size::Sm).clicked() {
-            self.dialog = Some(super::Dialog::Uninstall);
-            self.selected = Some(app);
+            if let Some(p) = &mut self.props {
+                p.uninstall_dir = Some(g.install_dir.clone());
+            }
         }
     }
 
