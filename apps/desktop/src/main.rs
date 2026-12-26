@@ -3,6 +3,7 @@
 
 mod app;
 mod autoscroll;
+mod backdrop;
 mod bigpicture;
 mod builtin;
 mod chrome;
