@@ -196,6 +196,7 @@ pub fn wallet_rules(body: &str) -> Option<model::fees::Rules> {
         percent: f("wallet_fee_percent").unwrap_or(d.percent),
         base: f("wallet_fee_base").map(|x| x as u64).unwrap_or(d.base),
         game_default: f("wallet_publisher_fee_percent_default").unwrap_or(d.game_default),
+        increment: f("wallet_currency_increment").map(|x| x as u64).unwrap_or(d.increment),
     })
 }
 
