@@ -531,7 +531,7 @@ fn widget(d: Dynamic, depth: usize, budget: &mut usize) -> Option<Widget> {
         "button" => Widget::Button { id: s("id"), text: s("text") },
         "stat" => Widget::Stat { label: s("label"), value: s("value") },
         "separator" => Widget::Separator,
-        "progress" => Widget::Progress(m.get("value").and_then(|v| v.as_float().ok()).unwrap_or(0.0).clamp(0.0, 1.0) as f32),
+        "progress" => Widget::Progress(m.get("value").and_then(|v| v.as_float().or_else(|_| v.as_int().map(|i| i as f64)).ok()).unwrap_or(0.0).clamp(0.0, 1.0) as f32),
         "game" => Widget::Game(m.get("app_id").and_then(|v| v.as_int().ok()).unwrap_or(0) as u32),
         "row" => Widget::Row(m.get("items").cloned().map(|v| widgets_bounded(v, depth + 1, budget)).unwrap_or_default()),
         _ => {
@@ -910,5 +910,14 @@ mod tests {
         );
         p.start(&BTreeSet::from([Permission::Notifications]), Default::default());
         assert_eq!(p.drain().len(), 32, "outbox must cap at 32 items");
+    }
+
+    const PAGE: &str = "id = \"slow\"\nname = \"S\"\n[page]\ntitle = \"S\"\n";
+
+    #[test]
+    fn progress_accepts_integers() {
+        let mut p = plugin(PAGE, "fn page() { [1, 1.0, 0, 7].map(|v| #{type: \"progress\", value: v}) }");
+        p.start(&BTreeSet::new(), Default::default());
+        assert_eq!(p.page(), [1.0, 1.0, 0.0, 1.0].map(Widget::Progress));
     }
 }
