@@ -223,18 +223,79 @@ pub fn verify(steam_root: &Path, game: &InstalledGame, progress: &Progress) -> V
     report
 }
 
+/// Follows the other game's name in the error for a move that would take a
+/// shared folder away from it (so a UI can translate it).
+pub const SHARED_FOLDER: &str = " is installed in the same folder and would stop working. Uninstall it first, or leave this game where it is.";
+
+/// Another game installed in the same folder (Half-Life and Counter-Strike
+/// share `common/Half-Life`): its name. Reads the library's manifests.
+pub fn shares_folder_with(game: &InstalledGame) -> Option<String> {
+    let apps = game.library.join("steamapps");
+    let common = apps.join("common");
+    let folder = game.install_dir.file_name()?.to_str()?;
+    let own = format!("appmanifest_{}.acf", game.app_id);
+    for e in fs::read_dir(&apps).ok()?.flatten() {
+        let file = e.file_name().to_string_lossy().to_lowercase();
+        let Some(id) = file.strip_prefix("appmanifest_").and_then(|f| f.strip_suffix(".acf")) else { continue };
+        if file == own {
+            continue;
+        }
+        let Ok(bytes) = fs::read(e.path()) else { continue };
+        let text = String::from_utf8_lossy(&bytes);
+        let doc = vdf::parse(&text).ok();
+        let app = doc.as_ref().and_then(|d| d.obj("AppState"));
+        let shared = match app.and_then(|a| a.str("installdir")) {
+            Some(other) => same_folder(&common, folder, other),
+            // Damaged, but it names this folder: don't bet the files on it.
+            None => text.to_lowercase().contains(&format!("\"{}\"", folder.to_lowercase())),
+        };
+        if shared {
+            let name = app.and_then(|a| a.str("name")).filter(|n| !n.is_empty());
+            return Some(name.map_or_else(|| format!("App {id}"), String::from));
+        }
+    }
+    None
+}
+
+/// Do two `installdir` names mean the same folder in `common`?
+fn same_folder(common: &Path, a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.to_lowercase() != b.to_lowercase() {
+        return false;
+    }
+    // Only the case differs: up to the filesystem.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let id = |n: &str| fs::metadata(common.join(n)).ok().map(|m| (m.dev(), m.ino()));
+        id(a).is_some_and(|x| id(b) == Some(x))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = common;
+        true
+    }
+}
+
 /// Delete a game's files and its app manifest. Refuses anything that isn't
 /// a folder inside `<library>/steamapps/common`.
-pub fn uninstall(game: &InstalledGame) -> Result<(), String> {
+pub fn uninstall(game: &InstalledGame) -> Result<Option<String>, String> {
     uninstall_with(game, &Progress::default())
 }
 
 /// Uninstall file by file, counting deleted bytes in `progress` (run it
-/// off the UI thread: a big game takes a while).
-pub fn uninstall_with(game: &InstalledGame, progress: &Progress) -> Result<(), String> {
+/// off the UI thread: a big game takes a while). When another installed game
+/// uses the same folder, the folder stays and that game's name is returned.
+pub fn uninstall_with(game: &InstalledGame, progress: &Progress) -> Result<Option<String>, String> {
     let common = game.library.join("steamapps").join("common");
     let dir = &game.install_dir;
     crate::validate_common_child(&common, dir)?;
+    if let Some(other) = shares_folder_with(game) {
+        remove_manifest(game)?;
+        return Ok(Some(other));
+    }
 
     match fs::symlink_metadata(&common) {
         Ok(cm) => {
@@ -318,6 +379,11 @@ pub fn uninstall_with(game: &InstalledGame, progress: &Progress) -> Result<(), S
         Err(e) => return Err(format!("could not inspect {}: {e}", common.display())),
     }
 
+    remove_manifest(game)?;
+    Ok(None)
+}
+
+fn remove_manifest(game: &InstalledGame) -> Result<(), String> {
     let manifest = manifest_file(game);
     if fs::symlink_metadata(&manifest).is_ok() {
         fs::remove_file(&manifest).map_err(|e| format!("could not delete {}: {e}", manifest.display()))?;
@@ -386,6 +452,10 @@ pub struct MoveReport {
     pub files_moved: usize,
     pub workshop_moved: bool,
     pub used_rename: bool,
+    /// The game's Proton prefix came along.
+    pub prefix_moved: bool,
+    /// Where a prefix that was already in the destination library went.
+    pub old_prefix: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -1125,7 +1195,159 @@ impl StagedInstall {
     }
 }
 
-/// Move an installed game (plus its manifest and any workshop content) to `dst_library`.
+/// A game's Proton prefix (`steamapps/compatdata/<app>`: its Windows saves,
+/// settings and registry) on its way to another library. It isn't walked like
+/// the game folder: a prefix is full of links (`dosdevices/z:` -> `/`), which
+/// are carried over as they are.
+struct PrefixMove {
+    src: PathBuf,
+    dst: PathBuf,
+    /// `src` itself is a link (a prefix kept on another disk): only the link
+    /// moves, pointing here.
+    link: Option<PathBuf>,
+    /// A prefix already at `dst`, from an earlier stay there, gets this name.
+    aside: Option<PathBuf>,
+    bytes: u64,
+}
+
+impl PrefixMove {
+    fn find(game: &InstalledGame, dst_steamapps: &Path) -> Result<Option<Self>, String> {
+        if !cfg!(unix) {
+            return Ok(None);
+        }
+        let Some(src) = crate::compat::compat_data(&game.install_dir, game.app_id) else { return Ok(None) };
+        let meta = match fs::symlink_metadata(&src) {
+            Ok(m) => m,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => return Ok(None),
+            Err(e) => return Err(format!("could not inspect {}: {e}", src.display())),
+        };
+        let link = if meta.file_type().is_symlink() {
+            match src.canonicalize() {
+                Ok(target) => Some(target),
+                Err(_) => return Ok(None), // points nowhere
+            }
+        } else if meta.is_dir() {
+            None
+        } else {
+            return Ok(None);
+        };
+        let dst_compat = dst_steamapps.join("compatdata");
+        fs::create_dir_all(&dst_compat).map_err(|e| format!("could not create {}: {e}", dst_compat.display()))?;
+        let dst = dst_compat.join(game.app_id.to_string());
+        if let (Ok(a), Ok(b)) = (src.canonicalize(), dst.canonicalize())
+            && a == b
+        {
+            return Ok(None); // both libraries keep their prefixes in one place
+        }
+        let aside = fs::symlink_metadata(&dst).is_ok().then(|| {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            (0..).map(|n| dst_compat.join(format!("{}.old-{}", game.app_id, now + n))).find(|p| fs::symlink_metadata(p).is_err()).expect("endless")
+        });
+        let bytes = if link.is_some() { 0 } else { prefix_size(&src)? };
+        Ok(Some(Self { src, dst, link, aside, bytes }))
+    }
+
+    fn can_rename(&self) -> bool {
+        self.link.is_some() || self.src.parent().zip(self.dst.parent()).is_some_and(|(a, b)| same_filesystem(a, b) && same_filesystem(&self.src, b))
+    }
+
+    /// Put the prefix (`from`: itself, or a finished copy of it) in place.
+    fn place(&self, from: &Path) -> Result<(), String> {
+        if let Some(aside) = &self.aside {
+            fs::rename(&self.dst, aside).map_err(|e| format!("could not set the Proton prefix {} aside: {e}", self.dst.display()))?;
+        }
+        let placed = match &self.link {
+            Some(target) => symlink(target, &self.dst),
+            None => fs::rename(from, &self.dst),
+        };
+        placed.map_err(|e| {
+            self.restore_aside();
+            format!("could not move the Proton prefix to {}: {e}", self.dst.display())
+        })
+    }
+
+    fn restore_aside(&self) {
+        if let Some(aside) = &self.aside
+            && let Err(e) = fs::rename(aside, &self.dst)
+        {
+            tracing::warn!("could not put {} back: {e}", aside.display());
+        }
+    }
+
+    /// Take a placed prefix out again, to `from`.
+    fn undo(&self, from: &Path) {
+        let undone = match &self.link {
+            Some(_) => fs::remove_file(&self.dst),
+            None => fs::rename(&self.dst, from),
+        };
+        match undone {
+            Ok(()) => self.restore_aside(),
+            Err(e) => tracing::warn!("could not move {} back: {e}", self.dst.display()),
+        }
+    }
+
+    /// The move is done: drop what is left at the source.
+    fn finish(&self) {
+        let r = match fs::symlink_metadata(&self.src) {
+            Ok(m) if m.file_type().is_symlink() => fs::remove_file(&self.src).map_err(|e| e.to_string()),
+            Ok(_) => remove_tree_safe(&self.src),
+            Err(_) => Ok(()), // renamed
+        };
+        if let Err(e) = r {
+            tracing::warn!("moved the Proton prefix, but {} is still there: {e}", self.src.display());
+        }
+    }
+}
+
+fn symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    return std::os::unix::fs::symlink(target, link);
+    #[cfg(not(unix))]
+    {
+        let _ = (target, link);
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
+fn prefix_size(dir: &Path) -> Result<u64, String> {
+    let mut total = 0u64;
+    for e in fs::read_dir(dir).map_err(|e| format!("could not read {}: {e}", dir.display()))? {
+        let e = e.map_err(|e| format!("could not read {}: {e}", dir.display()))?;
+        let m = e.metadata().map_err(|err| format!("could not inspect {}: {err}", e.path().display()))?;
+        total += if m.is_dir() { prefix_size(&e.path())? } else if m.is_file() { m.len() } else { 0 };
+    }
+    Ok(total)
+}
+
+/// Copy a prefix: files checked by hash, links as links, permissions and
+/// times kept. Sockets and pipes hold no data and are left out.
+fn copy_prefix(src: &Path, dst: &Path, progress: &Progress, buf: &mut [u8]) -> Result<(), String> {
+    let meta = fs::symlink_metadata(src).map_err(|e| format!("could not inspect {}: {e}", src.display()))?;
+    fs::create_dir(dst).map_err(|e| format!("could not create {}: {e}", dst.display()))?;
+    for e in fs::read_dir(src).map_err(|e| format!("could not read {}: {e}", src.display()))? {
+        if progress.cancel.load(Ordering::Relaxed) {
+            return Err("Operation cancelled.".into());
+        }
+        let from = e.map_err(|e| format!("could not read {}: {e}", src.display()))?.path();
+        let to = dst.join(from.file_name().expect("a directory entry"));
+        let m = fs::symlink_metadata(&from).map_err(|e| format!("could not inspect {}: {e}", from.display()))?;
+        if m.file_type().is_symlink() {
+            let target = fs::read_link(&from).map_err(|e| format!("could not read {}: {e}", from.display()))?;
+            symlink(&target, &to).map_err(|e| format!("could not create the link {}: {e}", to.display()))?;
+        } else if m.is_dir() {
+            copy_prefix(&from, &to, progress, buf)?;
+        } else if m.is_file() {
+            copy_file_verified_with_buf(&from, &to, m.len(), false, progress, buf)?;
+            if let (Ok(time), Ok(f)) = (m.modified(), fs::File::open(&to)) {
+                let _ = f.set_modified(time);
+            }
+        }
+    }
+    fs::set_permissions(dst, meta.permissions()).map_err(|e| format!("could not set permissions on {}: {e}", dst.display()))
+}
+
+/// Move an installed game (plus its manifest, any workshop content and its
+/// Proton prefix) to `dst_library`.
 pub fn move_game(game: &InstalledGame, dst_library: &Path, progress: &Progress) -> Result<MoveReport, String> {
     move_game_impl(game, dst_library, progress, true)
 }
@@ -1140,6 +1362,9 @@ fn move_game_impl(game: &InstalledGame, dst_library: &Path, progress: &Progress,
     if canon_dst_lib.starts_with(&src.canon_dir) || src.canon_dir.starts_with(&canon_dst_lib) {
         return Err("Destination library overlaps with the game folder.".into());
     }
+    if let Some(other) = shares_folder_with(game) {
+        return Err(format!("{other}{SHARED_FOLDER}"));
+    }
 
     let targets = prepare_dst_targets(
         dst_library,
@@ -1150,10 +1375,13 @@ fn move_game_impl(game: &InstalledGame, dst_library: &Path, progress: &Progress,
         src.ws_content.is_some(),
     )?;
     let has_ws = src.ws_acf.is_some() || src.ws_content.is_some();
+    let prefix = PrefixMove::find(game, &targets.dst_steamapps)?;
+    let (prefix_moved, old_prefix) = (prefix.is_some(), prefix.as_ref().and_then(|p| p.aside.clone()));
 
     let ws_bytes = src.ws_content.as_ref().map_or(0, |(_, t)| t.total_bytes);
     let acf_bytes = src.manifest_bytes.len() as u64 + src.ws_acf.as_ref().map_or(0, |(_, b)| b.len() as u64);
-    let total_bytes = src.game_tree.total_bytes.saturating_add(ws_bytes).saturating_add(acf_bytes);
+    let prefix_bytes = prefix.as_ref().map_or(0, |p| p.bytes);
+    let total_bytes = src.game_tree.total_bytes.saturating_add(ws_bytes).saturating_add(acf_bytes).saturating_add(prefix_bytes);
     progress.total_bytes.store(total_bytes.max(1), Ordering::Relaxed);
     progress.done_bytes.store(0, Ordering::Relaxed);
 
@@ -1169,7 +1397,16 @@ fn move_game_impl(game: &InstalledGame, dst_library: &Path, progress: &Progress,
         .is_none_or(|p| same_filesystem(&src.canon_common, p));
 
     // Fast path on the same filesystem: atomic rename after full source validation.
-    if allow_rename && same_filesystem(&src.canon_common, &targets.canon_dst_common) && ws_same_fs {
+    if allow_rename && same_filesystem(&src.canon_common, &targets.canon_dst_common) && ws_same_fs && prefix.as_ref().is_none_or(PrefixMove::can_rename) {
+        // The prefix first: every later failure puts it back.
+        if let Some(p) = &prefix {
+            p.place(&p.src)?;
+        }
+        let undo_prefix = || {
+            if let Some(p) = &prefix {
+                p.undo(&p.src);
+            }
+        };
         match fs::rename(&game.install_dir, &targets.dst_dir) {
             Ok(()) => {
                 let res = (|| -> Result<(), String> {
@@ -1206,7 +1443,16 @@ fn move_game_impl(game: &InstalledGame, dst_library: &Path, progress: &Progress,
                     fs::remove_file(&src.src_manifest).map_err(|e| format!("could not remove old manifest {}: {e}", src.src_manifest.display()))?;
                     Ok(())
                 })();
-                res?;
+                if let Err(e) = res {
+                    // Past the new manifest the game does live over there.
+                    if fs::symlink_metadata(&targets.dst_manifest).is_err() {
+                        undo_prefix();
+                    }
+                    return Err(e);
+                }
+                if let Some(p) = &prefix {
+                    p.finish();
+                }
                 progress.done_bytes.store(total_bytes.max(1), Ordering::Relaxed);
                 return Ok(MoveReport {
                     app_id: game.app_id,
@@ -1217,10 +1463,15 @@ fn move_game_impl(game: &InstalledGame, dst_library: &Path, progress: &Progress,
                     files_moved,
                     workshop_moved: has_ws,
                     used_rename: true,
+                    prefix_moved,
+                    old_prefix,
                 });
             }
-            Err(e) if is_cross_device_err(&e) => {}
-            Err(e) => return Err(format!("could not move {}: {e}", game.install_dir.display())),
+            Err(e) if is_cross_device_err(&e) => undo_prefix(),
+            Err(e) => {
+                undo_prefix();
+                return Err(format!("could not move {}: {e}", game.install_dir.display()));
+            }
         }
     }
 
@@ -1232,6 +1483,7 @@ fn move_game_impl(game: &InstalledGame, dst_library: &Path, progress: &Progress,
     }
 
     let staged = StagedInstall::new(&targets, "move", game.app_id, src.ws_content.is_some(), src.ws_acf.is_some());
+    let stage_prefix = targets.dst_steamapps.join("compatdata").join(format!(".aurora-move-pfx-{}-{}", game.app_id, next_temp_tag()));
     let stage_res = (|| -> Result<(), String> {
         fs::create_dir(&staged.stage_game).map_err(|e| format!("could not create staging dir {}: {e}", staged.stage_game.display()))?;
         copy_walked_tree(&game.install_dir, &staged.stage_game, &src.game_tree, progress)?;
@@ -1246,6 +1498,11 @@ fn move_game_impl(game: &InstalledGame, dst_library: &Path, progress: &Progress,
         }
         write_bytes_new_verified(&staged.stage_manifest, &src.manifest_bytes)?;
         progress.done_bytes.fetch_add(src.manifest_bytes.len() as u64, Ordering::Relaxed);
+        if let Some(p) = &prefix
+            && p.link.is_none()
+        {
+            copy_prefix(&p.src, &stage_prefix, progress, &mut vec![0u8; IO_BUF_BYTES])?;
+        }
 
         if progress.cancel.load(Ordering::Relaxed) {
             return Err("Operation cancelled.".into());
@@ -1253,12 +1510,20 @@ fn move_game_impl(game: &InstalledGame, dst_library: &Path, progress: &Progress,
         Ok(())
     })();
 
-    if let Err(e) = stage_res {
+    let placed = stage_res.and_then(|()| prefix.as_ref().map_or(Ok(()), |p| p.place(&stage_prefix)));
+    if let Err(e) = placed {
         staged.cleanup();
+        let _ = remove_tree_safe(&stage_prefix);
         return Err(e);
     }
 
-    staged.commit(&targets)?;
+    if let Err(e) = staged.commit(&targets) {
+        if let Some(p) = &prefix {
+            p.undo(&stage_prefix);
+            let _ = remove_tree_safe(&stage_prefix);
+        }
+        return Err(e);
+    }
 
     // Verify destination manifest parses cleanly before removing source.
     if let Err(e) = parse_and_validate_acf(&targets.dst_manifest, Some(game.app_id)) {
@@ -1272,6 +1537,9 @@ fn move_game_impl(game: &InstalledGame, dst_library: &Path, progress: &Progress,
     }
     if let Some((src_ws_dir, _)) = &src.ws_content {
         remove_tree_safe(src_ws_dir)?;
+    }
+    if let Some(p) = &prefix {
+        p.finish();
     }
     remove_tree_safe(&game.install_dir)?;
 
@@ -1288,6 +1556,8 @@ fn move_game_impl(game: &InstalledGame, dst_library: &Path, progress: &Progress,
         files_moved,
         workshop_moved: has_ws,
         used_rename: false,
+        prefix_moved,
+        old_prefix,
     })
 }
 
@@ -2226,6 +2496,183 @@ mod tests {
         assert_eq!(crate::scan_library(&lib3).len(), 1);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_folder_two_games_share_is_not_deleted_or_moved() {
+        let root = temp_root("shared");
+        let (lib1, lib2) = (root.join("lib1"), root.join("lib2"));
+        fs::create_dir_all(&lib2).unwrap();
+        let hl = make_test_game(&lib1, 70, "Half-Life", "Half-Life", false);
+        let cs = make_test_game(&lib1, 10, "Half-Life", "Counter-Strike", false);
+        let apps = lib1.join("steamapps");
+
+        let e = move_game(&hl, &lib2, &Progress::default()).unwrap_err();
+        assert!(e.contains("Counter-Strike"), "{e}");
+        assert!(hl.install_dir.join("readme.txt").exists() && apps.join("appmanifest_70.acf").exists());
+
+        assert_eq!(uninstall(&hl).unwrap().as_deref(), Some("Counter-Strike"));
+        assert!(!apps.join("appmanifest_70.acf").exists());
+        assert!(cs.install_dir.join("readme.txt").exists(), "the other game's files are gone");
+        assert!(apps.join("appmanifest_10.acf").exists());
+
+        // A manifest that can't be parsed but names the folder counts too.
+        let hl = make_test_game(&lib1, 70, "Half-Life", "Half-Life", false);
+        fs::write(apps.join("appmanifest_10.acf"), "\"AppState\"\n{\n\t\"installdir\"\t\t\"half-life\"\n\t\"bro").unwrap();
+        assert!(uninstall(&hl).unwrap().is_some());
+        assert!(hl.install_dir.join("readme.txt").exists());
+
+        // The last one takes the folder with it.
+        assert_eq!(uninstall(&InstalledGame { app_id: 10, ..hl.clone() }).unwrap(), None);
+        assert!(!hl.install_dir.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn folder_names_differing_in_case_are_checked_on_disk() {
+        let root = temp_root("case");
+        let common = root.join("common");
+        fs::create_dir_all(common.join("Game")).unwrap();
+        assert!(same_folder(&common, "Game", "Game"));
+        assert!(!same_folder(&common, "Game", "Other"));
+        let insensitive = common.join("GAME").exists();
+        assert_eq!(same_folder(&common, "Game", "GAME"), insensitive);
+        #[cfg(unix)]
+        if !insensitive {
+            // What a case-insensitive disk answers: the same folder.
+            std::os::unix::fs::symlink(common.join("Game"), common.join("GAME")).unwrap();
+            assert!(same_folder(&common, "Game", "GAME"));
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    fn make_prefix(lib: &Path, app: AppId, save: &str) -> PathBuf {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let data = lib.join("steamapps/compatdata").join(app.to_string());
+        let docs = data.join("pfx/drive_c/users/steamuser/Documents");
+        fs::create_dir_all(&docs).unwrap();
+        fs::write(docs.join("game.sav"), save).unwrap();
+        fs::File::open(docs.join("game.sav")).unwrap().set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000)).unwrap();
+        fs::write(data.join("version"), "9.0-200").unwrap();
+        fs::set_permissions(data.join("version"), fs::Permissions::from_mode(0o440)).unwrap();
+        fs::create_dir_all(data.join("pfx/dosdevices")).unwrap();
+        symlink("../drive_c", data.join("pfx/dosdevices/c:")).unwrap();
+        symlink("/", data.join("pfx/dosdevices/z:")).unwrap();
+        data
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn moving_a_game_takes_its_proton_prefix_along() {
+        use std::os::unix::fs::PermissionsExt;
+        for rename in [true, false] {
+            let root = temp_root("prefix");
+            let (lib1, lib2) = (root.join("lib1"), root.join("lib2"));
+            fs::create_dir_all(&lib2).unwrap();
+            let game = make_test_game(&lib1, 620, "Portal 2", "Portal 2", true);
+            let old = make_prefix(&lib1, 620, "current");
+            // Left behind by an earlier move.
+            let new = make_prefix(&lib2, 620, "older");
+
+            let p = Progress::default();
+            let rep = move_game_impl(&game, &lib2, &p, rename).unwrap();
+            assert_eq!(rep.used_rename, rename);
+            assert!(rep.prefix_moved);
+            assert!((p.fraction() - 1.0).abs() < 0.001);
+            assert!(!old.exists());
+            let save = "pfx/drive_c/users/steamuser/Documents/game.sav";
+            assert_eq!(fs::read(new.join(save)).unwrap(), b"current");
+            assert_eq!(mtime_secs(&new.join(save)), 1_600_000_000);
+            assert_eq!(fs::metadata(new.join("version")).unwrap().permissions().mode() & 0o777, 0o440);
+            assert_eq!(fs::read_link(new.join("pfx/dosdevices/z:")).unwrap(), Path::new("/"));
+            assert_eq!(fs::read_link(new.join("pfx/dosdevices/c:")).unwrap(), Path::new("../drive_c"));
+            assert_eq!(fs::read(rep.old_prefix.unwrap().join(save)).unwrap(), b"older", "the prefix that was there is kept");
+            assert_eq!(fs::read_dir(lib2.join("steamapps/compatdata")).unwrap().count(), 2, "nothing half-done left");
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    #[cfg(unix)]
+    fn mtime_secs(p: &Path) -> u64 {
+        fs::metadata(p).unwrap().modified().unwrap().duration_since(UNIX_EPOCH).unwrap().as_secs()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_move_leaves_both_prefixes_where_they_were() {
+        let save = "pfx/drive_c/users/steamuser/Documents/game.sav";
+        for rename in [true, false] {
+            let root = temp_root("prefix-undo");
+            let (lib1, lib2) = (root.join("lib1"), root.join("lib2"));
+            fs::create_dir_all(&lib2).unwrap();
+            let game = make_test_game(&lib1, 620, "Portal 2", "Portal 2", false);
+            let old = make_prefix(&lib1, 620, "current");
+            let new = make_prefix(&lib2, 620, "older");
+            let targets_ok = |g: &InstalledGame| {
+                assert_eq!(fs::read(old.join(save)).unwrap(), b"current");
+                assert_eq!(fs::read(new.join(save)).unwrap(), b"older");
+                assert!(g.install_dir.join("readme.txt").exists());
+                assert_eq!(fs::read_dir(lib2.join("steamapps/compatdata")).unwrap().count(), 1);
+            };
+            let src = validate_game_source(&game).unwrap();
+            let (_, canon) = ensure_real_subdir(&lib2, &lib2.canonicalize().unwrap(), "steamapps", "t").unwrap();
+            let prefix = PrefixMove::find(&game, &canon).unwrap().unwrap();
+            // Placed, then something later fails.
+            let stage = canon.join("compatdata/.stage");
+            let from = if rename {
+                prefix.src.clone()
+            } else {
+                copy_prefix(&prefix.src, &stage, &Progress::default(), &mut [0; 1024]).unwrap();
+                stage.clone()
+            };
+            prefix.place(&from).unwrap();
+            assert_eq!(fs::read(new.join(save)).unwrap(), b"current");
+            prefix.undo(&from);
+            remove_tree_safe(&stage).unwrap();
+            targets_ok(&game);
+            drop(src);
+
+            // Cancelled part-way through the copy.
+            if !rename {
+                let p = Progress::default();
+                p.cancel.store(true, Ordering::Relaxed);
+                assert!(copy_prefix(&old, &stage, &p, &mut [0; 1024]).is_err());
+                remove_tree_safe(&stage).unwrap();
+                assert!(move_game_impl(&game, &lib2, &p, false).is_err());
+                targets_ok(&game);
+            }
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_prefix_moves_as_a_link_and_a_shared_one_stays() {
+        use std::os::unix::fs::symlink;
+        for rename in [true, false] {
+            let root = temp_root("prefix-link");
+            let (lib1, lib2, lib3) = (root.join("lib1"), root.join("lib2"), root.join("lib3"));
+            for l in [&lib2, &lib3] {
+                fs::create_dir_all(l.join("steamapps")).unwrap();
+            }
+            let game = make_test_game(&lib1, 620, "Portal 2", "Portal 2", false);
+            let real = make_prefix(&root.join("disk2"), 620, "current");
+            fs::create_dir_all(lib1.join("steamapps/compatdata")).unwrap();
+            symlink("../../../disk2/steamapps/compatdata/620", lib1.join("steamapps/compatdata/620")).unwrap();
+            assert!(move_game_impl(&game, &lib2, &Progress::default(), rename).unwrap().prefix_moved);
+            assert!(fs::symlink_metadata(lib1.join("steamapps/compatdata/620")).is_err());
+            assert_eq!(lib2.join("steamapps/compatdata/620").canonicalize().unwrap(), real.canonicalize().unwrap());
+            assert!(real.join("version").exists());
+
+            // Both libraries' compatdata is one folder: nothing to move.
+            symlink(lib2.join("steamapps/compatdata"), lib3.join("steamapps/compatdata")).unwrap();
+            let game = crate::scan_library(&lib2).remove(0);
+            let rep = move_game_impl(&game, &lib3, &Progress::default(), rename).unwrap();
+            assert!(!rep.prefix_moved && rep.old_prefix.is_none());
+            assert!(lib3.join("steamapps/compatdata/620/version").exists());
+            let _ = fs::remove_dir_all(&root);
+        }
     }
 
     #[test]

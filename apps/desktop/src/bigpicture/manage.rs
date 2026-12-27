@@ -636,6 +636,10 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                 egui::StrokeKind::Inside,
             );
             let inner = panel.shrink(22.0 * s);
+            let (what, note) = match crate::builtin::library::shares_folder(&f.app.local.games, &g) {
+                Some(other) => (t!("{other} uses this folder too, so its files stay.", other = other), ""),
+                None => (t!("This deletes {size} from:", size = ui::bytes(g.size_on_disk)), t!("Saves kept inside the game folder are deleted too. Steam Cloud saves aren't affected.")),
+            };
             ui.painter().text(
                 inner.left_top(),
                 Align2::LEFT_TOP,
@@ -647,7 +651,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                 ui.painter(),
                 inner.left_top() + vec2(0.0, 34.0 * s),
                 Align2::LEFT_TOP,
-                &t!("This deletes {size} from:", size = ui::bytes(g.size_on_disk)),
+                &what,
                 w::font(18.0 * s),
                 f.t.text_dim,
                 inner.width(),
@@ -656,7 +660,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                 ui.painter(),
                 inner.left_top() + vec2(0.0, 60.0 * s),
                 Align2::LEFT_TOP,
-                t!("Saves kept inside the game folder are deleted too. Steam Cloud saves aren't affected."),
+                note,
                 w::font(17.0 * s),
                 f.t.text_faint,
                 inner.width(),
