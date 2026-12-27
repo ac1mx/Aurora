@@ -2966,20 +2966,17 @@ pub mod chat {
                 rest = after;
                 continue;
             }
-            let kw = ["all", "here"].into_iter().find(|k| {
-                after.len() >= k.len()
-                    && after[..k.len()].eq_ignore_ascii_case(k)
-                    && after[k.len()..].chars().next().is_none_or(|c| !c.is_alphanumeric() && c != '_')
-            });
+            // `get` rather than slicing: the length of the name looked for can
+            // fall inside one of the text's characters ("@Иван").
+            let tail_of = |name: &str| after.get(..name.len()).filter(|head| head.eq_ignore_ascii_case(name)).map(|_| &after[name.len()..]);
+            let kw = ["all", "here"].into_iter().find(|k| tail_of(k).is_some_and(|tail| tail.chars().next().is_none_or(|c| !c.is_alphanumeric() && c != '_')));
             if let Some(k) = kw {
                 out.push_str(&format!("[mention={k}]@{k}[/mention]"));
                 rest = &after[k.len()..];
                 continue;
             }
             let matched = sorted.iter().find(|(_, name)| {
-                after.len() >= name.len()
-                    && after[..name.len()].eq_ignore_ascii_case(name)
-                    && after[name.len()..].chars().next().is_none_or(|c| c.is_whitespace() || ",.!?;:)]}".contains(c))
+                tail_of(name).is_some_and(|tail| tail.chars().next().is_none_or(|c| c.is_whitespace() || ",.!?;:)]}".contains(c)))
             });
             if let Some((acct, name)) = matched {
                 let exact = &after[..name.len()];
@@ -3051,6 +3048,20 @@ pub mod chat {
 
             let encoded = encode_mentions("hi @Ferris and @all! email@test.com", &[(42, "Ferris")]);
             assert_eq!(encoded, "hi [mention=42]@Ferris[/mention] and [mention=all]@all[/mention]! email@test.com");
+        }
+
+        #[test]
+        fn mentions_next_to_non_ascii_text() {
+            let members = [(7, "Иван"), (8, "José"), (9, "Ana")];
+            assert_eq!(encode_mentions("@Иван привет", &members), "[mention=7]@Иван[/mention] привет");
+            assert_eq!(encode_mentions("hi @José!", &members), "hi [mention=8]@José[/mention]!");
+            // ASCII letters still match in any case; the rest must be exact.
+            assert_eq!(encode_mentions("hi @josé", &members), "hi [mention=8]@josé[/mention]");
+            assert_eq!(encode_mentions("@ALL @Анна", &members), "[mention=all]@all[/mention] @Анна");
+            for unknown in ["@😀 hi", "@é", "@日本語 です", "@", "@ał", "@herę"] {
+                assert_eq!(encode_mentions(unknown, &members), unknown);
+                assert_eq!(encode_mentions(unknown, &[]), unknown);
+            }
         }
 
         #[test]

@@ -708,7 +708,7 @@ fn percent_decode(s: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(b) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+            if let Some(b) = s.get(i + 1..i + 3).and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
                 out.push(b);
                 i += 3;
                 continue;
@@ -1023,6 +1023,12 @@ fn picture(ui: &mut Ui, url: &str, side: f32, fallback: &str, size: f32, color: 
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_stray_percent_sign_before_non_ascii_text_is_kept() {
+        assert_eq!(super::percent_decode("50%é&%D0%98"), "50%é&И");
+        assert_eq!(super::percent_decode("%é%2"), "%é%2");
+    }
 
     #[test]
     fn entity_search_preserves_utf8_at_byte_twelve() {
