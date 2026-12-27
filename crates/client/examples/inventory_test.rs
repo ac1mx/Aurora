@@ -100,7 +100,7 @@ fn main() {
                 }
             }
             Event::CloudReport { report, .. } => println!("cloud {}: files {} bytes {} quota {} downloaded {} up_to_date {} conflicts {} errors {:?}", report.app_id, report.cloud_files, report.cloud_bytes, report.quota_bytes, report.downloaded, report.up_to_date, report.conflicts.len(), report.errors),
-            Event::SteamCollections(r) => println!("steam collections: {:?}", r.map(|l| l.iter().map(|c| (c.id.clone(), c.games.len(), c.dynamic)).collect::<Vec<_>>())),
+            Event::SteamCollections { result: r, .. } => println!("steam collections: {:?}", r.map(|l| l.iter().map(|c| (c.id.clone(), c.games.len(), c.dynamic)).collect::<Vec<_>>())),
             Event::FeeRules(r) => println!("fee rules: {r:?}"),
             Event::MyListings(r) => {
                 match r {

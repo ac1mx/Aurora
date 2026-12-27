@@ -136,6 +136,18 @@ struct Collection {
     steam_id: Option<String>,
 }
 
+/// One account's favorites, hidden games and collections, kept while another
+/// account is signed in.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct AccountLists {
+    favorites: BTreeSet<AppId>,
+    hidden: BTreeSet<AppId>,
+    collections: Vec<Collection>,
+    /// See `Saved::collections_base`.
+    base: Option<client::collections::Collections>,
+}
+
 /// A launch held back because saves changed both here and in Steam Cloud.
 struct CloudHold {
     app: AppId,
@@ -164,6 +176,9 @@ struct CustomGame {
 struct Saved {
     tile: f32,
     games: HashMap<AppId, GameSettings>,
+    /// The account `favorites`, `hidden` and `collections` belong to (`None`:
+    /// the first one that signs in).
+    lists_owner: Option<u64>,
     favorites: BTreeSet<AppId>,
     hidden: BTreeSet<AppId>,
     custom: Vec<CustomGame>,
@@ -180,6 +195,8 @@ struct Saved {
     /// Collections as Steam last had them, for the account they belong to:
     /// the base of the three-way merge at sign-in.
     collections_base: Option<(u64, client::collections::Collections)>,
+    /// The other accounts' favorites, hidden games and collections.
+    other_lists: BTreeMap<u64, AccountLists>,
     /// Linux: start every game through the official Steam client.
     through_steam: bool,
     /// Kept across restarts so a shortcut still appears if the app was
@@ -338,6 +355,9 @@ pub struct Library {
     dragging_game: Option<(AppId, String)>,
     /// See `Saved::collections_base`.
     collections_base: Option<(u64, client::collections::Collections)>,
+    /// See `Saved::lists_owner` and `Saved::other_lists`.
+    lists_owner: Option<u64>,
+    other_lists: BTreeMap<u64, AccountLists>,
     /// Signed-in account (collections belong to it).
     account: Option<u64>,
     /// Steam's collections were read this session, so changes can go up.
@@ -499,6 +519,11 @@ impl Extension for Library {
                 self.pending_preferred_copy = None;
                 self.account = Some(*steam_id);
                 self.collections_loaded = false;
+                // The demo's made-up account mustn't take over lists that
+                // wait for the player's own.
+                if ctx.state.account != "demo" || self.lists_owner.is_some() {
+                    self.use_lists_of(*steam_id);
+                }
                 self.send_cloud_settings(ctx);
                 ctx.send(Command::LoadSteamCollections);
                 // Account-wide play history, for "Recent games".
@@ -508,6 +533,9 @@ impl Extension for Library {
                 self.family_loading = false;
                 self.preferred_copy = None;
                 self.pending_preferred_copy = None;
+                self.account = None;
+                self.collections_loaded = false;
+                self.collections_saving = false;
             }
             client::Event::Family { steam_id, .. } if ctx.state.steam_id == *steam_id => {
                 self.family_loading = false;
@@ -543,8 +571,8 @@ impl Extension for Library {
                 let args = self.launch_args_for(*app_id);
                 self.launch_or_notice(ctx, *app_id, g.install_dir, args);
             }
-            client::Event::SteamCollections(Ok(list)) => self.merge_steam_collections(list),
-            client::Event::SteamCollectionsSaved { save, delete, result } => {
+            client::Event::SteamCollections { steam_id, result: Ok(list) } if self.account == Some(*steam_id) => self.merge_steam_collections(list),
+            client::Event::SteamCollectionsSaved { steam_id, save, delete, result } if self.account == Some(*steam_id) => {
                 self.collections_saving = false;
                 match result {
                     Ok(()) => {
@@ -738,6 +766,7 @@ impl Extension for Library {
         serde_json::to_string(&Saved {
             tile: self.tile,
             games: self.games.clone(),
+            lists_owner: self.lists_owner,
             favorites: self.favorites.clone(),
             hidden: self.hidden.clone(),
             custom: self.custom.clone(),
@@ -747,6 +776,7 @@ impl Extension for Library {
             recent_order: self.recent_order,
             sidebar_grouping: self.sidebar_grouping,
             collections_base: self.collections_base.clone(),
+            other_lists: self.other_lists.clone(),
             through_steam: self.through_steam,
             pending_shortcuts: self.shortcut_after_install.clone(),
         })
@@ -774,7 +804,11 @@ impl Extension for Library {
         self.collapsed_groups = saved.collapsed_groups;
         self.recent_order = saved.recent_order;
         self.sidebar_grouping = saved.sidebar_grouping.or_else(|| saved.recent_order.then_some(themes::LibraryGrouping::LastPlayed));
+        // Saved before lists had an owner: the account they were last in step
+        // with, if any.
+        self.lists_owner = saved.lists_owner.or_else(|| saved.collections_base.as_ref().map(|(who, _)| *who));
         self.collections_base = saved.collections_base;
+        self.other_lists = saved.other_lists;
         self.through_steam = saved.through_steam;
         client::launch_through_steam(self.through_steam);
         self.sync_controller_overrides();
@@ -832,6 +866,31 @@ impl Library {
         };
         let root = Some(ctx.local.steam_root.clone()).filter(|p| !p.as_os_str().is_empty());
         ctx.send(Command::CloudSettings { steam_root: root, disabled });
+    }
+
+    /// Show `account`'s favorites, hidden games and collections, putting away
+    /// those of the account that was here before.
+    fn use_lists_of(&mut self, account: u64) {
+        let Some(owner) = self.lists_owner.replace(account).filter(|o| *o != account) else { return };
+        let next = self.other_lists.remove(&account).unwrap_or_default();
+        let old = AccountLists {
+            favorites: std::mem::replace(&mut self.favorites, next.favorites),
+            hidden: std::mem::replace(&mut self.hidden, next.hidden),
+            collections: std::mem::replace(&mut self.collections, next.collections),
+            base: std::mem::replace(&mut self.collections_base, next.base.map(|b| (account, b))).filter(|(who, _)| *who == owner).map(|(_, b)| b),
+        };
+        self.other_lists.insert(owner, old);
+        self.collections_saving = false;
+        self.collections_retry = None;
+        // These point into the other account's collections.
+        self.naming = None;
+        self.dragging_game = None;
+        if matches!(self.filter, Filter::Collection(_)) {
+            self.filter = Filter::All;
+        }
+        if self.collections_view.is_some() {
+            self.collections_view = Some(CollectionsView::Overview);
+        }
     }
 
     /// Favorites, Hidden and the collections as Steam ids → contents. Gives
@@ -908,6 +967,7 @@ impl Library {
     /// Send what changed here since Steam's copy (after the sign-in merge,
     /// while online, one save at a time).
     fn sync_collections(&mut self, ctx: &mut Ctx) {
+        let Some(steam_id) = self.account else { return };
         if !self.collections_loaded || self.collections_saving || !ctx.state.online() {
             return;
         }
@@ -921,7 +981,7 @@ impl Library {
             return;
         }
         self.collections_saving = true;
-        ctx.send(Command::SaveSteamCollections { save, delete });
+        ctx.send(Command::SaveSteamCollections { steam_id, save, delete });
     }
 
     /// Name a new collection, or rename one.
@@ -5880,6 +5940,91 @@ mod themed_library_tests {
             }
             assert_eq!(loads, 1, "account {steam_id}");
         }
+    }
+
+    /// Sign `steam_id` in and return what
+    /// its library then uploads.
+    fn sign_in(library: &mut Library, steam_id: u64, online: bool, remote: Option<Vec<model::SteamCollection>>) -> Vec<(u64, Vec<(String, client::collections::Entry)>, Vec<String>)> {
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let (local, theme) = (local::LocalState::default(), Theme::default());
+        let (mut registry, mut actions) = (extensions::Registry::default(), Vec::new());
+        let mut state = client::State::default();
+        let mut events = vec![client::Event::LoggedIn { steam_id, account: steam_id.to_string() }];
+        events.extend(remote.map(|list| client::Event::SteamCollections { steam_id, result: Ok(list) }));
+        state.apply(&client::Event::Link(if online { client::Link::Online } else { client::Link::Offline }));
+        for event in &events {
+            state.apply(event);
+            library.on_event(event, &mut Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions));
+        }
+        library.sync_collections(&mut Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions));
+        let mut sent = Vec::new();
+        while let Ok(command) = commands.try_recv() {
+            if let Command::SaveSteamCollections { steam_id, save, delete } = command {
+                sent.push((steam_id, save, delete));
+            }
+        }
+        sent
+    }
+
+    fn steam_list(id: &str, name: &str, games: &[AppId]) -> model::SteamCollection {
+        model::SteamCollection { id: id.into(), name: name.into(), games: games.to_vec(), dynamic: false }
+    }
+
+    #[test]
+    fn lists_stay_with_their_account() {
+        // As rc15 saved it: last in step with account 20.
+        let old = r#"{"favorites":[1,2],"hidden":[666],"collections":[{"name":"Alice private","games":[10,11],"steam_id":"uc-a"}],
+            "collections_base":[20,{"favorite":{"name":"","games":[1]},"hidden":{"name":"","games":[666]},"uc-a":{"name":"Alice private","games":[10,11]}}]}"#;
+        let mut lib = Library::default();
+        lib.load(old);
+
+        // Another account signs in first: nothing of 20's is shown or sent.
+        let sent = sign_in(&mut lib, 30, true, Some(vec![steam_list("favorite", "", &[5])]));
+        assert!(sent.iter().all(|(_, save, delete)| delete.is_empty() && save.iter().all(|(_, e)| e.games.is_empty())), "{sent:?}");
+        assert_eq!(lib.favorites, BTreeSet::from([5]));
+        assert!(lib.hidden.is_empty() && lib.collections.is_empty());
+        lib.hidden.insert(7);
+
+        // Signing back in offline, after a restart, shows 20's own lists.
+        let mut again = Library::default();
+        again.load(&lib.save().unwrap());
+        assert_eq!((&again.favorites, &again.hidden), (&BTreeSet::from([5]), &BTreeSet::from([7])));
+        assert!(sign_in(&mut again, 20, false, None).is_empty());
+        assert_eq!((&again.favorites, &again.hidden), (&BTreeSet::from([1, 2]), &BTreeSet::from([666])));
+        assert_eq!(again.collections[0].name, "Alice private");
+
+        // Online again, only its own change since the last sync goes up.
+        let steam = vec![steam_list("favorite", "", &[1]), steam_list("hidden", "", &[666]), steam_list("uc-a", "Alice private", &[10, 11])];
+        let sent = sign_in(&mut again, 20, true, Some(steam));
+        assert_eq!(sent, vec![(20, vec![("favorite".into(), client::collections::Entry { name: String::new(), games: [1, 2].into() })], vec![])]);
+        // And 30 still has its own.
+        sign_in(&mut again, 30, false, None);
+        assert_eq!((&again.favorites, &again.hidden), (&BTreeSet::from([5]), &BTreeSet::from([7])));
+    }
+
+    #[test]
+    fn local_lists_join_the_first_account_only() {
+        let mut lib = Library::default();
+        lib.load(r#"{"favorites":[1]}"#);
+        let sent = sign_in(&mut lib, 20, true, Some(vec![steam_list("favorite", "", &[5])]));
+        assert_eq!(lib.favorites, BTreeSet::from([1, 5]));
+        assert_eq!(sent[0].1.iter().find(|(id, _)| id == "favorite").unwrap().1.games, BTreeSet::from([1, 5]));
+        sign_in(&mut lib, 30, true, Some(vec![]));
+        assert!(lib.favorites.is_empty());
+    }
+
+    #[test]
+    fn a_late_answer_for_another_account_is_ignored() {
+        let mut lib = Library::default();
+        sign_in(&mut lib, 30, true, None);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let (state, local, theme) = (client::State::default(), local::LocalState::default(), Theme::default());
+        let (mut registry, mut actions) = (extensions::Registry::default(), Vec::new());
+        let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+        lib.on_event(&client::Event::SteamCollections { steam_id: 20, result: Ok(vec![steam_list("favorite", "", &[1])]) }, &mut ctx);
+        assert!(lib.favorites.is_empty() && !lib.collections_loaded);
     }
 
     #[test]

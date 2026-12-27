@@ -1337,7 +1337,7 @@ async fn online(
                     sink(Event::Locations { country, state, result });
                 }),
                 Some(Command::LoadSteamCollections) => {
-                    let (conn, sink) = (conn.clone(), sink.clone());
+                    let (conn, sink, steam_id) = (conn.clone(), sink.clone(), st.me);
                     tokio::spawn(async move {
                         let req = proto::webui::CCloudConfigStoreDownloadRequest { versions: vec![proto::webui::CCloudConfigStoreNamespaceVersion { enamespace: Some(1), version: Some(0) }] };
                         let result = conn
@@ -1345,17 +1345,19 @@ async fn online(
                             .await
                             .map_err(|e| e.to_string())
                             .map(|r| crate::social::collections(r.data.iter().flat_map(|d| d.entries.iter()).map(|e| (e.key(), e.is_deleted(), e.value()))));
-                        sink(Event::SteamCollections(result));
+                        sink(Event::SteamCollections { steam_id, result });
                     });
                 }
-                Some(Command::SaveSteamCollections { save, delete }) => {
+                // Another account's, sent just before the switch: not this one's to keep.
+                Some(Command::SaveSteamCollections { steam_id, .. }) if steam_id != st.me => {}
+                Some(Command::SaveSteamCollections { steam_id, save, delete }) => {
                     let (conn, sink) = (conn.clone(), sink.clone());
                     tokio::spawn(async move {
                         let result = crate::collections::save(&conn, &save, &delete).await;
                         if let Err(e) = &result {
                             tracing::warn!("saving collections to Steam failed: {e}");
                         }
-                        sink(Event::SteamCollectionsSaved { save, delete, result });
+                        sink(Event::SteamCollectionsSaved { steam_id, save, delete, result });
                     });
                 }
                 Some(Command::LoadComments { steam_id, start }) => st.with_web(sink, move |web, sink| async move {

@@ -242,8 +242,9 @@ pub enum Command {
     /// Your library collections from Steam (Favorites, Hidden, your own).
     LoadSteamCollections,
     /// Write library collections to Steam: `save` are created or replaced
-    /// (by Steam id), `delete` removed.
-    SaveSteamCollections { save: Vec<(String, collections::Entry)>, delete: Vec<String> },
+    /// (by Steam id), `delete` removed. `steam_id` is the account they belong
+    /// to: nothing is sent if another one is signed in by then.
+    SaveSteamCollections { steam_id: SteamId, save: Vec<(String, collections::Entry)>, delete: Vec<String> },
     /// Comments on a profile (newest first), from `start`.
     LoadComments { steam_id: SteamId, start: u32 },
     /// A profile's showcases (favorite game, group, artwork…). `language` is Steam's name.
@@ -480,7 +481,7 @@ impl std::fmt::Debug for Command {
             Command::SetProfileTheme(t) => f.debug_tuple("SetProfileTheme").field(t).finish(),
             Command::LoadLocations { country, state } => f.debug_struct("LoadLocations").field("country", country).field("state", state).finish(),
             Command::LoadSteamCollections => f.write_str("LoadSteamCollections"),
-            Command::SaveSteamCollections { save, delete } => f.debug_struct("SaveSteamCollections").field("save", save).field("delete", delete).finish(),
+            Command::SaveSteamCollections { steam_id, save, delete } => f.debug_struct("SaveSteamCollections").field("steam_id", steam_id).field("save", save).field("delete", delete).finish(),
             Command::LoadComments { steam_id, start } => f.debug_struct("LoadComments").field("steam_id", steam_id).field("start", start).finish(),
             Command::LoadShowcases { steam_id, language } => f.debug_struct("LoadShowcases").field("steam_id", steam_id).field("language", language).finish(),
             Command::LoadProfilePage { steam_id, language } => f.debug_struct("LoadProfilePage").field("steam_id", steam_id).field("language", language).finish(),
@@ -688,10 +689,11 @@ pub enum Event {
     ProfileSaved { what: model::ProfileSave, result: Result<(), String> },
     /// (code, name) for [`Command::LoadLocations`].
     Locations { country: Option<String>, state: Option<String>, result: Result<Vec<(String, String)>, String> },
-    SteamCollections(Result<Vec<model::SteamCollection>, String>),
+    /// The library collections of `steam_id`.
+    SteamCollections { steam_id: SteamId, result: Result<Vec<model::SteamCollection>, String> },
     /// A `SaveSteamCollections` finished (the same lists, so the library
     /// knows what Steam now has).
-    SteamCollectionsSaved { save: Vec<(String, collections::Entry)>, delete: Vec<String>, result: Result<(), String> },
+    SteamCollectionsSaved { steam_id: SteamId, save: Vec<(String, collections::Entry)>, delete: Vec<String>, result: Result<(), String> },
     /// Comments on a profile, or why they can't be shown (private, turned off).
     Comments { steam_id: SteamId, result: Result<model::Comments, String> },
     Showcases { steam_id: SteamId, result: Result<Vec<model::Showcase>, String> },
