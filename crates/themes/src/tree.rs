@@ -1004,6 +1004,20 @@ fn row_order(justify: Justify, children: &[Node]) -> Vec<&Node> {
     }
 }
 
+/// Nodes that take all the room they are given.
+#[derive(Clone, Copy, Default)]
+struct Fills {
+    page: bool,
+    scroll: bool,
+}
+
+impl std::ops::BitOrAssign for Fills {
+    fn bitor_assign(&mut self, other: Self) {
+        self.page |= other.page;
+        self.scroll |= other.scroll;
+    }
+}
+
 /// What the user can't do without in a custom shell.
 #[derive(Default)]
 struct Essentials {
@@ -1025,25 +1039,25 @@ impl Essentials {
     /// drawer) don't count as a way to Settings.
     ///
     /// Nodes follow each other along `axis`; without one they wrap. Returns
-    /// whether `page_content` is among them: it takes all the room it is given.
-    fn find<'a>(&mut self, nodes: impl IntoIterator<Item = &'a Node>, axis: Option<Direction>, mut room: (f32, f32)) -> bool {
-        let mut has_page = false;
+    /// what among them takes all the room it is given.
+    fn find<'a>(&mut self, nodes: impl IntoIterator<Item = &'a Node>, axis: Option<Direction>, mut room: (f32, f32)) -> Fills {
+        let mut fills = Fills::default();
         for node in nodes {
             match node {
                 Node::Panel { side, size, children, .. } => {
                     let sized = |avail: f32| size.map_or(avail, |s| s.min(avail));
                     match side {
                         PanelSide::Top | PanelSide::Bottom => {
-                            has_page |= self.find(children, Some(Direction::Vertical), (room.0, sized(room.1)));
+                            fills |= self.find(children, Some(Direction::Vertical), (room.0, sized(room.1)));
                             room.1 -= size.unwrap_or(0.0).min(room.1);
                         }
                         PanelSide::Left | PanelSide::Right => {
-                            has_page |= self.find(children, Some(Direction::Vertical), (sized(room.0), room.1));
+                            fills |= self.find(children, Some(Direction::Vertical), (sized(room.0), room.1));
                             room.0 -= size.unwrap_or(0.0).min(room.0);
                         }
                         // Takes everything: panels after it get nothing.
                         PanelSide::Center => {
-                            has_page |= self.find(children, Some(Direction::Vertical), room);
+                            fills |= self.find(children, Some(Direction::Vertical), room);
                             room = (0.0, 0.0);
                         }
                     }
@@ -1053,19 +1067,21 @@ impl Essentials {
                     if !wrap && !matches!(style.height, Some(SizeVal::Px(_))) {
                         inner.1 = inner.1.min(AUTO_ROW_HEIGHT.max(style.min_height.unwrap_or(0.0)));
                     }
-                    let page = if *wrap {
+                    let inside = if *wrap {
                         self.find(children, None, inner)
                     } else {
                         self.find(row_order(*justify, children), Some(Direction::Horizontal), inner)
                     };
-                    has_page |= page;
-                    use_container_room(&mut room, axis, style, page.then_some(inner));
+                    fills |= inside;
+                    use_container_room(&mut room, axis, style, inner, inside);
                 }
                 Node::Col { style, children, .. } | Node::Box { style, children } => {
                     let inner = limit_room(room, style);
-                    let page = self.find(children, Some(Direction::Vertical), inner);
-                    has_page |= page;
-                    use_container_room(&mut room, axis, style, page.then_some(inner));
+                    // A box goes on in the direction of what it's in.
+                    let along = if matches!(node, Node::Box { .. }) { axis } else { Some(Direction::Vertical) };
+                    let inside = self.find(children, along, inner);
+                    fills |= inside;
+                    use_container_room(&mut room, axis, style, inner, inside);
                 }
                 Node::Scroll { direction, style, children } => {
                     let mut inner = limit_room(room, style);
@@ -1077,9 +1093,14 @@ impl Essentials {
                     if *along >= MIN_PAGE_SIZE {
                         *along = f32::INFINITY;
                     }
-                    if self.find(children, Some(*direction), inner) {
-                        has_page = true;
+                    fills.scroll = true;
+                    if self.find(children, Some(*direction), inner).page {
+                        fills.page = true;
                         room = (0.0, 0.0);
+                    } else {
+                        // It's as large as it can be, whatever its style (that
+                        // is for what it holds). Unless it can be scrolled past.
+                        use_finite_room(&mut room, axis);
                     }
                 }
                 Node::Spacer { size, flex: false, .. } => {
@@ -1092,7 +1113,7 @@ impl Essentials {
                     let visible = room.0 >= MIN_PAGE_SIZE && room.1 >= MIN_PAGE_SIZE;
                     self.page |= visible;
                     self.page_hidden |= !visible;
-                    has_page = true;
+                    fills.page = true;
                     room = (0.0, 0.0);
                 }
                 Node::Button { action, style, .. } if opens_settings(action) => self.found_settings(limit_room(room, style)),
@@ -1105,19 +1126,33 @@ impl Essentials {
                 _ => {}
             }
         }
-        has_page
+        fills
     }
 }
 
-/// Take the room of a container: all it was given (`filled`) if it holds
-/// `page_content`, else its explicit size.
-fn use_container_room(room: &mut (f32, f32), axis: Option<Direction>, style: &NodeStyle, filled: Option<(f32, f32)>) {
-    match (axis, filled) {
-        (Some(Direction::Horizontal), Some(filled)) => use_room(room, Direction::Horizontal, filled.0),
-        (Some(Direction::Vertical), Some(filled)) => use_room(room, Direction::Vertical, filled.1),
-        (Some(axis), None) => use_room(room, axis, fixed_extent(style, axis)),
-        (None, Some(_)) => *room = (0.0, 0.0),
-        (None, None) => {}
+/// Take the room of a container: all it was given (`inner`) if what it holds
+/// fills it, else its explicit size.
+fn use_container_room(room: &mut (f32, f32), axis: Option<Direction>, style: &NodeStyle, inner: (f32, f32), fills: Fills) {
+    let Some(axis) = axis else {
+        if fills.page {
+            *room = (0.0, 0.0);
+        }
+        return;
+    };
+    let given = match axis {
+        Direction::Horizontal => inner.0,
+        Direction::Vertical => inner.1,
+    };
+    let filled = fills.page || (fills.scroll && given.is_finite());
+    use_room(room, axis, if filled { given } else { fixed_extent(style, axis) });
+}
+
+/// Take all the room along `axis`, unless there is no end to it.
+fn use_finite_room(room: &mut (f32, f32), axis: Option<Direction>) {
+    match axis {
+        Some(Direction::Horizontal) if room.0.is_finite() => room.0 = 0.0,
+        Some(Direction::Vertical) if room.1.is_finite() => room.1 = 0.0,
+        _ => {}
     }
 }
 
@@ -1334,9 +1369,47 @@ items = [{ label = "1", items = [{ label = "2", items = [{ label = "3", items = 
             assert!(ok || e.contains("no room"), "{children}: {e}");
         }
 
+        // A side or top panel next to the page.
+        let beside = |side: &str, size: u32, children: &str| {
+            let src = format!("[[shell]]\ntype = 'panel'\nside = '{side}'\nsize = {size}\nchildren = [{children}]\n[[shell]]\ntype = 'page_content'\n");
+            LayoutTree::parse(&src).err().unwrap_or_default()
+        };
         // Can be scrolled to.
-        let menu = node("scroll", plain, &format!("{}, {account}", gap(3000)));
-        let src = format!("[[shell]]\ntype = 'panel'\nside = 'left'\nsize = 200\nchildren = [{menu}]\n[[shell]]\ntype = 'page_content'\n");
-        assert_eq!(LayoutTree::parse(&src).err().unwrap_or_default(), "");
+        assert_eq!(beside("left", 200, &node("scroll", plain, &format!("{}, {account}", gap(3000)))), "");
+
+        // A scroll takes all the room as well, whichever way it scrolls.
+        let tabs = "{ type = 'nav_tabs' }";
+        let scroll = node("scroll", plain, tabs);
+        let sideways = node("scroll", "direction = 'horizontal'", tabs);
+        for (ok, children) in [
+            (false, format!("{scroll}, {account}")),
+            (false, format!("{sideways}, {account}")),
+            (false, format!("{}, {account}", node("scroll", "style = { height = 200 }", tabs))),
+            (false, format!("{}, {account}", node("box", plain, &scroll))),
+            (false, node("row", plain, &format!("{scroll}, {account}"))),
+            (true, format!("{account}, {scroll}")),
+            (true, format!("{}, {account}", node("box", "style = { height = 200 }", &scroll))),
+            // The outer one scrolls to it.
+            (true, node("scroll", plain, &format!("{scroll}, {account}"))),
+            (true, node("scroll", plain, &format!("{}, {account}", node("box", plain, &scroll)))),
+            (true, node("row", "wrap = true", &format!("{scroll}, {account}"))),
+        ] {
+            let e = beside("left", 240, &children);
+            assert_eq!(e.is_empty(), ok, "{children}: {e}");
+            assert!(ok || e.contains("no room"), "{children}: {e}");
+        }
+
+        // What's in a box in a row is side by side, in a col it isn't.
+        for (ok, kind, before) in [
+            (true, "box", node("box", "style = { width = 48, height = 48 }", "")),
+            (true, "box", gap(60)),
+            (false, "box", gap(3000)),
+            (false, "col", gap(60)),
+        ] {
+            let children = node("row", plain, &node(kind, plain, &format!("{before}, {account}")));
+            let e = beside("top", 48, &children);
+            assert_eq!(e.is_empty(), ok, "{children}: {e}");
+        }
+        assert_eq!(beside("top", 48, &node("row", "wrap = true", &node("box", plain, &format!("{}, {account}", gap(3000))))), "");
     }
 }
