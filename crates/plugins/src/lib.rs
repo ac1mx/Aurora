@@ -13,7 +13,12 @@
 //! Rust. They are sandboxed:
 //! - no file, network or process access at all, only the API below;
 //! - every API call is checked against the permissions the user approved;
-//! - CPU (operation count), recursion, string, array and map sizes are capped.
+//! - running time, operation count, recursion, string, array and map sizes are
+//!   capped. `page()` has 100 ms, it runs for every frame that is drawn;
+//!   `on_click()` has 500 ms, as have all the `on_event()` calls of one update
+//!   together; loading has 1 s. A plugin that takes too long to load, or 5 times
+//!   within a minute, is suspended until the user turns it on again;
+//! - `sleep` is not available.
 //!
 //! ## Script API
 //! | Function | Permission |
@@ -40,11 +45,18 @@
 //! `"separator"`, `#{type: "row", items: [...]}`, `#{type: "progress", value: 0.5}`,
 //! `#{type: "game", app_id: 440}` (a game card).
 
+mod host_state;
+pub mod sandbox;
+
+pub use host_state::HostState;
+use sandbox::{Strikes, TimeLimit};
+
 use rhai::{AST, Array, Dynamic, Engine, EvalAltResult, ImmutableString, Map, Scope};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Permission {
@@ -256,12 +268,24 @@ pub struct Plugin {
     ast: Option<AST>,
     scope: Scope<'static>,
     host: Arc<Mutex<Host>>,
+    limit: TimeLimit,
+    overruns: Strikes,
     running: bool,
+    /// Stopped for running over its time again and again (or at start).
+    suspended: bool,
     /// Last error (compile or runtime), shown in the plugin manager.
     pub error: Option<String>,
 }
 
 const MAX_OPERATIONS: u64 = 2_000_000;
+/// Scripts run on the UI thread, `page()` for every frame that is drawn.
+const PAGE_BUDGET: Duration = Duration::from_millis(100);
+/// `on_click()`, or all the `on_event()` calls for one update from Steam.
+const EVENT_BUDGET: Duration = Duration::from_millis(500);
+/// The top level of the script and `on_load()`, each.
+const LOAD_BUDGET: Duration = Duration::from_secs(1);
+/// Overruns within a minute that suspend a plugin: a busy PC can cause a few.
+const MAX_OVERRUNS: usize = 5;
 const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
 const MAX_SCRIPT_BYTES: u64 = 512 * 1024;
 
@@ -336,18 +360,39 @@ impl Plugin {
             main: raw.main,
         };
         let host = Arc::new(Mutex::new(Host::default()));
-        let engine = sandboxed_engine(host.clone());
-        Ok(Plugin { manifest, dir: canon_dir, engine, ast: None, scope: Scope::new(), host, running: false, error: None })
+        let mut engine = sandboxed_engine(host.clone());
+        let limit = TimeLimit::install(&mut engine);
+        Ok(Plugin {
+            manifest,
+            dir: canon_dir,
+            engine,
+            ast: None,
+            scope: Scope::new(),
+            host,
+            limit,
+            overruns: Strikes::default(),
+            running: false,
+            suspended: false,
+            error: None,
+        })
     }
 
     pub fn is_running(&self) -> bool {
         self.running
     }
 
+    /// Whether the plugin was stopped for running over its time. It stays
+    /// stopped until the next [`start`](Self::start).
+    pub fn is_suspended(&self) -> bool {
+        self.suspended
+    }
+
     /// Compile and run the script with the given approved permissions.
     /// `storage` is the plugin's saved data.
     pub fn start(&mut self, approved: &BTreeSet<Permission>, storage: BTreeMap<String, String>) {
         self.stop();
+        self.suspended = false;
+        self.overruns.clear();
         if let Some(unapproved) = self.manifest.permissions.iter().find(|p| !approved.contains(p)) {
             self.error = Some(format!("permission '{}' has not been approved", unapproved.key()));
             return;
@@ -376,15 +421,18 @@ impl Plugin {
         match self.engine.compile(&src) {
             Ok(ast) => {
                 self.scope = Scope::new();
+                self.limit.start(LOAD_BUDGET);
                 if let Err(e) = self.engine.run_ast_with_scope(&mut self.scope, &ast) {
-                    self.error = Some(e.to_string());
+                    self.suspended = sandbox::is_overrun(&e);
+                    self.error = Some(if self.suspended { overrun_message("main script", LOAD_BUDGET) } else { e.to_string() });
                     self.host.lock().unwrap().granted.clear();
                     return;
                 }
                 self.ast = Some(ast);
                 self.running = true;
                 self.error = None;
-                self.call("on_load", ());
+                self.limit.start(LOAD_BUDGET);
+                self.call("on_load", LOAD_BUDGET, ());
             }
             Err(e) => {
                 self.host.lock().unwrap().granted.clear();
@@ -406,7 +454,8 @@ impl Plugin {
         self.ast.as_ref().is_some_and(|a| a.iter_functions().any(|f| f.name == name))
     }
 
-    fn call(&mut self, name: &str, args: impl rhai::FuncArgs) -> Option<Dynamic> {
+    /// Run a hook. The caller has started its time (`budget`, for the message).
+    fn call(&mut self, name: &str, budget: Duration, args: impl rhai::FuncArgs) -> Option<Dynamic> {
         if !self.running || !self.has_fn(name) {
             return None;
         }
@@ -415,9 +464,15 @@ impl Plugin {
         match self.engine.call_fn::<Dynamic>(&mut self.scope, ast, name, args) {
             Ok(v) => Some(v),
             Err(e) => {
-                let msg = format!("{name}(): {e}");
+                let overrun = sandbox::is_overrun(&e);
+                let msg = if overrun { overrun_message(name, budget) } else { format!("{name}(): {e}") };
                 self.host.lock().unwrap().log(format!("error: {msg}"));
                 self.error = Some(msg);
+                // One that hangs while loading would do it at every launch.
+                if overrun && (name == "on_load" || self.overruns.add(MAX_OVERRUNS)) {
+                    self.stop();
+                    self.suspended = true;
+                }
                 None
             }
         }
@@ -427,7 +482,20 @@ impl Plugin {
         self.host.lock().unwrap().snapshot = s;
     }
 
-    pub fn event(&mut self, e: &HostEvent) {
+    /// Deliver the events of one update. They share one time budget: a busy
+    /// friends list can bring hundreds at once.
+    pub fn events(&mut self, events: &[HostEvent]) {
+        self.limit.start(EVENT_BUDGET);
+        for e in events {
+            if self.limit.expired() {
+                self.host.lock().unwrap().log("error: some events were skipped: the ones before took too long".into());
+                break;
+            }
+            self.event(e);
+        }
+    }
+
+    fn event(&mut self, e: &HostEvent) {
         let granted = self.host.lock().unwrap().granted.clone();
         let friends = granted.contains(&Permission::FriendsRead);
         let (name, data): (&str, Map) = match e {
@@ -454,7 +522,7 @@ impl Plugin {
             ),
             _ => return,
         };
-        self.call("on_event", (ImmutableString::from(name), data));
+        self.call("on_event", EVENT_BUDGET, (ImmutableString::from(name), data));
     }
 
     pub fn has_page(&self) -> bool {
@@ -462,11 +530,13 @@ impl Plugin {
     }
 
     pub fn page(&mut self) -> Vec<Widget> {
-        self.call("page", ()).map(|d| widgets(d)).unwrap_or_default()
+        self.limit.start(PAGE_BUDGET);
+        self.call("page", PAGE_BUDGET, ()).map(|d| widgets(d)).unwrap_or_default()
     }
 
     pub fn click(&mut self, id: &str) {
-        self.call("on_click", (ImmutableString::from(id),));
+        self.limit.start(EVENT_BUDGET);
+        self.call("on_click", EVENT_BUDGET, (ImmutableString::from(id),));
     }
 
     /// Take the requests made since the last call.
@@ -488,6 +558,11 @@ impl Plugin {
             None
         }
     }
+}
+
+fn overrun_message(what: &str, budget: Duration) -> String {
+    let what = if what == "main script" { what.to_string() } else { format!("{what}()") };
+    format!("{what}: stopped because it ran for too long (limit {} ms)", budget.as_millis())
 }
 
 fn map<const N: usize>(pairs: [(&str, Dynamic); N]) -> Map {
@@ -531,7 +606,7 @@ fn widget(d: Dynamic, depth: usize, budget: &mut usize) -> Option<Widget> {
         "button" => Widget::Button { id: s("id"), text: s("text") },
         "stat" => Widget::Stat { label: s("label"), value: s("value") },
         "separator" => Widget::Separator,
-        "progress" => Widget::Progress(m.get("value").and_then(|v| v.as_float().ok()).unwrap_or(0.0).clamp(0.0, 1.0) as f32),
+        "progress" => Widget::Progress(m.get("value").and_then(|v| v.as_float().or_else(|_| v.as_int().map(|i| i as f64)).ok()).unwrap_or(0.0).clamp(0.0, 1.0) as f32),
         "game" => Widget::Game(m.get("app_id").and_then(|v| v.as_int().ok()).unwrap_or(0) as u32),
         "row" => Widget::Row(m.get("items").cloned().map(|v| widgets_bounded(v, depth + 1, budget)).unwrap_or_default()),
         _ => {
@@ -709,18 +784,54 @@ pub const EXAMPLES: &[(&str, &str, &str)] = &[
     ("backlog", include_str!("../examples/backlog/plugin.toml"), include_str!("../examples/backlog/main.rhai")),
 ];
 
-/// Copy the bundled examples into `dir` if they aren't there yet.
-pub fn install_examples(dir: &Path) {
+/// Copy the bundled examples into `dir`, each only once: an example the user
+/// deleted doesn't come back, and a folder already there is left alone.
+pub fn install_examples(dir: &Path, data_dir: &Path) {
+    let mut state = match HostState::read(data_dir) {
+        Some(state) => state,
+        // Versions before this record put every example back at each launch, so
+        // one that is missing from an existing folder has just been deleted.
+        None if dir.is_dir() => HostState { seeded_examples: EXAMPLES.iter().map(|e| e.0.to_string()).collect(), ..Default::default() },
+        None => HostState::default(),
+    };
     for (id, manifest, script) in EXAMPLES {
-        let d = dir.join(id);
-        if d.exists() {
-            continue;
-        }
-        if std::fs::create_dir_all(&d).is_ok() {
-            let _ = std::fs::write(d.join("plugin.toml"), manifest);
-            let _ = std::fs::write(d.join("main.rhai"), script);
+        let there = std::fs::symlink_metadata(dir.join(id)).is_ok();
+        if !state.seeded_examples.contains(*id) && (there || write_example(dir, id, manifest, script)) {
+            state.seeded_examples.insert(id.to_string());
         }
     }
+    if HostState::read(data_dir).as_ref() != Some(&state)
+        && let Err(e) = state.save(data_dir)
+    {
+        tracing::warn!("save plugin host state: {e}");
+    }
+}
+
+/// Whether the user deleted a bundled example.
+pub fn examples_missing(dir: &Path) -> bool {
+    EXAMPLES.iter().any(|(id, ..)| std::fs::symlink_metadata(dir.join(id)).is_err())
+}
+
+/// Put deleted examples back, on request.
+pub fn restore_examples(dir: &Path) {
+    for (id, manifest, script) in EXAMPLES {
+        if std::fs::symlink_metadata(dir.join(id)).is_err() {
+            write_example(dir, id, manifest, script);
+        }
+    }
+}
+
+fn write_example(dir: &Path, id: &str, manifest: &str, script: &str) -> bool {
+    let d = dir.join(id);
+    let written = std::fs::create_dir_all(&d)
+        .and_then(|()| std::fs::write(d.join("plugin.toml"), manifest))
+        .and_then(|()| std::fs::write(d.join("main.rhai"), script));
+    if let Err(e) = &written {
+        tracing::warn!("install example plugin '{id}': {e}");
+        // Created above: don't leave half of it for the next launch to skip.
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    written.is_ok()
 }
 
 #[cfg(test)]
@@ -910,5 +1021,133 @@ mod tests {
         );
         p.start(&BTreeSet::from([Permission::Notifications]), Default::default());
         assert_eq!(p.drain().len(), 32, "outbox must cap at 32 items");
+    }
+
+    const PAGE: &str = "id = \"slow\"\nname = \"S\"\n[page]\ntitle = \"S\"\n";
+    const COPY_LOOP: &str = "let a = []; a.pad(19000, 1); loop { let b = a + []; }";
+
+    /// Stopping must not wait for the operation limit (97 s for `COPY_LOOP`).
+    fn assert_quick(start: std::time::Instant, limit: Duration) {
+        let took = start.elapsed();
+        assert!(took < limit + Duration::from_secs(1), "took {took:?}, limit {limit:?}");
+    }
+
+    #[test]
+    fn slow_native_calls_are_stopped_by_the_clock() {
+        for body in [
+            COPY_LOOP,
+            // Blocks without running operations.
+            "sleep(30);",
+            "sleep(30.0);",
+            // 4 GiB in one call.
+            "let s = \"\"; s.pad(65536, 'a'); let r = s; loop { s.replace(\"a\", r); }",
+            "let s = \"\"; s.pad(65536, 'a'); let r = s; loop { s.replace('a', r); }",
+            // The comparer's errors are swallowed by sort and dedup.
+            "let a = []; a.pad(19000, 1); a.sort(|x, y| { loop {} });",
+            "let a = []; a.pad(19000, 1); a.dedup(|x, y| { loop {} });",
+            // Can't be caught.
+            "loop { try { loop { let a = []; a.pad(19000, 1); } } catch { } }",
+        ] {
+            let mut p = plugin(PAGE, &format!("fn page() {{ {body} [] }}"));
+            p.start(&BTreeSet::new(), Default::default());
+            let t = std::time::Instant::now();
+            assert!(p.page().is_empty());
+            assert_quick(t, PAGE_BUDGET);
+            assert!(p.error.is_some(), "{body}");
+        }
+    }
+
+    #[test]
+    fn long_script_compiles_quickly() {
+        let mut p = plugin(PAGE, &"1;".repeat(MAX_SCRIPT_BYTES as usize / 2 - 1));
+        let t = std::time::Instant::now();
+        p.start(&BTreeSet::new(), Default::default());
+        assert_quick(t, LOAD_BUDGET);
+        assert!(p.is_running(), "{:?}", p.error);
+    }
+
+    #[test]
+    fn plugin_that_hangs_while_loading_is_suspended_at_once() {
+        for script in [format!("fn on_load() {{ {COPY_LOOP} }}"), COPY_LOOP.to_string()] {
+            let mut p = plugin(PAGE, &script);
+            let t = std::time::Instant::now();
+            p.start(&BTreeSet::new(), Default::default());
+            assert_quick(t, LOAD_BUDGET);
+            assert!(p.is_suspended() && !p.is_running());
+            assert!(p.error.as_deref().unwrap().contains("too long"), "{:?}", p.error);
+        }
+        // An ordinary error is not a reason to suspend.
+        let mut p = plugin(PAGE, "fn on_load() { nope(); }");
+        p.start(&BTreeSet::new(), Default::default());
+        assert!(!p.is_suspended());
+    }
+
+    #[test]
+    fn page_that_keeps_running_over_is_suspended_and_can_be_started_again() {
+        let mut p = plugin(PAGE, &format!("fn page() {{ {COPY_LOOP} }}"));
+        p.start(&BTreeSet::new(), Default::default());
+        for n in 1..=MAX_OVERRUNS {
+            assert!(p.is_running(), "call {n}");
+            p.page();
+        }
+        assert!(p.is_suspended() && !p.is_running());
+        std::fs::write(p.dir.join("main.rhai"), "fn page() { [\"x\", #{type: \"separator\"}] }").unwrap();
+        p.start(&BTreeSet::new(), Default::default());
+        assert!(p.is_running() && !p.is_suspended() && p.error.is_none());
+        assert_eq!(p.page(), vec![Widget::Separator]);
+    }
+
+    #[test]
+    fn events_of_one_update_share_the_budget() {
+        let mut p = plugin(PAGE, &format!("fn on_event(name, data) {{ {COPY_LOOP} }}"));
+        p.start(&BTreeSet::new(), Default::default());
+        let t = std::time::Instant::now();
+        p.events(&vec![HostEvent::LoggedIn; 200]);
+        assert_quick(t, EVENT_BUDGET);
+        assert!(p.is_running(), "one overrun, not one per event");
+    }
+
+    #[test]
+    fn replace_still_works() {
+        let mut p = plugin(PAGE, "fn page() { let s = \"abcabc\"; s.replace(\"b\", \"--\"); s.replace('c', \"!\"); s.replace(\"a\", 'A'); s.replace('A', 'B'); [#{type: \"text\", text: s}] }");
+        p.start(&BTreeSet::new(), Default::default());
+        assert_eq!(p.page(), vec![Widget::Text("B--!B--!".into())], "{:?}", p.error);
+    }
+
+    #[test]
+    fn progress_accepts_integers() {
+        let mut p = plugin(PAGE, "fn page() { [1, 1.0, 0, 7].map(|v| #{type: \"progress\", value: v}) }");
+        p.start(&BTreeSet::new(), Default::default());
+        assert_eq!(p.page(), [1.0, 1.0, 0.0, 1.0].map(Widget::Progress));
+    }
+
+    #[test]
+    fn deleted_examples_stay_deleted() {
+        let base = std::env::temp_dir().join(format!("sir-plugin-examples-{}", rand_id()));
+        let (dir, data) = (base.join("plugins"), base.join("plugin-data"));
+        let ids = || {
+            let mut v: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+            v.sort();
+            v
+        };
+        // First run: all of them.
+        install_examples(&dir, &data);
+        assert_eq!(ids(), ["backlog", "friend-alerts"]);
+        // Deleted: gone for good. The other one is not overwritten.
+        std::fs::remove_dir_all(dir.join("friend-alerts")).unwrap();
+        std::fs::write(dir.join("backlog/main.rhai"), "// mine").unwrap();
+        install_examples(&dir, &data);
+        assert_eq!(ids(), ["backlog"]);
+        assert_eq!(std::fs::read_to_string(dir.join("backlog/main.rhai")).unwrap(), "// mine");
+        // Upgrade from a version without the record.
+        std::fs::remove_dir_all(&data).unwrap();
+        install_examples(&dir, &data);
+        assert_eq!(ids(), ["backlog"]);
+        // Only the user's request brings them back.
+        assert!(examples_missing(&dir));
+        restore_examples(&dir);
+        assert_eq!(ids(), ["backlog", "friend-alerts"]);
+        assert_eq!(std::fs::read_to_string(dir.join("backlog/main.rhai")).unwrap(), "// mine");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

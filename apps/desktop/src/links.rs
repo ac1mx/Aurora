@@ -374,10 +374,18 @@ pub(crate) fn desktop_requested(args: impl IntoIterator<Item = impl AsRef<str>>)
     args.into_iter().any(|a| a.as_ref() == "--desktop")
 }
 
+/// Asks the running copy to go back to the default look.
+pub(crate) const SAFE_MODE: &str = "safe-mode";
+
+/// True when `--safe-mode` was passed: Aurora's own look and no plugins, to get
+/// out of a theme or plugin that makes the app unusable.
+pub(crate) fn safe_mode_requested(args: impl IntoIterator<Item = impl AsRef<str>>) -> bool {
+    args.into_iter().any(|a| a.as_ref() == "--safe-mode")
+}
 
 pub(crate) fn is_allowed_payload(payload: &str) -> bool {
     let p = payload.trim();
-    p == "show" || big_picture_mode(p).is_some() || parse(p).is_some()
+    p == "show" || p == SAFE_MODE || big_picture_mode(p).is_some() || parse(p).is_some()
 }
 
 pub struct LinkRequest {
@@ -1088,6 +1096,13 @@ mod deck_launch_tests {
         assert_eq!(big_picture_request(["--steam-deckish"]), None);
         assert!(is_allowed_payload(DECK_PREVIEW));
         assert!(is_allowed_payload(DECK_PREVIEW_WINDOW));
+    }
+
+    #[test]
+    fn safe_mode_flag_reaches_a_running_copy() {
+        assert!(safe_mode_requested(["--separate", "--safe-mode"]));
+        assert!(!safe_mode_requested(["--safe-modes"]));
+        assert_eq!(parse_request(SAFE_MODE).map(|r| r.arg).as_deref(), Some(SAFE_MODE));
     }
 }
 

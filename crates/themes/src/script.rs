@@ -9,12 +9,18 @@ use egui::{
     Align2, Color32, CornerRadius, FontId, Mesh, Painter, Pos2, Rect, Shape, Stroke, StrokeKind,
     Vec2, epaint::Vertex,
 };
-use rhai::{AST, Array, Dynamic, Engine, Map, Scope};
+use plugins::sandbox::{Strikes, TimeLimit, is_overrun};
+use rhai::{AST, Array, Dynamic, Engine, EvalAltResult, Map, Scope};
 
 use crate::color::{color_to_hex, parse_hex_color};
 
 /// Maximum Rhai operations allowed per hook invocation.
 pub const MAX_OPERATIONS: u64 = 50_000;
+/// Maximum time per hook invocation: hooks run for every frame that is drawn.
+pub const TIME_BUDGET: std::time::Duration = std::time::Duration::from_millis(25);
+/// Hook calls over the time budget within a minute that disable the script (a
+/// busy PC can cause a few).
+const MAX_OVERRUNS: usize = 5;
 /// Maximum Rhai call stack depth.
 pub const MAX_CALL_LEVELS: usize = 16;
 /// Maximum string length in Rhai.
@@ -168,6 +174,8 @@ pub fn paint_draw_cmds(painter: &Painter, rect: Rect, cmds: &[DrawCmd]) {
 pub struct ThemeScript {
     engine: Engine,
     ast: AST,
+    limit: TimeLimit,
+    overruns: Strikes,
     has_background: bool,
     has_chrome: bool,
     has_card_overlay: bool,
@@ -199,6 +207,7 @@ impl ThemeScript {
         engine.set_max_map_size(MAX_MAP_SIZE);
         engine.on_print(|_| {});
         engine.on_debug(|_, _, _| {});
+        let limit = TimeLimit::install(&mut engine);
 
         let ast = engine.compile(source).map_err(|e| format!("compile error: {e}"))?;
 
@@ -209,6 +218,8 @@ impl ThemeScript {
         Ok(Self {
             engine,
             ast,
+            limit,
+            overruns: Strikes::default(),
             has_background,
             has_chrome,
             has_card_overlay,
@@ -237,6 +248,18 @@ impl ThemeScript {
         // Rhai takes an owned map. Each call gets its own values because the
         // script can modify them without changing the theme for the next call.
         self.theme_map.as_ref().unwrap().1.clone()
+    }
+
+    /// Disable the script after an error, or when it keeps running over its time.
+    fn failed(&mut self, hook: &str, e: &EvalAltResult) {
+        if !self.limit.expired() || !is_overrun(e) {
+            self.error = Some(format!("{hook}: {e}"));
+        } else if self.overruns.add(MAX_OVERRUNS) {
+            self.error = Some(format!(
+                "{hook}: disabled because it kept running for too long (limit {} ms). Fix theme.rhai, then click Reload.",
+                TIME_BUDGET.as_millis()
+            ));
+        }
     }
 
     pub fn error(&self) -> Option<&str> {
@@ -271,6 +294,7 @@ impl ThemeScript {
         }
         let theme_map = self.theme_argument(theme);
         let mut scope = Scope::new();
+        self.limit.start(TIME_BUDGET);
         match self.engine.call_fn::<Dynamic>(
             &mut scope,
             &self.ast,
@@ -279,7 +303,7 @@ impl ThemeScript {
         ) {
             Ok(val) => parse_draw_cmds(val),
             Err(e) => {
-                self.error = Some(format!("paint_background: {e}"));
+                self.failed("paint_background", &e);
                 Vec::new()
             }
         }
@@ -291,6 +315,7 @@ impl ThemeScript {
         }
         let theme_map = self.theme_argument(theme);
         let mut scope = Scope::new();
+        self.limit.start(TIME_BUDGET);
         match self.engine.call_fn::<Dynamic>(
             &mut scope,
             &self.ast,
@@ -299,7 +324,7 @@ impl ThemeScript {
         ) {
             Ok(val) => parse_draw_cmds(val),
             Err(e) => {
-                self.error = Some(format!("paint_chrome: {e}"));
+                self.failed("paint_chrome", &e);
                 Vec::new()
             }
         }
@@ -318,6 +343,7 @@ impl ThemeScript {
         }
         let theme_map = self.theme_argument(theme);
         let mut scope = Scope::new();
+        self.limit.start(TIME_BUDGET);
         match self.engine.call_fn::<Dynamic>(
             &mut scope,
             &self.ast,
@@ -326,7 +352,7 @@ impl ThemeScript {
         ) {
             Ok(val) => parse_draw_cmds(val),
             Err(e) => {
-                self.error = Some(format!("paint_card_overlay: {e}"));
+                self.failed("paint_card_overlay", &e);
                 Vec::new()
             }
         }
@@ -490,5 +516,25 @@ mod sandbox_tests {
         let nested = |depth| format!("{}1{}", "(".repeat(depth), ")".repeat(depth));
         assert!(ThemeScript::compile(&nested(65)).is_err());
         assert!(ThemeScript::compile(&format!("fn f() {{ {} }}", nested(33))).is_err());
+    }
+
+    #[test]
+    fn slow_hooks_are_stopped_by_the_clock_and_then_disabled() {
+        let theme = ui::Theme::default();
+        for body in ["sleep(30);", "let s = \"\"; s.pad(8192, 'a'); let r = s; loop { let x = s; x.replace(\"a\", r); }", "let a = []; a.pad(500, [1]); loop { let b = a + []; }"] {
+            let mut s = ThemeScript::compile(&format!("fn paint_background(w, h, t, theme) {{ {body} [] }}")).unwrap();
+            let start = std::time::Instant::now();
+            for _ in 0..MAX_OVERRUNS {
+                s.paint_background(10.0, 10.0, 0.0, &theme);
+            }
+            assert!(start.elapsed() < TIME_BUDGET * MAX_OVERRUNS as u32 + std::time::Duration::from_secs(1), "{body}");
+            assert!(s.is_disabled(), "{body}");
+        }
+        // One slow frame on a busy PC doesn't turn it off.
+        let mut s = ThemeScript::compile("fn paint_background(w, h, t, theme) { [#{type: \"rect\", color: \"#fff\"}] }").unwrap();
+        s.limit.start(std::time::Duration::ZERO);
+        s.failed("paint_background", &EvalAltResult::ErrorTerminated(Dynamic::UNIT, rhai::Position::NONE));
+        assert!(!s.is_disabled(), "{:?}", s.error());
+        assert_eq!(s.paint_background(10.0, 10.0, 0.0, &theme).len(), 1);
     }
 }
