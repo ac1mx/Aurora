@@ -52,7 +52,8 @@ fn main() -> eframe::Result {
         .filter(|t| !t.is_empty());
     #[cfg(not(target_os = "linux"))]
     let activation_token: Option<String> = None;
-    let request = link.as_deref().or_else(|| links::big_picture_request(std::env::args().skip(1))).unwrap_or("show");
+    let safe_mode = links::safe_mode_requested(std::env::args().skip(1)).then_some(links::SAFE_MODE);
+    let request = safe_mode.or(link.as_deref()).or_else(|| links::big_picture_request(std::env::args().skip(1))).unwrap_or("show");
     if !separate && links::forward_to_running(request, activation_token.as_deref()) {
         return Ok(());
     }

@@ -298,6 +298,8 @@ pub struct SteamApp {
     pub themes: SharedThemeManager,
     pub library_layout: SharedLibraryLayout,
     resolved_snapshot: Option<themes::ResolvedTheme>,
+    /// Why the saved theme isn't shown, told once signed in.
+    theme_notice: Option<String>,
     synced_revision: u64,
     preferences_revision: Option<u64>,
     applied_fonts_key: Option<String>,
@@ -331,13 +333,19 @@ impl SteamApp {
             Err(e) => tracing::warn!("sync bundled themes: {e}"),
         }
         theme_manager.scan();
-        let mut last_error = None;
+        let mut theme_notice = None;
+        if crate::links::safe_mode_requested(std::env::args().skip(1)) {
+            // Turned off for good: the next normal start must work too.
+            prefs.active_theme_id = None;
+            theme_notice = Some(i18n::t!("Safe mode: the default look is on and no plugin is running.").to_string());
+        }
         if let Some(id) = prefs.active_theme_id.as_deref() {
-            if let Err(e) = theme_manager.activate(Some(id)) {
+            if let Err(e) = theme_manager.restore(id) {
                 tracing::warn!("activate theme '{id}': {e}");
-                last_error = Some(e.to_string());
+                theme_notice = Some(i18n::t!("Your theme has an error, so Aurora started with the default look. See Settings, Appearance.").to_string());
             }
         }
+        let last_error = theme_manager.active_error.clone();
         let initial_lib_nodes = theme_manager
             .resolved
             .as_ref()
@@ -514,6 +522,7 @@ impl SteamApp {
             themes,
             library_layout,
             resolved_snapshot: initial_snapshot,
+            theme_notice,
             synced_revision: 0,
             preferences_revision: None,
             applied_fonts_key: Some(format!("{:?}", ui::theme::WeightPreset::Heavy)),
@@ -875,7 +884,7 @@ impl SteamApp {
                 Action::ReloadThemes => {
                     if let Ok(mut st) = self.themes.lock() {
                         st.manager.scan();
-                        st.last_error = None;
+                        st.last_error = st.manager.active_error.clone();
                         st.revision = st.revision.wrapping_add(1);
                         st.dirty = true;
                     }
@@ -927,6 +936,7 @@ impl SteamApp {
 
     fn sync_theme_state(&mut self, ctx: &egui::Context) {
         let now = ctx.input(|i| i.time);
+        let mut reload_error = None;
         let (active_theme, fonts_key, custom_fonts, bg_path, bg_wrap, logo_path, new_snapshot, new_lib_nodes, rev) = {
             let mut st = self.themes.lock().unwrap();
             let native = st.manager.uses_native_appearance();
@@ -973,12 +983,18 @@ impl SteamApp {
                 ui::native_style::clear(ctx);
             }
 
-            if st.hot_reload && st.manager.active_id.is_some() && (now - self.last_hot_reload_check).abs() >= 0.5 {
-                self.last_hot_reload_check = now;
-                if st.manager.check_hot_reload() {
-                    st.revision = st.revision.wrapping_add(1);
-                    st.dirty = true;
+            if st.hot_reload && st.manager.active_id.is_some() {
+                if (now - self.last_hot_reload_check).abs() >= 0.5 {
+                    self.last_hot_reload_check = now;
+                    if st.manager.check_hot_reload() {
+                        st.last_error = st.manager.active_error.clone();
+                        reload_error = st.last_error.clone();
+                        st.revision = st.revision.wrapping_add(1);
+                        st.dirty = true;
+                    }
                 }
+                // Also after a frame that came too early for a check: nothing
+                // else would wake an idle window.
                 ctx.request_repaint_after(std::time::Duration::from_millis(500));
             }
 
@@ -1011,6 +1027,9 @@ impl SteamApp {
             }
         };
 
+        if let Some(e) = reload_error {
+            self.toast(now, i18n::t!("Theme error"), e);
+        }
         if let Some(snap) = new_snapshot {
             self.resolved_snapshot = snap;
         }
@@ -1168,6 +1187,9 @@ impl SteamApp {
         for raw in std::mem::take(&mut self.pending_links) {
             if let Some((deck_preview, windowed)) = crate::links::big_picture_mode(&raw) {
                 self.bigpicture.enter_requested(ctx, deck_preview, windowed);
+            } else if raw == crate::links::SAFE_MODE {
+                actions.push(Action::ActivateTheme(None));
+                self.theme_notice = Some(i18n::t!("Aurora is back to its default look. To also stop plugins, quit it first and start it with --safe-mode.").to_string());
             } else {
                 remaining.push(raw);
             }
@@ -1625,6 +1647,9 @@ impl eframe::App for SteamApp {
         }
 
         let signed_in = self.state.phase == Phase::LoggedIn;
+        if signed_in && let Some(notice) = self.theme_notice.take() {
+            self.toast(ctx.input(|i| i.time), i18n::t!("Appearance"), notice);
+        }
         let deck_window = big_picture && self.bigpicture.is_deck_preview() && self.bigpicture.is_windowed();
         let mode = if deck_window {
             WindowMode::DeckPreview

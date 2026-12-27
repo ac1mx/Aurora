@@ -921,6 +921,135 @@ fn validate_nodes(nodes: &mut [Node], depth: usize, total: &mut usize) -> Result
     Ok(())
 }
 
+/// Window size used to tell what fixed-size nodes leave room for: the main
+/// window's default size.
+const WINDOW_SIZE: (f32, f32) = (1440.0, 900.0);
+/// Least width and height for `page_content`.
+const MIN_PAGE_SIZE: f32 = 100.0;
+/// Least width and height for a control the user has to click.
+const MIN_CONTROL_SIZE: f32 = 8.0;
+/// Height a row gives its children at most when it sets none (see the renderer).
+const AUTO_ROW_HEIGHT: f32 = 48.0;
+
+fn opens_settings(action: &str) -> bool {
+    action == "navigate:settings" || action.starts_with("navigate:settings:")
+}
+
+fn menu_opens_settings(items: &[MenuItemSpec]) -> bool {
+    items.iter().any(|item| match item {
+        MenuItemSpec::Separator => false,
+        MenuItemSpec::Item { action, .. } => opens_settings(action),
+        MenuItemSpec::Submenu { items, .. } => menu_opens_settings(items),
+    })
+}
+
+/// `room` limited by explicit pixel sizes in `style`.
+fn limit_room(room: (f32, f32), style: &NodeStyle) -> (f32, f32) {
+    let px = |size: Option<SizeVal>| match size {
+        Some(SizeVal::Px(v)) => Some(v),
+        _ => None,
+    };
+    let min = style.min_width.unwrap_or(0.0);
+    let mut width = px(style.width).map_or(room.0, |v| v.max(min));
+    if let Some(max) = style.max_width {
+        width = width.min(max.max(min));
+    }
+    let height = px(style.height).map_or(room.1, |v| v.max(style.min_height.unwrap_or(0.0)));
+    (room.0.min(width), room.1.min(height))
+}
+
+/// What the user can't do without in a custom shell.
+#[derive(Default)]
+struct Essentials {
+    page: bool,
+    /// Present, but with no room to show it.
+    page_hidden: bool,
+    settings: bool,
+    settings_hidden: bool,
+}
+
+impl Essentials {
+    fn found_settings(&mut self, room: (f32, f32)) {
+        let visible = room.0 >= MIN_CONTROL_SIZE && room.1 >= MIN_CONTROL_SIZE;
+        self.settings |= visible;
+        self.settings_hidden |= !visible;
+    }
+
+    /// Nodes that are only shown at times (notifications, wallet, the friends
+    /// drawer) don't count as a way to Settings.
+    fn find(&mut self, nodes: &[Node], mut room: (f32, f32)) {
+        for node in nodes {
+            match node {
+                Node::Panel { side, size, children, .. } => {
+                    let sized = |avail: f32| size.map_or(avail, |s| s.min(avail));
+                    match side {
+                        PanelSide::Top | PanelSide::Bottom => {
+                            self.find(children, (room.0, sized(room.1)));
+                            room.1 -= size.unwrap_or(0.0).min(room.1);
+                        }
+                        PanelSide::Left | PanelSide::Right => {
+                            self.find(children, (sized(room.0), room.1));
+                            room.0 -= size.unwrap_or(0.0).min(room.0);
+                        }
+                        // Takes everything: panels after it get nothing.
+                        PanelSide::Center => {
+                            self.find(children, room);
+                            room = (0.0, 0.0);
+                        }
+                    }
+                }
+                Node::Row { wrap, style, children, .. } => {
+                    let mut inner = limit_room(room, style);
+                    if !wrap && !matches!(style.height, Some(SizeVal::Px(_))) {
+                        inner.1 = inner.1.min(AUTO_ROW_HEIGHT.max(style.min_height.unwrap_or(0.0)));
+                    }
+                    self.find(children, inner);
+                }
+                Node::Col { style, children, .. } | Node::Box { style, children } | Node::Scroll { style, children, .. } => {
+                    self.find(children, limit_room(room, style));
+                }
+                Node::PageContent { .. } => {
+                    let visible = room.0 >= MIN_PAGE_SIZE && room.1 >= MIN_PAGE_SIZE;
+                    self.page |= visible;
+                    self.page_hidden |= !visible;
+                }
+                Node::Button { action, style, .. } if opens_settings(action) => self.found_settings(limit_room(room, style)),
+                Node::Menu { items, style, .. } if menu_opens_settings(items) => self.found_settings(limit_room(room, style)),
+                // Without an action it opens the account menu, which has Settings.
+                Node::Account { action, style, .. } if action.as_deref().is_none_or(opens_settings) => {
+                    let height = NodeStyle { height: style.height, ..Default::default() };
+                    self.found_settings(limit_room(room, &height));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Refuse a shell that would lock the user out: one that can't show pages, or
+/// that has no way to Settings, where the theme can be changed.
+fn check_essentials(shell: &[Node]) -> Result<(), String> {
+    if shell.is_empty() {
+        return Ok(()); // Aurora's own shell.
+    }
+    let mut found = Essentials::default();
+    found.find(shell, WINDOW_SIZE);
+    if !found.page {
+        return Err(if found.page_hidden {
+            "the page_content node in [[shell]] has no room: put it in a center panel, after all other panels".into()
+        } else {
+            "[[shell]] has no page_content node, so it can't show any page".into()
+        });
+    }
+    if !found.settings {
+        let problem = if found.settings_hidden { "the way to open Settings in [[shell]] has no room" } else { "[[shell]] has no way to open Settings" };
+        return Err(format!(
+            "{problem}: add a visible button or menu item with action = \"navigate:settings\", or an account node without an action"
+        ));
+    }
+    Ok(())
+}
+
 impl LayoutTree {
     /// Parse a `layout.toml` document into a validated [`LayoutTree`].
     pub fn parse(src: &str) -> Result<Self, String> {
@@ -932,12 +1061,13 @@ impl LayoutTree {
         Ok(tree)
     }
 
-    /// Enforce tree depth, node count, and finite clamped numeric bounds.
+    /// Enforce tree depth, node count, and finite clamped numeric bounds, and
+    /// that a custom shell can show pages and open Settings.
     pub fn validate(&mut self) -> Result<(), String> {
         let mut total = 0usize;
         validate_nodes(&mut self.shell, 1, &mut total)?;
         validate_nodes(&mut self.library, 1, &mut total)?;
-        Ok(())
+        check_essentials(&self.shell)
     }
 
     /// True if neither `shell` nor `library` defines any declarative nodes.
@@ -975,14 +1105,14 @@ mod tests {
         assert!(nan_tree.validate().is_err());
 
         let mut huge_tree = LayoutTree {
-            shell: vec![Node::Logo {
+            shell: Vec::new(),
+            library: vec![Node::Logo {
                 size: 1e9,
                 style: NodeStyle { font_size: Some(99999.0), ..Default::default() },
             }],
-            library: Vec::new(),
         };
         huge_tree.validate().unwrap();
-        match &huge_tree.shell[0] {
+        match &huge_tree.library[0] {
             Node::Logo { size, style } => {
                 assert_eq!(*size, 512.0);
                 assert_eq!(style.font_size, Some(128.0));
@@ -1006,8 +1136,9 @@ items = [
     ] },
 ]
 "#;
-        let tree = LayoutTree::parse(valid).unwrap();
-        assert_eq!(tree.shell.len(), 1);
+        let essentials = "[[shell]]\ntype = \"account\"\n[[shell]]\ntype = \"page_content\"\n";
+        let tree = LayoutTree::parse(&format!("{valid}{essentials}")).unwrap();
+        assert_eq!(tree.shell.len(), 3);
 
         let deep = r#"
 [[shell]]
@@ -1015,6 +1146,51 @@ type = "menu"
 label = "Deep"
 items = [{ label = "1", items = [{ label = "2", items = [{ label = "3", items = [{ label = "4", items = [{ label = "5", action = "x" }] }] }] }] }]
 "#;
-        assert!(LayoutTree::parse(deep).is_err());
+        assert!(LayoutTree::parse(deep).unwrap_err().contains("nesting"));
+    }
+
+    #[test]
+    fn shell_that_locks_the_user_out_is_rejected() {
+        const TOP: &str = "[[shell]]\ntype = 'panel'\nside = 'top'\nsize = 40\n";
+        const CENTER: &str = "[[shell]]\ntype = 'panel'\nside = 'center'\n[[shell.children]]\ntype = 'page_content'\n";
+        const SETTINGS: &str = "[[shell.children]]\ntype = 'button'\nlabel = 'S'\naction = 'navigate:settings'\n";
+        let err = |src: String| LayoutTree::parse(&src).err().unwrap_or_default();
+
+        assert_eq!(err(format!("{TOP}{SETTINGS}{CENTER}")), "");
+        assert_eq!(err("[[library]]\ntype = 'library_list'\n".into()), "", "keeps Aurora's shell");
+
+        // The reported one: a bar with a text and nothing else.
+        assert!(err(format!("{TOP}[[shell.children]]\ntype = 'text'\nvalue = 'x'\n")).contains("no page_content"));
+        assert!(err(format!("{TOP}{CENTER}")).contains("no way to open Settings"));
+
+        // Other ways to Settings.
+        let nested = "[[shell.children]]\ntype = 'menu'\nlabel = 'M'\nitems = [{ label = 'V', items = [{ label = 'S', action = 'navigate:settings:plugins' }] }]\n";
+        for (ok, node) in [
+            (true, nested),
+            (true, "[[shell.children]]\ntype = 'account'\n"),
+            (false, "[[shell.children]]\ntype = 'account'\naction = 'navigate:profile'\n"),
+            (false, "[[shell.children]]\ntype = 'nav_tabs'\n"),
+            (false, "[[shell.children]]\ntype = 'notifications'\n"),
+            (false, "[[shell.children]]\ntype = 'account'\nstyle = { height = 0 }\n"),
+            (false, "[[shell.children]]\ntype = 'button'\nlabel = 'S'\naction = 'navigate:settings'\nstyle = { width = 0 }\n"),
+            (false, "[[shell.children]]\ntype = 'box'\nstyle = { max_width = 0 }\n[[shell.children.children]]\ntype = 'account'\n"),
+            // Not drawn in a shell.
+            (false, "[[shell.children]]\ntype = 'library_home_or_detail'\n[[shell.children.children]]\ntype = 'account'\n"),
+        ] {
+            let e = err(format!("{TOP}{node}{CENTER}"));
+            assert_eq!(e.is_empty(), ok, "{node}: {e}");
+            assert!(ok || e.contains("Settings"), "{node}: {e}");
+        }
+
+        // Present, but with no room.
+        let page_in = |side: &str| format!("{TOP}{SETTINGS}[[shell]]\ntype = 'panel'\n{side}\n[[shell.children]]\ntype = 'page_content'\n");
+        assert!(err(page_in("side = 'bottom'\nsize = 0")).contains("no room"));
+        assert!(err(page_in("side = 'left'\nsize = 20")).contains("no room"));
+        assert_eq!(err(page_in("side = 'left'\nsize = 1000")), "");
+        let wide = "[[shell]]\ntype = 'panel'\nside = 'left'\nsize = 4000\n";
+        assert!(err(format!("{TOP}{SETTINGS}{wide}{CENTER}")).contains("no room"));
+        assert!(err(format!("{CENTER}{TOP}{SETTINGS}")).contains("Settings in [[shell]] has no room"));
+        let in_row = "[[shell]]\ntype = 'row'\n[[shell.children]]\ntype = 'page_content'\n";
+        assert!(err(format!("{TOP}{SETTINGS}{in_row}")).contains("no room"));
     }
 }

@@ -192,6 +192,11 @@ Malformed custom font faces are ignored with a log warning, and Aurora uses its 
 - `[[shell]]` — The outer application chrome (top/bottom/left/right panels, menus, navigation tabs, status bar, friends drawer, and central `page_content`).
 - `[[library]]` — The Library page layout (game-list sidebar, search/filters, and `library_home_or_detail` shelves).
 
+Either may be left out: Aurora then uses its own shell or library. A `[[shell]]` of your own must let people use Aurora and leave your theme again, so a layout is rejected with an error unless it has both:
+
+- **`page_content`** with room to show it (at least 100×100 px in the default 1440×900 window). Put it in a center `panel` that comes after all other panels: a center panel takes all the remaining space, and panels after it aren't visible. A `row` without a `height` is at most 48 px high, too little for a page.
+- **A way to open Settings** that is always there: a `button` or `menu` item with `action = "navigate:settings"`, or an `account` node without an `action` (its menu has Settings). Nodes with a zero `width` or `height`, or inside a container with one, don't count.
+
 Every node is a table with `type = "<node_type>"`, node-specific properties, an optional `style = { ... }` table, and (for containers) a `children = [...]` array (typically written with TOML `[[...children]]` array-of-tables syntax).
 
 ### Style Primitives
@@ -413,6 +418,14 @@ Importer safety checks run before extraction:
 1. Open **Settings → Appearance** in Aurora.
 2. Click **Install Theme…** and select your `.zip` (or `.aurora-theme`) archive — Aurora installs and activates it immediately.
 3. Click **Open Themes Folder** and toggle **Hot-Reload** on while editing `theme.toml`, `layout.toml`, or `theme.rhai` — saving any file reloads the theme live within half a second.
+
+If a saved file has an error, Aurora shows the error and keeps the last version that worked. The theme stays active, and the next save without an error is applied. The same goes for the **Reload** button.
+
+### When a theme doesn't load, or makes Aurora unusable
+
+- An active theme that has an error when Aurora starts is skipped: Aurora uses its default look and tells you. The theme stays selected and is applied again once its files are fixed (at once with Hot-Reload, otherwise after **Reload** or a restart).
+- An option whose layout file has an error is not applied, and the previous choice is kept.
+- Start Aurora with `aurora --safe-mode` to turn the active theme off and start with the default look, without running any plugin. If Aurora is already running, this only turns its theme off. Your themes, their options and your plugin choices are kept.
 
 ---
 

@@ -106,8 +106,14 @@ pub struct ThemeManager {
     pub broken: Vec<(PathBuf, String)>,
     pub active_id: Option<String>,
     pub resolved: Option<ResolvedTheme>,
+    /// Why the files of the active theme can't be used now. `resolved` still
+    /// has their last good version (none right after start: default look), and
+    /// the theme stays active, so fixing the files applies them.
+    pub active_error: Option<String>,
+    /// Folder of the active theme, watched for changes.
+    active_dir: Option<PathBuf>,
     active_layout_file: Option<String>,
-    last_mtime: Option<SystemTime>,
+    last_mtime: Option<ThemeFileTimes>,
     native_appearance: native::NativeAppearance,
     active_option_values: BTreeMap<String, OptionValue>,
 }
@@ -121,6 +127,8 @@ impl ThemeManager {
             broken: Vec::new(),
             active_id: None,
             resolved: None,
+            active_error: None,
+            active_dir: None,
             active_layout_file: None,
             last_mtime: None,
             native_appearance: native::NativeAppearance::default(),
@@ -165,18 +173,14 @@ impl ThemeManager {
     }
 
     /// Scan `themes_dir` for installed themes, recording any broken folders in
-    /// `self.broken`. If an active theme is set, re-resolves it.
+    /// `self.broken`. If an active theme is set, re-resolves it, keeping its last
+    /// good version when its files have an error.
     pub fn scan(&mut self) {
+        let previous = self.active_id.as_deref().and_then(|id| self.get(id)).cloned();
         self.installed.clear();
         self.broken.clear();
 
-        let Ok(entries) = fs::read_dir(&self.themes_dir) else {
-            self.resolved = None;
-            self.active_option_values.clear();
-            return;
-        };
-
-        for entry in entries.flatten() {
+        for entry in fs::read_dir(&self.themes_dir).into_iter().flatten().flatten() {
             let path = entry.path();
             if !path.is_dir() {
                 continue;
@@ -211,6 +215,15 @@ impl ThemeManager {
             }
         }
 
+        // An active theme with an error in theme.toml stays listed and active.
+        let mut unreadable = false;
+        if let Some(previous) = previous.filter(|p| self.resolved.is_some() && self.get(&p.manifest.meta.id).is_none())
+            && !matches!(previous.dir.try_exists(), Ok(false))
+        {
+            self.installed.push(previous);
+            unreadable = true;
+        }
+
         self.installed.sort_by(|a, b| {
             a.manifest
                 .meta
@@ -220,14 +233,40 @@ impl ThemeManager {
         });
 
         if let Some(id) = self.active_id.clone() {
-            if self.resolve_active(&id).is_err() {
-                self.active_id = None;
-                self.resolved = None;
-                self.active_layout_file = None;
-                self.last_mtime = None;
-                self.active_option_values.clear();
+            let res = if unreadable { Err(Error::NotFound(id.clone())) } else { self.resolve_active(&id) };
+            match res {
+                Ok(()) => self.active_error = None,
+                Err(e) => self.keep_active(&id, &e),
             }
         }
+    }
+
+    /// The active theme `id` failed to load: keep what is shown and the choice,
+    /// unless its folder is gone.
+    fn keep_active(&mut self, id: &str, error: &Error) {
+        let dir = self.active_dir.clone().unwrap_or_else(|| self.themes_dir.join(id));
+        // Without a known folder it can be any of the broken ones: their names
+        // don't have to match the id.
+        let maybe_broken = self.active_dir.is_none() && !self.broken.is_empty();
+        if matches!(dir.try_exists(), Ok(false)) && !maybe_broken {
+            let _ = self.activate(None);
+            self.active_error = Some(error.to_string());
+            return;
+        }
+        let detail = self.broken.iter().find(|(path, _)| *path == dir).map(|(_, e)| e.clone());
+        self.active_error = Some(format!("{id}: {}", detail.unwrap_or_else(|| error.to_string())));
+        if dir.is_dir() {
+            self.last_mtime = theme_dir_mtime(&dir, self.active_layout_file.as_deref());
+            self.active_dir = Some(dir);
+        }
+    }
+
+    /// Activate the theme saved in the preferences. On an error it stays chosen
+    /// with the default look, and is applied once its files are fixed.
+    pub fn restore(&mut self, id: &str) -> Result<(), Error> {
+        self.active_id = Some(id.to_string());
+        self.active_error = None;
+        self.resolve_active(id).inspect_err(|e| self.keep_active(id, e))
     }
 
     /// Activate a theme by id, or pass `None` to return to Aurora's default UI.
@@ -236,14 +275,22 @@ impl ThemeManager {
             None => {
                 self.active_id = None;
                 self.resolved = None;
+                self.active_error = None;
+                self.active_dir = None;
                 self.active_layout_file = None;
                 self.last_mtime = None;
                 self.active_option_values.clear();
                 Ok(())
             }
             Some(theme_id) => {
-                self.resolve_active(theme_id)?;
+                // The current theme stays active (and watched) on an error.
+                let watched = (self.active_dir.clone(), self.active_layout_file.clone());
+                if let Err(e) = self.resolve_active(theme_id) {
+                    (self.active_dir, self.active_layout_file) = watched;
+                    return Err(e);
+                }
                 self.active_id = Some(theme_id.to_string());
+                self.active_error = None;
                 Ok(())
             }
         }
@@ -317,11 +364,17 @@ impl ThemeManager {
                 key: key.to_string(),
             });
         }
-        let mut values = self.load_option_values(theme_id);
+        let previous = self.load_option_values(theme_id);
+        let mut values = previous.clone();
         values.insert(key.to_string(), value);
         self.save_option_values(theme_id, &values)?;
         if self.active_id.as_deref() == Some(theme_id) {
-            self.resolve_active(theme_id)?;
+            // E.g. an alternate layout that is broken: don't save a choice that
+            // makes the theme fail at the next start.
+            if let Err(e) = self.activate(Some(theme_id)) {
+                self.save_option_values(theme_id, &previous)?;
+                return Err(e);
+            }
         }
         Ok(())
     }
@@ -354,18 +407,19 @@ impl ThemeManager {
             fs::remove_file(path)?;
         }
         if self.active_id.as_deref() == Some(theme_id) {
-            self.resolve_active(theme_id)?;
+            self.activate(Some(theme_id))?;
         }
         Ok(())
     }
 
     /// Check whether the active theme's `theme.toml`, active layout file, or
-    /// `theme.rhai` changed on disk; if so, reload and return `true`.
+    /// `theme.rhai` changed on disk; if so, reload and return `true` (also when
+    /// the files have an error now, see `active_error`).
     pub fn check_hot_reload(&mut self) -> bool {
         if self.active_id.is_none() {
             return false;
         }
-        let Some(dir) = self.resolved.as_ref().map(|r| r.dir.clone()) else {
+        let Some(dir) = self.active_dir.clone() else {
             return false;
         };
         let current = theme_dir_mtime(&dir, self.active_layout_file.as_deref());
@@ -383,6 +437,7 @@ impl ThemeManager {
             .find(|t| t.manifest.meta.id == theme_id)
             .ok_or_else(|| Error::NotFound(theme_id.to_string()))?
             .clone();
+        self.active_dir = Some(installed.dir.clone());
 
         let user_options = self.load_option_values(theme_id);
         let parts = installed.manifest.resolve_tokens_with_native(&user_options, self.native_appearance);
@@ -392,6 +447,7 @@ impl ThemeManager {
         // 2. `layout.toml` in theme folder if present, else
         // 3. inline `[layout]` in `theme.toml`, else empty `LayoutTree::default()`.
         let layout_rel = parts.layout_file.as_deref().unwrap_or("layout.toml");
+        self.active_layout_file = Some(layout_rel.to_string());
         let layout = if let Some(path) =
             safe_rel_path(&installed.dir, layout_rel).filter(|p| p.is_file())
         {
@@ -429,7 +485,6 @@ impl ThemeManager {
             (None, None)
         };
 
-        self.active_layout_file = Some(layout_rel.to_string());
         self.last_mtime = theme_dir_mtime(&installed.dir, Some(layout_rel));
         self.active_option_values = user_options;
         self.resolved = Some(ResolvedTheme {
@@ -629,26 +684,15 @@ fn load_custom_fonts(dir: &Path, cfg: &FontsConfig) -> Option<ui::CustomFonts> {
     }
 }
 
-fn theme_dir_mtime(dir: &Path, layout_file: Option<&str>) -> Option<SystemTime> {
-    let mut latest: Option<SystemTime> = None;
-    let mut check = |p: PathBuf| {
-        if let Ok(meta) = fs::metadata(p) {
-            if let Ok(mtime) = meta.modified() {
-                latest = Some(match latest {
-                    Some(prev) => prev.max(mtime),
-                    None => mtime,
-                });
-            }
-        }
-    };
-    check(dir.join("theme.toml"));
-    check(dir.join("theme.rhai"));
-    if let Some(lf) = layout_file.and_then(|rel| safe_rel_path(dir, rel)) {
-        check(lf);
-    } else {
-        check(dir.join("layout.toml"));
-    }
-    latest
+/// Modification times of the theme's files. Each on its own, not the latest one:
+/// deleting a file or putting back an older copy is a change too.
+type ThemeFileTimes = [Option<SystemTime>; 3];
+
+fn theme_dir_mtime(dir: &Path, layout_file: Option<&str>) -> Option<ThemeFileTimes> {
+    let time = |p: PathBuf| fs::metadata(p).and_then(|m| m.modified()).ok();
+    let layout = layout_file.and_then(|rel| safe_rel_path(dir, rel)).unwrap_or_else(|| dir.join("layout.toml"));
+    let times = [time(dir.join("theme.toml")), time(dir.join("theme.rhai")), time(layout)];
+    times.iter().any(Option::is_some).then_some(times)
 }
 
 #[cfg(test)]
@@ -751,7 +795,7 @@ mod tests {
         let installed = root.join("themes");
         install_folder(&source, &installed).unwrap();
         // Test hot reload independently of the shipped package's default layout.
-        fs::write(installed.join("adwaita/layout.toml"), "[[shell]]\ntype = 'panel'\nside = 'center'\n").unwrap();
+        fs::write(installed.join("adwaita/layout.toml"), "[[shell]]\ntype = 'account'\n[[shell]]\ntype = 'page_content'\n").unwrap();
         let mut manager = ThemeManager::new(installed.clone(), root.join("options"));
         manager.scan();
         manager.activate(Some("adwaita")).unwrap();
@@ -765,12 +809,12 @@ mod tests {
 
         fs::write(installed.join("adwaita/layout.toml"), "").unwrap();
         // Ensure a file reload is pending regardless of filesystem timestamp precision.
-        manager.last_mtime = Some(SystemTime::UNIX_EPOCH);
+        manager.last_mtime = Some([None; 3]);
         let accent = Color32::from_rgb(0x91, 0x41, 0xac);
         assert!(manager.set_native_appearance(native::NativeAppearance { dark: Some(true), accent: Some(accent), high_contrast: false, ..Default::default() }));
         assert_eq!(manager.resolved.as_ref().unwrap().theme.accent, accent);
         assert_eq!(manager.resolved.as_ref().unwrap().layout.shell.len(), shell_count);
-        assert_eq!(manager.last_mtime, Some(SystemTime::UNIX_EPOCH));
+        assert_eq!(manager.last_mtime, Some([None; 3]));
         assert!(manager.check_hot_reload());
         assert!(manager.resolved.as_ref().unwrap().layout.shell.is_empty());
         fs::remove_dir_all(root).unwrap();
@@ -1166,6 +1210,12 @@ font_scale = 0.96
 [[shell]]
 type = "panel"
 side = "center"
+
+[[shell.children]]
+type = "account"
+
+[[shell.children]]
+type = "page_content"
 "#;
 
         // 1. Flat zip
@@ -1287,7 +1337,7 @@ fn paint_background(w, h, time, theme) {
             &zip_path,
             &[
                 ("theme.toml", b"[meta]\nid = \"zip-atomic\"\nname = \"Zip Atomic\"\n"),
-                ("layout.toml", b"[[shell]]\ntype = \"panel\"\nside = \"center\"\n"),
+                ("layout.toml", b"[[shell]]\ntype = \"panel\"\nside = \"center\"\n[[shell.children]]\ntype = \"account\"\n[[shell.children]]\ntype = \"page_content\"\n"),
             ],
         );
         let zip_meta = install_zip(&zip_path, &themes_dir).expect("install_zip via symlinked home");
@@ -1303,7 +1353,7 @@ fn paint_background(w, h, time, theme) {
         .unwrap();
         fs::write(
             folder_src.join("layout.toml"),
-            "[[shell]]\ntype = \"panel\"\nside = \"center\"\n",
+            "[[shell]]\ntype = \"panel\"\nside = \"center\"\n[[shell.children]]\ntype = \"account\"\n[[shell.children]]\ntype = \"page_content\"\n",
         )
         .unwrap();
         fs::write(folder_src.join("assets/note.txt"), b"hello").unwrap();
@@ -1341,7 +1391,7 @@ fn paint_background(w, h, time, theme) {
         let outside_manifest = outside_dir.join("theme.toml");
         fs::write(&outside_manifest, "[meta]\nid = \"escaped\"\nname = \"Escaped\"\n").unwrap();
         let outside_layout = outside_dir.join("layout.toml");
-        fs::write(&outside_layout, "[[shell]]\ntype = \"panel\"\nside = \"center\"\n").unwrap();
+        fs::write(&outside_layout, "[[shell]]\ntype = \"panel\"\nside = \"center\"\n[[shell.children]]\ntype = \"account\"\n[[shell.children]]\ntype = \"page_content\"\n").unwrap();
 
         // Case 1: theme.toml is a symlink pointing outside the theme dir.
         let sym_manifest_theme = themes_dir.join("sym-manifest");
@@ -1389,5 +1439,144 @@ fn paint_background(w, h, time, theme) {
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    const GOOD: &str = "[meta]\nid = 'mine'\nname = 'Mine'\n[theme]\naccent = '#112233'\n";
+
+    /// Theme `mine` in `folder`, and what a new launch makes of it.
+    fn write_theme(root: &Path, folder: &str, file: &str, content: &str) {
+        let dir = root.join("themes").join(folder);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(file), content).unwrap();
+    }
+
+    fn launch(root: &Path) -> (ThemeManager, Result<(), Error>) {
+        let mut m = ThemeManager::new(root.join("themes"), root.join("data"));
+        m.scan();
+        let res = m.restore("mine");
+        (m, res)
+    }
+
+    fn accent(m: &ThemeManager) -> Option<Color32> {
+        m.resolved.as_ref().map(|r| r.theme.accent)
+    }
+
+    #[test]
+    fn a_broken_save_keeps_the_last_good_theme_and_the_fix_is_applied() {
+        let root = temp_dir("hot-reload-error");
+        write_theme(&root, "mine", "theme.toml", GOOD);
+        let (mut m, res) = launch(&root);
+        res.unwrap();
+        let (old, new) = (Color32::from_rgb(0x11, 0x22, 0x33), Color32::from_rgb(0x44, 0x55, 0x66));
+        for (file, bad) in [("theme.toml", "[meta"), ("layout.toml", "x = ["), ("layout.toml", "[[shell]]\ntype = 'logo'\n")] {
+            write_theme(&root, "mine", file, bad);
+            m.last_mtime = Some([None; 3]);
+            assert!(m.check_hot_reload());
+            assert_eq!(accent(&m), Some(old));
+            assert_eq!(m.active_id.as_deref(), Some("mine"), "remembered");
+            assert_eq!(m.active_manifest().unwrap().meta.id, "mine", "still listed as active");
+            assert!(m.active_error.as_deref().unwrap().starts_with("mine: "), "{:?}", m.active_error);
+            assert!(!m.check_hot_reload(), "no reload while nothing changes");
+            // Reload by hand does no harm either.
+            m.scan();
+            m.scan();
+            assert_eq!((accent(&m), m.active_id.as_deref()), (Some(old), Some("mine")));
+
+            let _ = fs::remove_file(root.join("themes/mine/layout.toml"));
+            write_theme(&root, "mine", "theme.toml", &GOOD.replace("112233", "445566"));
+            m.last_mtime = Some([None; 3]);
+            assert!(m.check_hot_reload());
+            assert_eq!((accent(&m), &m.active_error), (Some(new), &None));
+
+            write_theme(&root, "mine", "theme.toml", GOOD);
+            m.scan();
+        }
+        // Deleting a broken file is a fix, also when another file is newer.
+        write_theme(&root, "mine", "layout.toml", "x = [");
+        let old_time = fs::File::options().write(true).open(root.join("themes/mine/layout.toml")).unwrap();
+        old_time.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        m.scan();
+        assert!(m.active_error.is_some() && !m.check_hot_reload());
+        fs::remove_file(root.join("themes/mine/layout.toml")).unwrap();
+        assert!(m.check_hot_reload() && m.active_error.is_none());
+        // An error in another theme doesn't change anything.
+        write_theme(&root, "other", "theme.toml", &GOOD.replace("mine", "other"));
+        write_theme(&root, "other", "layout.toml", "[[shell]]\ntype = 'logo'\n");
+        m.scan();
+        assert!(m.activate(Some("other")).is_err());
+        assert_eq!((accent(&m), m.active_id.as_deref(), &m.active_error), (Some(old), Some("mine"), &None));
+        assert_eq!(m.active_dir, Some(root.join("themes/mine")));
+        // Deleting the folder does turn the theme off.
+        fs::remove_dir_all(root.join("themes/mine")).unwrap();
+        m.scan();
+        assert!(m.active_id.is_none() && m.resolved.is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_broken_saved_theme_starts_with_the_default_look_and_recovers() {
+        for folder in ["mine", "another-folder-name"] {
+            for (file, bad) in [("theme.toml", "[meta"), ("layout.toml", "[[shell]]\ntype = 'logo'\n")] {
+                let root = temp_dir("restore-error");
+                write_theme(&root, folder, "theme.toml", GOOD);
+                write_theme(&root, folder, file, bad);
+                let (mut m, res) = launch(&root);
+                assert!(res.is_err() && m.active_error.is_some());
+                assert!(m.resolved.is_none(), "default look");
+                assert_eq!(m.active_id.as_deref(), Some("mine"), "remembered: {folder} {file}");
+                m.scan();
+                assert_eq!(m.active_id.as_deref(), Some("mine"), "also after Reload: {folder} {file}");
+                // Fixed while running, and at the next start.
+                let _ = fs::remove_file(root.join("themes").join(folder).join("layout.toml"));
+                write_theme(&root, folder, "theme.toml", GOOD);
+                m.last_mtime = Some([None; 3]);
+                if !m.check_hot_reload() {
+                    m.scan(); // The folder of an unreadable manifest is unknown.
+                }
+                assert!(m.resolved.is_some() && m.active_error.is_none());
+                assert!(launch(&root).1.is_ok());
+                fs::remove_dir_all(root).unwrap();
+            }
+        }
+        // A theme that is gone isn't asked for at every start.
+        let root = temp_dir("restore-gone");
+        let (m, res) = launch(&root);
+        assert!(res.is_err() && m.active_id.is_none() && m.active_error.is_some());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_option_that_breaks_the_layout_is_not_saved() {
+        let root = temp_dir("option-error");
+        write_theme(&root, "mine", "theme.toml", &format!("{GOOD}[options.x]\nkind = 'bool'\nlabel = 'X'\ndefault = false\n[options.x.on_overrides]\nlayout_file = 'alt.toml'\n"));
+        write_theme(&root, "mine", "alt.toml", "[[shell]]\ntype = 'logo'\n");
+        let (mut m, res) = launch(&root);
+        res.unwrap();
+        assert!(matches!(m.set_option("mine", "x", OptionValue::Bool(true)), Err(Error::InvalidLayout(_))));
+        assert!(m.resolved.is_some());
+        assert!(launch(&root).1.is_ok(), "the next start still works");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bundled_and_example_themes_pass_every_layout_check() {
+        let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/examples");
+        let mut seen = 0;
+        for dir in fs::read_dir(examples).unwrap().flatten().map(|e| e.path()).filter(|p| p.join("theme.toml").is_file()) {
+            seen += 1;
+            for file in fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()) {
+                let name = file.file_name().unwrap().to_string_lossy().into_owned();
+                if name.starts_with("layout") && name.ends_with(".toml") {
+                    LayoutTree::parse(&fs::read_to_string(&file).unwrap()).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+                }
+            }
+            let root = temp_dir("example");
+            let id = install_folder(&dir, &root.join("themes")).unwrap().id;
+            let mut m = ThemeManager::new(root.join("themes"), root.join("data"));
+            m.scan();
+            m.restore(&id).unwrap();
+            fs::remove_dir_all(root).unwrap();
+        }
+        assert!(seen >= 5);
     }
 }

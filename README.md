@@ -227,6 +227,9 @@ the main menu, and `F11` to toggle fullscreen. The preview uses your normal
 Aurora library and settings; it does not emulate Deck hardware, claim a SteamOS
 session, or activate system-level controls.
 
+If a theme or plugin makes Aurora unusable, start it with `aurora --safe-mode`:
+it goes back to the default look and runs no plugins.
+
 See [Steamworks compatibility](docs/steam-compatibility.md) for in-game API
 details and the [changelog](CHANGELOG.md) for release history.
 
