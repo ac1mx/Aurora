@@ -310,7 +310,7 @@ async fn poll(tokens: &Tokens, token: &str) -> Vec<GameEvent> {
 
 /// Steam's user-stats messages (steammessages_clientserver_userstats.proto),
 /// written out here because that .proto isn't vendored.
-mod msg {
+pub(crate) mod msg {
     #[derive(Clone, PartialEq, prost::Message)]
     pub struct GetUserStats {
         #[prost(fixed64, optional, tag = "1")]

@@ -1199,7 +1199,7 @@ impl Library {
             let note = if changing.is_some() {
                 None
             } else if waiting {
-                Some(t!("Steam hasn't confirmed this yet. Until it does, Aurora doesn't tell Steam that you're playing."))
+                Some(t!("Steam hasn't confirmed this yet. Until it does, Aurora doesn't tell Steam that you're playing and keeps your achievements on this PC."))
             } else if local {
                 Some(t!("This mark is from an older version of Aurora and Steam doesn't know about it. Aurora doesn't tell Steam that you're playing, but friends still see that you own the game and what you achieve in it, and it can't start through Steam."))
             } else if confirmed && !ctx.state.online() {

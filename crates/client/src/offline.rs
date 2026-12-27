@@ -213,6 +213,23 @@ pub struct GameStats {
     pub reset: bool,
 }
 
+impl GameStats {
+    /// There's something Steam doesn't have yet.
+    pub fn is_waiting(&self) -> bool {
+        self.reset || !self.pending.is_empty()
+    }
+
+    /// Forget what Steam now has, but not what the game stored since.
+    fn forget(&mut self, sent: &GameStats) {
+        // A reset since then dropped what was sent.
+        if (self.reset && !sent.reset) || sent.pending.keys().any(|id| !self.pending.contains_key(id)) {
+            return;
+        }
+        self.pending.retain(|id, v| sent.pending.get(id) != Some(v));
+        self.reset = false;
+    }
+}
+
 fn stats_path(steam_id: SteamId, app_id: AppId) -> PathBuf {
     dir(steam_id).join("stats").join(format!("{app_id}.json"))
 }
@@ -281,18 +298,14 @@ pub fn stats_pending(steam_id: SteamId) -> Vec<AppId> {
     entries
         .flatten()
         .filter_map(|e| e.path().file_stem()?.to_str()?.parse::<AppId>().ok())
-        .filter(|app| {
-            let g = load_stats(steam_id, *app);
-            !g.pending.is_empty() || g.reset
-        })
+        .filter(|app| load_stats(steam_id, *app).is_waiting())
         .collect()
 }
 
-/// The pending changes were sent: forget them.
-pub fn stats_sent(steam_id: SteamId, app_id: AppId) {
+/// The pending changes in `sent` are on Steam now.
+pub fn stats_sent(steam_id: SteamId, app_id: AppId, sent: &GameStats) {
     let mut g = load_stats(steam_id, app_id);
-    g.pending.clear();
-    g.reset = false;
+    g.forget(sent);
     save_stats(steam_id, app_id, &g);
 }
 
@@ -366,6 +379,22 @@ mod tests {
         assert_eq!(playtime_totals(&after), vec![(440, 180, 0), (730, 90, 90)]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stats_stored_while_older_ones_were_sent_still_wait() {
+        let stats = |reset, pending: &[(u32, u32)]| GameStats { stats: None, pending: pending.iter().copied().collect(), reset };
+        for (sent, now, left) in [
+            (stats(true, &[(1, 5)]), stats(true, &[(1, 5)]), stats(false, &[])),
+            (stats(false, &[(1, 5), (2, 7)]), stats(false, &[(1, 6), (2, 7), (3, 1)]), stats(false, &[(1, 6), (3, 1)])),
+            // Reset in the meantime.
+            (stats(false, &[(1, 5)]), stats(true, &[(1, 5)]), stats(true, &[(1, 5)])),
+            (stats(true, &[(1, 5), (2, 7)]), stats(true, &[(1, 5)]), stats(true, &[(1, 5)])),
+        ] {
+            let mut g = now;
+            g.forget(&sent);
+            assert_eq!((g.reset, g.pending), (left.reset, left.pending));
+        }
     }
 
     #[test]

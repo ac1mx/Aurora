@@ -4131,12 +4131,34 @@ impl Online {
             Request::UserStats { steam_id } => {
                 let language = self.ipc_session(app_id).game_language;
                 tokio::spawn(async move {
-                    let result = crate::ipc::user_stats(&conn, app_id, steam_id, &language).await;
+                    let mut result = crate::ipc::user_stats(&conn, app_id, steam_id, &language).await;
+                    // With what the game stored that Steam doesn't have yet.
+                    let mut cached = offline::load_stats(me, app_id);
+                    if steam_id == me && cached.is_waiting() && let Ok(s) = &mut result {
+                        cached.stats = Some(std::mem::take(s));
+                        *s = offline::offline_view(&cached).unwrap_or_default();
+                    }
                     let _ = reply.send(Reply::Stats { result });
                 });
             }
+            // Not yet private on Steam: sent once it is.
+            Request::StoreStats { stats, crc, reset } if self.held_private(app_id) => {
+                offline::store_offline(me, app_id, &stats, reset);
+                tracing::info!("game {app_id} stored {} stat(s), kept until Steam has it as private", stats.len());
+                let _ = reply.send(Reply::Stored { eresult: eresult::OK, crc });
+            }
             Request::StoreStats { stats, crc, reset } => {
                 tokio::spawn(async move {
+                    let _one = SENDING_STATS.lock().await;
+                    // Older ones that wait here go along, or they would
+                    // overwrite these later.
+                    if offline::load_stats(me, app_id).is_waiting() {
+                        offline::store_offline(me, app_id, &stats, reset);
+                        if let Some(crc) = send_offline_stats(&conn, me, app_id).await {
+                            let _ = reply.send(Reply::Stored { eresult: eresult::OK, crc });
+                            return;
+                        }
+                    }
                     let (mut eresult, crc) = crate::ipc::store_stats(&conn, app_id, me, &stats, crc, reset).await;
                     tracing::info!("game {app_id} stored {} stat(s): result {eresult}", stats.len());
                     if eresult == 3 {
@@ -4712,6 +4734,12 @@ impl Online {
         !self.private_apps.contains(&app_id) && (marks.waiting.contains(&app_id) || marks.local.contains(&app_id))
     }
 
+    /// To be private on Steam, but not there yet: its play time and stats wait
+    /// here until then.
+    fn held_private(&self, app_id: AppId) -> bool {
+        !self.private_apps.contains(&app_id) && crate::privacy::marks(self.me).waiting.contains(&app_id)
+    }
+
     /// The games Steam may be told about. Confirmed private ones are
     /// included: Steam hides those itself and still counts their play time.
     fn visible_playing(&self) -> Vec<(AppId, u32)> {
@@ -4778,6 +4806,9 @@ impl Online {
             self.sync_playing_presence();
         }
         sink(Event::PrivateApps { steam_id: self.me, apps: self.private_apps.clone() });
+        // What was held back for a game Steam now has as private, or that
+        // isn't meant to be any more.
+        self.flush_offline(sink);
     }
 
     /// Report all Aurora-tracked playing games and re-upload their cached
@@ -4930,14 +4961,18 @@ impl Online {
         }
     }
 
-    /// Back online: send play time and game stats recorded while offline.
+    /// Back online: send play time and game stats recorded while offline, but
+    /// not of games that are still to become private on Steam.
     fn flush_offline(&self, sink: &Sink) {
-        let (conn, sink, me) = (self.conn.clone(), sink.clone(), self.me);
-        let hold = crate::privacy::marks(me).waiting;
+        // One after the other: two at once would both send the same sessions.
+        static FLUSHING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let (conn, sink, me, confirmed) = (self.conn.clone(), sink.clone(), self.me, self.private_apps.clone());
         tokio::spawn(async move {
+            let _one = FLUSHING.lock().await;
+            // The mark goes a little after Steam's list has the game.
+            let held = |app_id: AppId| !confirmed.contains(&app_id) && crate::privacy::marks(me).waiting.contains(&app_id);
             let mut sessions = offline::play_sessions(me);
-            // Not yet private on Steam: sent at a later sign-in.
-            sessions.retain(|s| !hold.contains(&s.app_id));
+            sessions.retain(|s| !held(s.app_id));
             if offline::SEND_TO_STEAM {
                 if let Some((req, unsent)) = build_disconnected_playtime_request(me, &sessions) {
                     // What Steam's own client sends for time played while disconnected.
@@ -4953,7 +4988,10 @@ impl Online {
             }
             if offline::SEND_TO_STEAM {
                 for app_id in offline::stats_pending(me) {
-                    send_offline_stats(&conn, me, app_id).await;
+                    let _one = SENDING_STATS.lock().await;
+                    if !held(app_id) {
+                        send_offline_stats(&conn, me, app_id).await;
+                    }
                 }
             }
         });
@@ -5004,15 +5042,22 @@ fn build_disconnected_playtime_request(
     Some((req, unsent))
 }
 
-/// Send stats and achievements a game stored while offline.
-async fn send_offline_stats(conn: &Connection, me: SteamId, app_id: AppId) {
+/// Held while a game's stats go to Steam, so older values never arrive last.
+static SENDING_STATS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Send stats and achievements a game stored while offline. `None` if Steam
+/// didn't take them, else its new checksum of the stats.
+async fn send_offline_stats(conn: &Connection, me: SteamId, app_id: AppId) -> Option<u32> {
     let pending = offline::load_stats(me, app_id);
-    if pending.pending.is_empty() && !pending.reset {
-        return;
+    if !pending.is_waiting() {
+        return None;
     }
     let current = match crate::ipc::user_stats(conn, app_id, me, "english").await {
         Ok(s) => s,
-        Err(e) => return tracing::warn!("offline stats of {app_id} not sent: {e}"),
+        Err(e) => {
+            tracing::warn!("offline stats of {app_id} not sent: {e}");
+            return None;
+        }
     };
     let values: Vec<(u32, u32)> = pending
         .pending
@@ -5023,15 +5068,17 @@ async fn send_offline_stats(conn: &Connection, me: SteamId, app_id: AppId) {
             _ => (id, v),
         })
         .collect();
-    let (result, _) = crate::ipc::store_stats(conn, app_id, me, &values, current.crc, pending.reset).await;
+    let (result, crc) = crate::ipc::store_stats(conn, app_id, me, &values, current.crc, pending.reset).await;
     if result == eresult::OK {
         tracing::info!("sent {} stat(s) of {app_id} stored while offline", values.len());
-        offline::stats_sent(me, app_id);
+        offline::stats_sent(me, app_id, &pending);
         if let Ok(fresh) = crate::ipc::user_stats(conn, app_id, me, "english").await {
             offline::remember_stats(me, app_id, &fresh);
         }
+        Some(crc)
     } else {
         tracing::warn!("Steam didn't take the offline stats of {app_id}: result {result}");
+        None
     }
 }
 
@@ -5701,10 +5748,41 @@ mod reorder_tests {
         assert_eq!(old.active().map(|a| a.0), Some(4));
     }
 
+    /// Accept play time and stats until nothing more comes. Returns the games
+    /// of each play time call, and (game, value) of each stats one.
+    async fn answer_like_steam(conn: &net::Connection, rx: &mut tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>) -> (Vec<Vec<u32>>, Vec<(u64, u32)>) {
+        use crate::ipc::msg;
+        let (mut played, mut stored) = (Vec::new(), Vec::new());
+        while let Ok(Some(raw)) = tokio::time::timeout(std::time::Duration::from_millis(300), rx.recv()).await {
+            let p = net::Packet::decode(&raw).unwrap().unwrap();
+            let header = proto::CMsgProtoBufHeader { jobid_target: p.header.jobid_source, eresult: Some(1), ..Default::default() };
+            // Time for another send to overlap.
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let raw = match p.emsg {
+                818 => net::Packet::encode(819, &header, &msg::GetUserStatsResponse { eresult: Some(1), ..Default::default() }),
+                5466 => {
+                    let req: msg::StoreUserStats2 = p.body().unwrap();
+                    stored.push((req.game_id.unwrap(), req.stats[0].stat_value.unwrap()));
+                    net::Packet::encode(5467, &header, &msg::StoreUserStatsResponse { eresult: Some(1), ..Default::default() })
+                }
+                _ if p.header.target_job_name() == "Player.RecordDisconnectedPlaytime#1" => {
+                    let req: super::CPlayerRecordDisconnectedPlaytimeRequest = p.body().unwrap();
+                    played.push(req.play_sessions.iter().map(|s| s.appid()).collect());
+                    net::Packet::encode(net::emsg::SERVICE_METHOD_RESPONSE, &header, &super::CPlayerRecordDisconnectedPlaytimeResponse::default())
+                }
+                _ => continue,
+            };
+            conn.answer(net::Packet::decode(&raw).unwrap().unwrap());
+        }
+        (played, stored)
+    }
+
     #[tokio::test]
     async fn presence_resync_and_playing_session_state_unblock() {
         let me: model::SteamId = 76561198000000123;
         let friend: model::SteamId = 76561198000000999;
+        // Left by a run that failed.
+        let _ = std::fs::remove_dir_all(crate::offline::dir(me));
         let (conn, mut rx) = net::Connection::loopback();
         conn.set_session(me, 77);
         let (ipc, _ipc_rx) = crate::ipc::Server::start();
@@ -5818,6 +5896,42 @@ mod reorder_tests {
         st.sync_playing_presence();
         assert_eq!(reported(&next(&mut rx)), [440]);
         assert!(rx.try_recv().is_err());
+
+        // Play time and achievements of a game that waits for Steam's list
+        // are kept, and sent once when it's there.
+        mark(me, &[730], &[]);
+        let session = |app_id, start| crate::offline::PlaySession { app_id, start, seconds: 60, offline: true, reported: false };
+        crate::offline::record_play(me, session(730, 1));
+        crate::offline::record_play(me, session(570, 2));
+        crate::offline::store_offline(me, 570, &[(1, 7)], false);
+        let store = |value: u32| {
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            let req = crate::ipc::protocol::Request::StoreStats { stats: vec![(1, value)], crc: 9, reset: false };
+            (crate::ipc::Call { app_id: 730, pid: 1234, token: String::new(), req, reply }, answer)
+        };
+        while rx.try_recv().is_ok() {}
+        st.private_apps.clear();
+        let (call, answer) = store(5);
+        st.ipc_call(call, &sink);
+        tokio::task::yield_now().await;
+        assert!(rx.try_recv().is_err(), "kept back");
+        assert!(matches!(answer.await, Ok(crate::ipc::protocol::Reply::Stored { eresult: 1, .. })), "the game is told it worked");
+        st.flush_offline(&sink);
+        assert_eq!(answer_like_steam(&conn, &mut rx).await, (vec![vec![570]], vec![(570, 7)]));
+
+        // Steam's list has it now, while another send starts too, and the
+        // game stores something newer.
+        st.private_update(crate::privacy::Update { generation: st.generation, list: Some([730].into()), change: None, signed_in: false }, &sink);
+        st.flush_offline(&sink);
+        let (call, answer) = store(6);
+        st.ipc_call(call, &sink);
+        let (played, stored) = answer_like_steam(&conn, &mut rx).await;
+        assert_eq!(played, [[730]], "once");
+        assert_eq!(stored.last(), Some(&(730, 6)), "the newest arrives last: {stored:?}");
+        assert!(matches!(answer.await, Ok(crate::ipc::protocol::Reply::Stored { eresult: 1, .. })));
+        assert!(crate::offline::stats_pending(me).is_empty());
+        assert!(crate::offline::play_sessions(me).iter().all(|s| s.reported));
+        let _ = std::fs::remove_dir_all(crate::offline::dir(me));
         crate::privacy::set_private_marks(Default::default());
     }
 }

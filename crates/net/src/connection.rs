@@ -137,6 +137,13 @@ impl Connection {
         (conn, rx)
     }
 
+    /// Take `packet` as if the server had sent it to a pending request, for
+    /// tests with [`loopback`](Self::loopback).
+    #[doc(hidden)]
+    pub fn answer(&self, packet: Packet) {
+        self.inner.route(packet, &mpsc::unbounded_channel().0);
+    }
+
     pub fn endpoint(&self) -> &str {
         &self.inner.endpoint
     }
