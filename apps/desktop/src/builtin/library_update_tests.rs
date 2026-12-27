@@ -292,7 +292,7 @@ fn launching_updates_the_game_first_and_then_starts_it() {
     w.call(|lib, cx| lib.run_main_action(cx, 10));
     let sent = w.sent();
     assert!(sent.iter().any(|c| matches!(c, Command::Install(r) if r.app_id == 10)));
-    assert!(sent.iter().any(|c| matches!(c, Command::ReorderDownloads(o) if o == &[10])));
+    assert!(sent.iter().any(|c| matches!(c, Command::DownloadFirst { app_id: 10 })));
     assert!(launched(&sent).is_empty());
     w.downloading(10, DownloadPhase::Downloading);
     assert!(launched(&w.sent()).is_empty());
@@ -326,22 +326,45 @@ fn launching_starts_the_game_as_it_is_when_it_cant_be_updated() {
     assert_eq!(play(&mut w, 10), [10], "offline");
 }
 
-#[test]
-fn a_launch_whose_update_left_the_queue_is_forgotten() {
-    let mut w = World::new("forget", &[10]);
-    w.check(&[(10, 6)]);
+/// Game 20 downloads; 10 has an update and is played.
+fn queued_launch(name: &str) -> World {
+    let mut w = World::new(name, &[10, 20]);
+    w.check(&[(10, 6), (20, 5)]);
+    w.downloading(20, DownloadPhase::Downloading);
     let dir = w.root.clone();
     w.call(|lib, cx| lib.launch_or_notice(cx, 10, dir, Default::default()));
+    let sent = w.sent();
+    assert!(launched(&sent).is_empty());
+    assert!(sent.iter().any(|c| matches!(c, Command::DownloadFirst { app_id: 10 })));
     w.send(Event::DownloadQueue(vec![10]));
-    w.call(|lib, _| {
-        for l in lib.launch_after_update.values_mut() {
-            l.2 = l.2.checked_sub(std::time::Duration::from_secs(60)).unwrap();
-        }
-    });
-    w.send(Event::DownloadQueue(vec![10]));
-    assert!(w.call(|lib, _| lib.launch_after_update.contains_key(&10)));
+    w
+}
+
+#[test]
+fn a_launch_whose_update_waited_in_the_queue_still_happens() {
+    let mut w = queued_launch("waited");
+    // As the engine reports it: out of the queue, then running a moment later.
+    w.send(Event::DownloadQueue(vec![20]));
+    w.send(Event::GameStopped { app_id: 99 });
+    w.downloading(10, DownloadPhase::Downloading);
+    w.send(Event::DownloadFinished { app_id: 10, result: Ok(String::new()) });
+    assert_eq!(launched(&w.sent()), [10]);
+}
+
+#[test]
+fn a_queued_update_the_player_removes_doesnt_hold_the_game_back() {
+    let mut w = queued_launch("removed");
     w.send(Event::DownloadQueue(vec![]));
-    assert!(w.call(|lib, _| lib.launch_after_update.is_empty()));
+    w.send(Event::DownloadRemoved { app_id: 10 });
+    // Not queued again by itself either.
+    w.send(Event::UpdateWindow { open: true });
+    assert!(w.auto().is_empty());
+    let dir = w.root.clone();
+    w.call(|lib, cx| lib.launch_or_notice(cx, 10, dir, Default::default()));
+    assert_eq!(launched(&w.sent()), [10], "it starts as it is");
+    // Updated by hand later, it doesn't start by itself.
+    w.send(Event::DownloadFinished { app_id: 10, result: Ok(String::new()) });
+    assert!(launched(&w.sent()).is_empty());
 }
 
 #[test]

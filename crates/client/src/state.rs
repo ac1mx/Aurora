@@ -796,6 +796,7 @@ impl State {
                 });
                 self.download_queue = q.clone();
             }
+            Event::DownloadRemoved { .. } => {}
             Event::UpdateWindow { open } => self.update_window = Some(*open),
             Event::VerifyFinished { app_id, .. } => {
                 if self.downloads.get(app_id).is_some_and(|d| d.verifying()) {

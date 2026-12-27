@@ -1789,19 +1789,8 @@ async fn online(
                         st.restore_downloads(sink, &dl_tx);
                     }
                 }
-                Some(Command::CancelDownload { app_id }) => {
-                    st.queue.retain(|q| q.app_id != app_id);
-                    st.gate.auto.remove(&app_id);
-                    st.with_progress(app_id, |p| {
-                        p.keep.store(false, std::sync::atomic::Ordering::Relaxed);
-                        p.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                    });
-                    if st.active_req.as_ref().is_some_and(|r| r.app_id == app_id) {
-                        st.active_req = None;
-                    }
-                    st.save_downloads();
-                    sink(Event::DownloadQueue(st.queue.iter().map(|q| q.app_id).collect()));
-                }
+                Some(Command::CancelDownload { app_id }) => st.cancel_download(app_id, sink),
+                Some(Command::DownloadFirst { app_id }) => st.download_first(app_id, sink),
                 Some(Command::ReorderDownloads(order)) => {
                     st.queue = reorder(std::mem::take(&mut st.queue), &order);
                     st.save_downloads();
@@ -2639,10 +2628,57 @@ impl Online {
         self.queue.insert(at, req);
     }
 
+    fn cancel_download(&mut self, app_id: AppId, sink: &Sink) {
+        let queued = self.queue.len();
+        self.queue.retain(|q| q.app_id != app_id);
+        let removed = self.queue.len() != queued;
+        self.gate.auto.remove(&app_id);
+        self.gate.keep_paused.remove(&app_id);
+        if self.gate.first == Some(app_id) {
+            self.gate.first = None;
+        }
+        let running = self.active.as_ref().is_some_and(|(id, _)| *id == app_id);
+        self.with_progress(app_id, |p| {
+            p.keep.store(false, std::sync::atomic::Ordering::Relaxed);
+            p.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        if self.active_req.as_ref().is_some_and(|r| r.app_id == app_id) {
+            self.active_req = None;
+        }
+        self.save_downloads();
+        sink(Event::DownloadQueue(self.queue.iter().map(|q| q.app_id).collect()));
+        if removed && !running {
+            sink(Event::DownloadRemoved { app_id });
+        }
+    }
+
+    /// Run this queued download next. The running one goes back to the queue
+    /// right after it, with what it has.
+    fn download_first(&mut self, app_id: AppId, sink: &Sink) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.queue.iter().any(|q| q.app_id == app_id) {
+            return;
+        }
+        self.start_by_hand(app_id);
+        self.queue = reorder(std::mem::take(&mut self.queue), &[app_id]);
+        self.gate.first = Some(app_id);
+        if let Some((_, p)) = &self.active
+            && self.link == Link::Online
+            && self.apps_fresh
+            && !p.cancel.load(Relaxed)
+        {
+            p.keep.store(true, Relaxed);
+            p.cancel.store(true, Relaxed);
+        }
+        self.save_downloads();
+        sink(Event::DownloadQueue(self.queue.iter().map(|q| q.app_id).collect()));
+    }
+
     /// The player asked for this download: it doesn't wait for the schedule
     /// or for the game being played.
     fn start_by_hand(&mut self, app_id: AppId) {
         self.gate.auto.remove(&app_id);
+        self.gate.keep_paused.remove(&app_id);
         if !self.running.is_empty() {
             self.gate.forced.insert(app_id);
         }
@@ -2700,16 +2736,24 @@ impl Online {
     }
 
     /// The running download ended. True when it only made way for another
-    /// while a game runs: it is first in the queue again.
+    /// (while a game runs, or for one the player waits for): it is first in
+    /// the queue again, or right after the one the player waits for.
     fn back_to_queue(&mut self, result: &Result<String, String>) -> bool {
-        let made_way = self.active.take().is_some_and(|(_, p)| p.keep.load(std::sync::atomic::Ordering::Relaxed));
+        let (made_way, paused) = self.active.take().map_or((false, false), |(_, p)| {
+            (p.keep.load(std::sync::atomic::Ordering::Relaxed), p.paused.load(std::sync::atomic::Ordering::Relaxed))
+        });
+        let by_player = paused && !self.auto_paused && !self.gate.paused_for_game;
         let req = self.active_req.take();
         self.auto_paused = false;
         self.gate.paused_for_game = false;
         match req {
             Some(req) if made_way && result.is_err() => {
                 if !self.queue.iter().any(|q| q.app_id == req.app_id) {
-                    self.queue.push_front(req);
+                    if by_player {
+                        self.gate.keep_paused.insert(req.app_id);
+                    }
+                    let after = self.queue.front().is_some_and(|q| self.gate.first == Some(q.app_id));
+                    self.queue.insert(usize::from(after), req);
                 }
                 true
             }
@@ -2756,6 +2800,9 @@ impl Online {
         // Under way: it carries on when the update window closes, like Steam.
         self.gate.auto.remove(&app_id);
         self.gate.paused_for_game = false;
+        if self.gate.first == Some(app_id) {
+            self.gate.first = None;
+        }
         let Some(app) = self.apps.get(&app_id).cloned() else {
             let _ = done.send((app_id, Err("Your library is still loading. Try again in a moment.".into())));
             return;
@@ -2766,6 +2813,7 @@ impl Online {
         let progress = std::sync::Arc::new(depot::Progress::default());
         progress.limit_kbps.store(self.limit_kbps, std::sync::atomic::Ordering::Relaxed);
         progress.concurrency.store(self.concurrency, std::sync::atomic::Ordering::Relaxed);
+        progress.paused.store(self.gate.keep_paused.remove(&app_id), std::sync::atomic::Ordering::Relaxed);
         self.active = Some((app_id, progress.clone()));
         let owned: std::collections::HashSet<AppId> = self.apps.keys().copied().collect();
         let (conn, cell, me, done, sink2) = (self.conn.clone(), self.download_cell.unwrap_or(self.cell_id), self.me, done.clone(), sink.clone());
@@ -5338,6 +5386,45 @@ mod reorder_tests {
         d.st.running.clear();
         d.gate();
         assert_eq!((d.active(), d.queue()), (Some((1, false, false)), vec![2]));
+    }
+
+    #[tokio::test]
+    async fn a_download_the_player_waits_for_goes_before_the_running_one() {
+        let mut d = Downloads::new(9_000_000_007);
+        for id in [1, 2, 3] {
+            d.add(id);
+        }
+        d.st.download_first(3, &d.sink);
+        assert_eq!((d.active(), d.queue()), (Some((1, false, true)), vec![3, 2]));
+        assert!(d.ended(), "not reported as a failed download");
+        assert_eq!((d.active(), d.queue()), (Some((3, false, false)), vec![1, 2]));
+        assert!(!d.ended());
+        assert_eq!((d.active(), d.queue()), (Some((1, false, false)), vec![2]));
+        // One the player paused makes way too, and is still paused after it.
+        d.st.with_progress(1, |p| p.paused.store(true, std::sync::atomic::Ordering::Relaxed));
+        d.st.download_first(2, &d.sink);
+        assert!(d.ended());
+        assert_eq!((d.active(), d.queue()), (Some((2, false, false)), vec![1]));
+        assert!(!d.ended());
+        assert_eq!(d.active(), Some((1, true, false)));
+        // Running already: nothing to do.
+        d.st.download_first(1, &d.sink);
+        assert_eq!(d.active(), Some((1, true, false)));
+    }
+
+    #[tokio::test]
+    async fn only_a_download_that_hadnt_started_is_reported_as_removed() {
+        let mut d = Downloads::new(9_000_000_008);
+        d.add(1);
+        d.add(2);
+        let removed = |d: &Downloads| d.events.lock().unwrap().iter().filter_map(|e| if let crate::Event::DownloadRemoved { app_id } = e { Some(*app_id) } else { None }).collect::<Vec<_>>();
+        d.st.cancel_download(1, &d.sink);
+        assert!(!d.ended(), "ends as cancelled");
+        assert_eq!(d.active().map(|a| a.0), Some(2));
+        d.add(3);
+        assert!(removed(&d).is_empty());
+        d.st.cancel_download(3, &d.sink);
+        assert_eq!(removed(&d), [3]);
     }
 
     #[tokio::test]

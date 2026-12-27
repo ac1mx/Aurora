@@ -94,6 +94,10 @@ pub(crate) struct Gate {
     pub forced: BTreeSet<AppId>,
     /// The running download was paused because a game runs.
     pub paused_for_game: bool,
+    /// The download the player waits for: the running one makes way for it.
+    pub first: Option<AppId>,
+    /// Paused by the player when they made way: they come back paused.
+    pub keep_paused: BTreeSet<AppId>,
 }
 
 impl Gate {

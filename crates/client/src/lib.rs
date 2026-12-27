@@ -348,6 +348,9 @@ pub enum Command {
     /// Put the queued downloads in this order (games left out keep their
     /// place after the ones listed). The running download isn't touched.
     ReorderDownloads(Vec<AppId>),
+    /// The player waits for this queued download: it goes before the running
+    /// one, which carries on after it.
+    DownloadFirst { app_id: AppId },
     /// Whether downloads may resume by themselves on startup ("Automatic
     /// updates"). Sent at launch and whenever the setting changes.
     SetAutoDownloads(bool),
@@ -553,6 +556,7 @@ impl std::fmt::Debug for Command {
             Command::ResumeDownload { app_id } => f.debug_struct("ResumeDownload").field("app_id", app_id).finish(),
             Command::CancelDownload { app_id } => f.debug_struct("CancelDownload").field("app_id", app_id).finish(),
             Command::ReorderDownloads(ids) => f.debug_tuple("ReorderDownloads").field(ids).finish(),
+            Command::DownloadFirst { app_id } => f.debug_struct("DownloadFirst").field("app_id", app_id).finish(),
             Command::SetAutoDownloads(on) => f.debug_tuple("SetAutoDownloads").field(on).finish(),
             Command::ProbeRegions => f.write_str("ProbeRegions"),
             Command::DownloadRegion { cell_id, host } => f.debug_struct("DownloadRegion").field("cell_id", cell_id).field("host", host).finish(),
@@ -776,6 +780,9 @@ pub enum Event {
     /// Download regions, fastest first.
     Regions(Vec<model::DownloadRegion>),
     DownloadQueue(Vec<AppId>),
+    /// The player took a download out of the queue before it started. (One
+    /// that was running ends with [`Event::DownloadFinished`].)
+    DownloadRemoved { app_id: AppId },
     /// Automatic updates may start now, or have to wait for the update
     /// schedule. Sent for every new policy and when the hour changes it.
     UpdateWindow { open: bool },

@@ -362,8 +362,8 @@ pub struct Library {
     /// Updates that failed or were cancelled: launching the game doesn't try
     /// this build again, it just starts.
     update_failed: HashMap<AppId, u64>,
-    /// Games that start once their update is in (and since when).
-    launch_after_update: HashMap<AppId, (PathBuf, client::LaunchArgs, std::time::Instant)>,
+    /// Games that start once their update is in.
+    launch_after_update: HashMap<AppId, (PathBuf, client::LaunchArgs)>,
     /// Games whose cloud usage was looked up this session.
     cloud_checked: BTreeSet<AppId>,
     /// Steam Cloud file list shown in Properties for this game.
@@ -464,7 +464,6 @@ impl Extension for Library {
         }
         // An uninstall can end while another page is open.
         self.finish_uninstalls(ctx);
-        self.forget_cancelled_launches(ctx, event);
         if let Some(r) = &mut self.reviews {
             r.on_event(event, ctx);
         }
@@ -519,6 +518,7 @@ impl Extension for Library {
                 ctx.send(Command::LoadPlayerGames { steam_id: *steam_id, language: i18n::language().steam_name().into() });
             }
             client::Event::LoggedOut { .. } => {
+                self.launch_after_update.clear();
                 self.family_loading = false;
                 self.preferred_copy = None;
                 self.pending_preferred_copy = None;
@@ -547,6 +547,13 @@ impl Extension for Library {
                 self.builds.clear();
                 self.record_quiet_builds(ctx);
                 self.auto_update(ctx);
+            }
+            // Taken out of the queue: like a cancelled download.
+            client::Event::DownloadRemoved { app_id } => {
+                let build = self.newest_build(ctx, *app_id);
+                self.auto_tried.insert(*app_id, build);
+                self.update_failed.insert(*app_id, build);
+                self.launch_after_update.remove(app_id);
             }
             client::Event::UpdateWindow { open } => {
                 if !open {
@@ -619,7 +626,7 @@ impl Extension for Library {
                         self.shortcut_for_finished(ctx, *app_id);
                         match launch {
                             // Not on top of another game started meanwhile.
-                            Some((dir, args, _)) if ctx.state.playing.is_none() && ctx.state.launching.is_none() => {
+                            Some((dir, args)) if ctx.state.playing.is_none() && ctx.state.launching.is_none() => {
                                 self.start_or_notice(ctx, *app_id, dir, args);
                             }
                             _ => ctx.toast(t!("{name} is ready to play", name = ctx.state.app_name(*app_id).unwrap_or_default())),
@@ -1434,22 +1441,12 @@ impl Library {
         }
         if active.is_none() {
             // The player waits for this one.
-            ctx.send(Command::ReorderDownloads(vec![id]));
+            ctx.send(Command::DownloadFirst { app_id: id });
         }
-        self.launch_after_update.insert(id, (install_dir.to_path_buf(), args.clone(), std::time::Instant::now()));
+        self.launch_after_update.insert(id, (install_dir.to_path_buf(), args.clone()));
         let name = ctx.state.app_name(id).map(String::from).unwrap_or(g.name);
         ctx.toast(t!("{name} is updating and starts when that's done", name = name));
         true
-    }
-
-    /// An update cancelled while it was queued ends without a report: don't
-    /// start the game when some later update of it finishes. (A new download
-    /// shows up in the queue or as running within seconds.)
-    fn forget_cancelled_launches(&mut self, ctx: &Ctx, event: &client::Event) {
-        let ended = |id: AppId| matches!(event, client::Event::DownloadFinished { app_id, .. } if *app_id == id);
-        self.launch_after_update.retain(|id, (_, _, at)| {
-            at.elapsed().as_secs() < 10 || ended(*id) || matches!(setup_state(ctx, *id, true), Setup::Downloading(_) | Setup::Queued)
-        });
     }
 
     fn filtered<'a>(&self, ctx: &'a Ctx) -> Vec<Entry<'a>> {
