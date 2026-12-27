@@ -57,7 +57,32 @@ enum View {
     Cart,
 }
 
+/// The last content-ratings request failed: ask again at `retry_at`.
+struct RatingsFailure {
+    error: String,
+    tries: u32,
+    retry_at: std::time::Instant,
+}
+
+/// How long to wait after the `tries`th failure in a row: 5 s, doubling up to 5 min.
+fn ratings_retry_after(tries: u32) -> std::time::Duration {
+    std::time::Duration::from_secs((5u64 << tries.saturating_sub(1).min(6)).min(300))
+}
+
+/// Why something didn't load, with "Try again". True when it was clicked.
+fn failed(ui: &mut Ui, t: &Theme, title: &str, error: &str) -> bool {
+    w::empty(ui, t, icons::WARNING, title, &i18n::tr_dyn(error));
+    ui.add_space(12.0);
+    ui.vertical_centered(|ui| w::button(ui, t, Some(icons::REFRESH), t!("Try again"), w::Kind::Secondary, w::Size::Md).clicked()).inner
+}
+
+fn has_failed<T>(slot: &Shared<T>) -> bool {
+    matches!(&*slot.lock().unwrap(), Load::Failed(_))
+}
+
 pub struct Store {
+    /// The account signed in (0 = none).
+    account: model::SteamId,
     /// A game's reviews (read, or write your own).
     reviews: Option<super::reviews::ReviewWindow>,
     /// The personal picks were asked for (once per sign-in).
@@ -91,6 +116,7 @@ pub struct Store {
     ratings: Arc<Mutex<HashMap<AppId, Vec<u32>>>>,
     ratings_pending: Vec<AppId>,
     ratings_busy: Arc<Mutex<bool>>,
+    ratings_failed: Arc<Mutex<Option<RatingsFailure>>>,
     /// Steam "AI Generated Content Disclosure" text per app (from the same batches).
     ai_notes: Arc<Mutex<HashMap<AppId, String>>>,
     /// Apps the AI Check curators flag for undisclosed AI content.
@@ -150,6 +176,9 @@ pub struct Store {
     price_log: std::collections::BTreeMap<AppId, Vec<(u64, u64)>>,
     price_log_dirty: bool,
     lists_requested: bool,
+    /// The wishlist or cart was asked for and hasn't been answered.
+    wishlist_asked: bool,
+    cart_asked: bool,
     /// Big Picture's search, kept apart from the store page's own.
     tv_search: Option<(String, Shared<Vec<Item>>)>,
 }
@@ -185,6 +214,7 @@ fn unix_now() -> u64 {
 impl Store {
     pub fn new(rt: tokio::runtime::Handle, egui: egui::Context) -> Self {
         Self {
+            account: 0,
             reviews: None,
             recs_asked: false,
             recs: None,
@@ -202,6 +232,7 @@ impl Store {
             ratings: Default::default(),
             ratings_pending: Vec::new(),
             ratings_busy: Default::default(),
+            ratings_failed: Default::default(),
             ai_notes: Default::default(),
             ai_flagged: Default::default(),
             hidden: [3, 4].into_iter().collect(),
@@ -238,6 +269,8 @@ impl Store {
             price_log: Default::default(),
             price_log_dirty: false,
             lists_requested: false,
+            wishlist_asked: false,
+            cart_asked: false,
             tv_search: None,
             search: None,
             view: View::Home,
@@ -260,6 +293,8 @@ impl Store {
             let r = fut.await;
             *out.lock().unwrap() = match r {
                 Ok(v) => Load::Ready(v),
+                // Without the address: it's long, encoded, and can hold a key.
+                Err(store::Error::Http(e)) => Load::Failed(store::Error::Http(e.without_url()).to_string()),
                 Err(e) => Load::Failed(e.to_string()),
             };
             ctx.request_repaint();
@@ -299,6 +334,69 @@ impl Store {
         let api = self.api.clone();
         let slot = self.fetch(async move { api.refresh_details(id).await.map(Arc::new) });
         self.details.insert(id, slot);
+        if self.browse.get(&id).is_some_and(has_failed) {
+            self.browse.remove(&id);
+        }
+        self.retry_ratings();
+    }
+
+    /// Ask for content ratings now instead of waiting out the last failure.
+    fn retry_ratings(&mut self) {
+        *self.ratings_failed.lock().unwrap() = None;
+    }
+
+    /// Why content ratings aren't loading, while they aren't.
+    fn ratings_error(&self) -> Option<String> {
+        self.ratings_failed.lock().unwrap().as_ref().map(|f| f.error.clone())
+    }
+
+    /// Big Picture's "Try again" for the front page and search.
+    pub(crate) fn retry_front(&mut self) {
+        self.front = None;
+    }
+
+    pub(crate) fn retry_search(&mut self) {
+        self.tv_search = None;
+    }
+
+    /// Opening a page again asks again for what didn't load last time.
+    fn forget_failed(&mut self, view: &View) {
+        match view {
+            View::Home => {
+                self.front.take_if(|s| has_failed(s));
+                self.recs.take_if(|(_, s)| has_failed(s));
+            }
+            View::App(id) => {
+                if self.details.get(id).is_some_and(has_failed) {
+                    self.details.remove(id);
+                }
+                if self.browse.get(id).is_some_and(has_failed) {
+                    self.browse.remove(id);
+                }
+                if self.history.get(id).is_some_and(has_failed) {
+                    self.history.remove(id);
+                }
+            }
+            View::Section(_) | View::Browse => {
+                self.query.take_if(|(_, _, s)| has_failed(s));
+                self.recs.take_if(|(_, s)| has_failed(s));
+            }
+            View::Wishlist => {
+                self.wish_items.take_if(|(_, s)| has_failed(s));
+            }
+            View::Cart => {
+                self.cart_names.take_if(|(_, s)| has_failed(s));
+            }
+            View::Points => self.points_retry(),
+            // These ask every time they open.
+            View::Search(_) | View::Creator(..) | View::Discovery(_) => {}
+        }
+    }
+
+    /// The currency store prices are in: the wallet's, or that of the
+    /// country the store is loaded for.
+    fn price_currency(&self, ctx: &Ctx) -> i32 {
+        ctx.state.wallet.map(|w| w.1).filter(|c| *c > 0).or_else(|| model::country_currency(&self.locale.0)).unwrap_or(1)
     }
 
     fn browse_info(&mut self, id: AppId) -> Option<Arc<BrowseInfo>> {
@@ -401,6 +499,12 @@ impl Store {
             self.query = None;
             self.tv_search = None;
             self.tags = None;
+            // A price limit is an amount in the old currency.
+            if self.filters.max_price.take().is_some() {
+                self.browse_page = 0;
+            }
+            self.wish.max_price = self.wish.max_price.filter(|p| *p == 0);
+            self.wish_items = None;
             self.invalidate_ratings();
         }
         true
@@ -484,6 +588,7 @@ impl Store {
         self.ai_notes = Default::default();
         self.ratings_pending.clear();
         self.ratings_busy = Default::default();
+        self.ratings_failed = Default::default();
     }
 
     /// Fetch content descriptors for everything that asked this frame.
@@ -500,10 +605,20 @@ impl Store {
         if count == 0 {
             return;
         }
+        // The last request failed: every frame asks for the same games again,
+        // so wait before trying.
+        if let Some(f) = &*self.ratings_failed.lock().unwrap() {
+            let wait = f.retry_at.saturating_duration_since(std::time::Instant::now());
+            if !wait.is_zero() {
+                self.egui.request_repaint_after(wait);
+                return;
+            }
+        }
         *self.ratings_busy.lock().unwrap() = true;
         let ids: Vec<AppId> = self.ratings_pending.drain(..count).collect();
         let ai = self.hidden.contains(&AI_DISCLOSED);
         let (api, out, notes, busy, ctx) = (self.api.clone(), self.ratings.clone(), self.ai_notes.clone(), self.ratings_busy.clone(), self.egui.clone());
+        let failed = self.ratings_failed.clone();
         self.rt.spawn(async move {
             match api.browse(&ids, ai).await {
                 Ok(items) => {
@@ -520,8 +635,19 @@ impl Store {
                         }
                         m.insert(i.app_id, d);
                     }
+                    *failed.lock().unwrap() = None;
                 }
-                Err(e) => tracing::warn!("content ratings: {e}"),
+                Err(e) => {
+                    let e = match e {
+                        store::Error::Http(e) => store::Error::Http(e.without_url()),
+                        e => e,
+                    };
+                    let mut f = failed.lock().unwrap();
+                    let tries = f.as_ref().map_or(0, |f| f.tries) + 1;
+                    let wait = ratings_retry_after(tries);
+                    tracing::warn!("content ratings: {e}; trying again in {} s", wait.as_secs());
+                    *f = Some(RatingsFailure { error: e.to_string(), tries, retry_at: std::time::Instant::now() + wait });
+                }
             }
             *busy.lock().unwrap() = false;
             ctx.request_repaint();
@@ -532,6 +658,7 @@ impl Store {
         self.trailer = None;
         self.micro = Default::default();
         self.suggest.open = false;
+        self.forget_failed(&view);
         if let View::App(_) | View::Discovery(_) = view {
             self.shot = 0;
             self.shot_centered = None;
@@ -549,11 +676,26 @@ impl Store {
     }
 
     pub(super) fn start_search(&mut self, q: String) {
-        let api = self.api.clone();
-        let qq = q.clone();
-        let slot = self.fetch(async move { api.search(&qq).await.map(Arc::from) });
-        self.search = Some((q.clone(), slot));
+        self.search_view(&View::Search(q.clone()));
         self.open(View::Search(q));
+    }
+
+    /// Ask for the games a search or creator page lists.
+    fn search_view(&mut self, view: &View) {
+        let api = self.api.clone();
+        match view.clone() {
+            View::Search(q) => {
+                let qq = q.clone();
+                let slot = self.fetch(async move { api.search(&qq).await.map(Arc::from) });
+                self.search = Some((q, slot));
+            }
+            View::Creator(kind, name) => {
+                let key = format!("{kind}:{name}");
+                let slot = self.fetch(async move { api.creator(&kind, &name).await.map(Arc::from) });
+                self.search = Some((key, slot));
+            }
+            _ => {}
+        }
     }
 
     /// This view's address on Steam's store (for "Copy page URL").
@@ -617,10 +759,9 @@ impl Store {
 
     /// A developer's or publisher's games, like their store page.
     fn open_creator(&mut self, kind: &str, name: &str) {
-        let (api, k, n) = (self.api.clone(), kind.to_string(), name.to_string());
-        let slot = self.fetch(async move { api.creator(&k, &n).await.map(Arc::from) });
-        self.search = Some((format!("{kind}:{name}"), slot));
-        self.open(View::Creator(kind.to_string(), name.to_string()));
+        let view = View::Creator(kind.to_string(), name.to_string());
+        self.search_view(&view);
+        self.open(view);
     }
 
     /// Browse everything with one tag (clicked on a game page).
@@ -687,7 +828,7 @@ impl Store {
         }
         // The details call has no AI disclosure: wait for the browse batch.
         if self.ai_filter_on() {
-            return None;
+            return self.ratings_error().map(Err);
         }
         self.details_result(id).map(|result| result.map(|details| {
             !details.content_descriptors.iter().any(|descriptor| self.hidden.contains(descriptor))
@@ -727,8 +868,29 @@ impl Extension for Store {
         if let Some(r) = &mut self.reviews {
             r.on_event(event, ctx);
         }
-        if let client::Event::Wishlist(_) = event {
+        if let Some(account) = event.session_account() {
+            // A new session knows nothing yet: ask for the lists again.
+            self.lists_requested = false;
+            self.wishlist_asked = false;
+            self.cart_asked = false;
+            self.points.balance_asked = false;
             self.wish.pending = None;
+            self.free_pending = None;
+            if account != self.account {
+                self.account = account;
+                self.reviews = None;
+                self.gift = None;
+                self.cart_popup = None;
+            }
+        }
+        match event {
+            client::Event::Wishlist(_) => {
+                self.wish.pending = None;
+                self.wishlist_asked = false;
+            }
+            client::Event::WishlistFailed(_) => self.wishlist_asked = false,
+            client::Event::Cart(_) | client::Event::CartFailed(_) => self.cart_asked = false,
+            _ => {}
         }
         if let client::Event::DiscoveryQueue(r) = event {
             self.discovery_wait = false;
@@ -824,6 +986,8 @@ impl Extension for Store {
         }
         if !self.lists_requested && ctx.state.steam_id != 0 {
             self.lists_requested = true;
+            self.wishlist_asked = true;
+            self.cart_asked = true;
             ctx.send(client::Command::LoadWishlist);
             ctx.send(client::Command::LoadCart);
         }
@@ -870,7 +1034,14 @@ impl Extension for Store {
                 View::App(id) if !self.allowed.contains(&id) => match self.gated(id) {
                     Some(true) => self.mature_gate(ui, &t, id),
                     Some(false) => self.app_page(ui, &t, ctx, id),
-                    None => w::loading(ui, &t, t!("Loading game…")),
+                    None => match self.ratings_error() {
+                        Some(e) => {
+                            if failed(ui, &t, t!("The store didn't load"), &e) {
+                                self.retry_ratings();
+                            }
+                        }
+                        None => w::loading(ui, &t, t!("Loading game…")),
+                    },
                 },
                 View::App(id) => self.app_page(ui, &t, ctx, id),
                 View::Discovery(pos) => self.discovery_page(ui, &t, ctx, pos),
@@ -1203,9 +1374,9 @@ impl Store {
         let front = match data {
             Ok(d) => d,
             Err(e) => {
-                w::empty(ui, t, icons::WARNING, t!("The store didn't load"), &e);
-                if w::button(ui, t, Some(icons::REFRESH), t!("Try again"), w::Kind::Secondary, w::Size::Md).clicked() {
+                if failed(ui, t, t!("The store didn't load"), &e) {
                     self.front = None;
+                    self.recs.take_if(|(_, s)| has_failed(s));
                 }
                 return;
             }
@@ -1504,12 +1675,21 @@ impl Store {
         };
         match items {
             None => w::loading(ui, t, t!("Searching…")),
-            Some(Err(e)) => w::empty(ui, t, icons::WARNING, t!("Search failed"), &e),
+            Some(Err(e)) => {
+                if failed(ui, t, t!("Search failed"), &e) {
+                    self.search_view(&self.view.clone());
+                }
+            }
             Some(Ok(v)) if v.is_empty() => w::empty(ui, t, icons::SEARCH, t!("No results"), t!("Try a different name.")),
             Some(Ok(v)) => {
                 let total = v.len();
                 let v: Vec<_> = v.iter().filter(|i| self.safe(i.app_id) == Some(true)).collect();
-                if v.is_empty() && !self.ratings_pending.is_empty() {
+                let unrated = v.is_empty() && !self.ratings_pending.is_empty();
+                if let Some(e) = self.ratings_error().filter(|_| unrated) {
+                    if failed(ui, t, t!("Search failed"), &e) {
+                        self.retry_ratings();
+                    }
+                } else if unrated {
                     w::loading(ui, t, t!("Searching…"));
                 } else if v.is_empty() {
                     w::empty(ui, t, icons::SEARCH, t!("No results"), &t!("{n} results hidden by your store preferences.", n = total));
@@ -1560,7 +1740,11 @@ impl Store {
                     if w::button(ui, t, Some(icons::ARROW_LEFT), t!("Store"), w::Kind::Ghost, w::Size::Sm).clicked() {
                         self.open(View::Home);
                     }
-                    w::empty(ui, t, icons::WARNING, t!("This game isn't available"), &e);
+                    if e == store::Error::NotFound(id).to_string() {
+                        w::empty(ui, t, icons::WARNING, t!("This game isn't available"), &e);
+                    } else if failed(ui, t, t!("The store didn't load"), &e) {
+                        self.retry_details(id);
+                    }
                 });
                 return;
             }
@@ -2322,6 +2506,251 @@ mod tests {
         SUBNAV_ITEM_SPACING, SUBNAV_MAX_SEARCH_W, SUBNAV_MIN_SEARCH_W, SUBNAV_RIGHT_GAP,
         SUBNAV_SEARCH_LEADING_SPACE, SubnavMiddleLayout, View, plan_subnav_middle, view_arg,
     };
+
+    use super::{Load, RatingsFailure, Store, ratings_retry_after};
+    use crate::builtin::test_rig::Rig;
+    use client::{Command, Event};
+    use extensions::Extension;
+    use std::sync::{Arc, Mutex};
+
+    /// A store page whose requests never run: nothing drives the runtime.
+    fn store(rig: &Rig) -> (Store, tokio::runtime::Runtime) {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let store = Store::new(runtime.handle().clone(), rig.egui.clone());
+        (store, runtime)
+    }
+
+    fn slot<T>(v: Load<T>) -> super::Shared<T> {
+        Arc::new(Mutex::new(v))
+    }
+
+    fn loading<T>(s: &super::Shared<T>) -> bool {
+        matches!(&*s.lock().unwrap(), Load::Loading)
+    }
+
+    fn signed_in(store: &mut Store, rig: &mut Rig, steam_id: u64) {
+        rig.event(store, Event::LoggedIn { steam_id, account: "a".into() });
+        rig.event(store, Event::Wallet { balance: 0, currency: 1, pending: 0 });
+    }
+
+    #[test]
+    fn a_new_session_asks_for_the_wishlist_and_cart_again() {
+        let mut rig = Rig::new(0);
+        let (mut store, _runtime) = store(&rig);
+        store.open(View::Wishlist);
+        for steam_id in [20, 20, 30] {
+            signed_in(&mut store, &mut rig, steam_id);
+            for _ in 0..2 {
+                rig.frame(|ui, ctx| store.page("store", ui, ctx));
+            }
+            let sent = rig.sent();
+            assert_eq!(sent.iter().filter(|c| matches!(c, Command::LoadWishlist)).count(), 1, "{steam_id}");
+            assert_eq!(sent.iter().filter(|c| matches!(c, Command::LoadCart)).count(), 1, "{steam_id}");
+            rig.event(&mut store, Event::LoggedOut { reason: String::new() });
+        }
+    }
+
+    #[test]
+    fn a_wishlist_or_cart_that_fails_can_be_tried_again() {
+        for (view, title) in [(View::Wishlist, "Your wishlist didn't load"), (View::Cart, "Your cart didn't load")] {
+            let mut rig = Rig::new(0);
+            let (mut store, _runtime) = store(&rig);
+            signed_in(&mut store, &mut rig, 20);
+            store.open(view);
+            rig.frame(|ui, ctx| store.page("store", ui, ctx));
+            rig.sent();
+            rig.event(&mut store, Event::WishlistFailed("no route".into()));
+            rig.event(&mut store, Event::CartFailed("no route".into()));
+            for _ in 0..3 {
+                rig.frame(|ui, ctx| store.page("store", ui, ctx));
+            }
+            assert!(rig.shows(title) && rig.shows("no route"));
+            assert!(rig.sent().is_empty(), "retries by itself");
+            rig.click("Try again", |ui, ctx| store.page("store", ui, ctx));
+            assert!(matches!(&rig.sent()[..], [Command::LoadWishlist | Command::LoadCart]));
+            assert!(rig.shows("Loading") && !rig.shows(title));
+        }
+    }
+
+    #[test]
+    fn wishlist_games_that_fail_can_be_tried_again() {
+        let mut rig = Rig::new(0);
+        let (mut store, _runtime) = store(&rig);
+        signed_in(&mut store, &mut rig, 20);
+        rig.event(&mut store, Event::Wishlist(vec![(620, 1)]));
+        rig.frame(|ui, ctx| store.page("store", ui, ctx));
+        store.wish_items = Some((vec![620], slot(Load::Failed("no route".into()))));
+        store.view = View::Wishlist;
+        for _ in 0..3 {
+            rig.frame(|ui, ctx| store.page("store", ui, ctx));
+        }
+        assert!(rig.shows("Your wishlist didn't load"));
+        rig.click("Try again", |ui, ctx| store.page("store", ui, ctx));
+        assert!(loading(&store.wish_items.as_ref().unwrap().1));
+        // Coming back to the page asks again too.
+        store.wish_items = Some((vec![620], slot(Load::Failed("no route".into()))));
+        store.open(View::Home);
+        store.open(View::Wishlist);
+        assert!(store.wish_items.is_none());
+    }
+
+    #[test]
+    fn a_game_page_tells_a_network_error_from_a_missing_game() {
+        let mut rig = Rig::new(0);
+        let (mut store, _runtime) = store(&rig);
+        signed_in(&mut store, &mut rig, 20);
+        store.hidden.clear();
+        store.ratings.lock().unwrap().insert(620, vec![]);
+        store.open(View::App(620));
+        let page = |store: &mut Store, rig: &mut Rig, error: String| {
+            store.details.insert(620, slot(Load::Failed(error)));
+            rig.frame(|ui, ctx| store.page("store", ui, ctx));
+            rig.frame(|ui, ctx| store.page("store", ui, ctx));
+        };
+        page(&mut store, &mut rig, store::Error::NotFound(620).to_string());
+        assert!(rig.shows("This game isn't available") && !rig.shows("Try again"));
+        page(&mut store, &mut rig, "network error: no route".into());
+        assert!(rig.shows("The store didn't load") && !rig.shows("This game isn't available"));
+        rig.click("Try again", |ui, ctx| store.page("store", ui, ctx));
+        assert!(loading(&store.details[&620]));
+        // Leaving and opening the page again asks again.
+        page(&mut store, &mut rig, "network error: no route".into());
+        store.open(View::Home);
+        store.open(View::App(620));
+        assert!(!store.details.contains_key(&620));
+    }
+
+    #[test]
+    fn failed_browse_search_and_section_pages_can_be_tried_again() {
+        let mut rig = Rig::new(0);
+        let (mut store, _runtime) = store(&rig);
+        signed_in(&mut store, &mut rig, 20);
+        for view in [View::Browse, View::Section("specials".into())] {
+            store.open(view);
+            rig.frame(|ui, ctx| store.page("store", ui, ctx));
+            let query = store.query.as_ref().unwrap().2.clone();
+            *query.lock().unwrap() = Load::Failed("no route".into());
+            for _ in 0..3 {
+                rig.frame(|ui, ctx| store.page("store", ui, ctx));
+            }
+            assert!(Arc::ptr_eq(&query, &store.query.as_ref().unwrap().2), "retries by itself");
+            rig.click("Try again", |ui, ctx| store.page("store", ui, ctx));
+            assert!(loading(&store.query.as_ref().unwrap().2));
+        }
+        store.start_search("portal".into());
+        *store.search.as_ref().unwrap().1.lock().unwrap() = Load::Failed("no route".into());
+        rig.frame(|ui, ctx| store.page("store", ui, ctx));
+        rig.frame(|ui, ctx| store.page("store", ui, ctx));
+        assert!(rig.shows("Search failed"));
+        rig.click("Try again", |ui, ctx| store.page("store", ui, ctx));
+        assert!(loading(&store.search.as_ref().unwrap().1));
+    }
+
+    #[test]
+    fn failed_suggestions_stop_loading_and_can_be_asked_again() {
+        let mut rig = Rig::new(0);
+        let (mut store, _runtime) = store(&rig);
+        signed_in(&mut store, &mut rig, 20);
+        rig.frame(|_, ctx| {
+            store.suggestions_for(ctx, "portal", 0.0);
+            store.suggestions_for(ctx, "portal", 1.0);
+        });
+        assert!(store.suggestions_loading("portal"));
+        *store.suggest.asked.as_ref().unwrap().1.lock().unwrap() = Load::Failed("no route".into());
+        assert!(!store.suggestions_loading("portal") && store.suggestions_failed("portal"));
+        rig.frame(|_, ctx| {
+            store.suggestions_for(ctx, "portal 2", 2.0);
+            store.suggestions_for(ctx, "portal 2", 3.0);
+        });
+        assert!(store.suggestions_loading("portal 2"));
+    }
+
+    #[test]
+    fn more_points_items_can_be_tried_again() {
+        let mut rig = Rig::new(0);
+        let (mut store, _runtime) = store(&rig);
+        signed_in(&mut store, &mut rig, 20);
+        store.open(View::Points);
+        rig.frame(|ui, ctx| store.page("store", ui, ctx));
+        store.points.fail_second_page("no route");
+        for _ in 0..3 {
+            rig.frame(|ui, ctx| store.page("store", ui, ctx));
+        }
+        assert!(rig.shows("Couldn't load more items: no route") && rig.shows("Background"));
+        rig.click("Try again", |ui, ctx| store.page("store", ui, ctx));
+        assert!(rig.shows("Background") && rig.shows("Loading") && !rig.shows("no route"));
+    }
+
+    #[test]
+    fn failed_ratings_wait_before_trying_again() {
+        let rig = Rig::new(0);
+        let (mut store, _runtime) = store(&rig);
+        let failure = |retry_at| Some(RatingsFailure { error: "no route".into(), tries: 1, retry_at });
+        *store.ratings_failed.lock().unwrap() = failure(std::time::Instant::now() + std::time::Duration::from_secs(60));
+        for _ in 0..5 {
+            store.shown(620);
+        }
+        assert!(!*store.ratings_busy.lock().unwrap());
+        *store.ratings_failed.lock().unwrap() = failure(std::time::Instant::now());
+        store.shown(620);
+        assert!(*store.ratings_busy.lock().unwrap());
+
+        let waits: Vec<u64> = (1..=9).map(|n| ratings_retry_after(n).as_secs()).collect();
+        assert_eq!(waits, [5, 10, 20, 40, 80, 160, 300, 300, 300]);
+    }
+
+    #[test]
+    fn a_price_limit_does_not_outlive_its_currency() {
+        let rig = Rig::new(0);
+        let (mut store, _runtime) = store(&rig);
+        store.filters.max_price = Some(500);
+        store.wish.max_price = Some(500);
+        store.sync_locale_to("jp".into());
+        assert_eq!((store.filters.max_price, store.wish.max_price), (None, None));
+    }
+
+    #[test]
+    fn a_browse_row_shows_the_whole_discount() {
+        for (price, original) in [("$19.99", "$39.99"), ("CDN$ 119.99", "CDN$ 239.99"), ("12 345,67₸", "24 691,34₸")] {
+            for width in [1150.0, 1300.0, 1600.0] {
+                let mut rig = Rig::new(0);
+                rig.width = width;
+                let (mut store, _runtime) = store(&rig);
+                signed_in(&mut store, &mut rig, 20);
+                store.open(View::Browse);
+                rig.frame(|ui, ctx| store.page("store", ui, ctx));
+                let game = store::query::QueryItem {
+                    app_id: 620,
+                    name: "Portal 2".into(),
+                    header: String::new(),
+                    capsule: None,
+                    price: store::Price { final_: Some(1999), initial: Some(3999), discount: 50, ..Default::default() },
+                    formatted_price: Some(price.into()),
+                    formatted_original: Some(original.into()),
+                    package_id: Some(7),
+                    giftable: true,
+                    review_label: None,
+                    review_percent: 0,
+                    review_score: 0,
+                    review_count: 0,
+                    platforms: (true, false, false),
+                    released: 0,
+                    tags: vec![],
+                    coming_soon: false,
+                    release_text: String::new(),
+                    is_free: false,
+                    demo: None,
+                    discount_ends: 0,
+                };
+                *store.query.as_ref().unwrap().2.lock().unwrap() = Load::Ready(Arc::new((vec![game], super::more::Rest::Total(1))));
+                rig.frame(|ui, ctx| store.page("store", ui, ctx));
+                rig.frame(|ui, ctx| store.page("store", ui, ctx));
+                for text in ["-50%", price, original] {
+                    assert!(rig.shows_all_of(text), "{text} at {width}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn stale_ratings_cannot_override_a_new_filter_or_locale() {

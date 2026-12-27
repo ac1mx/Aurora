@@ -964,6 +964,29 @@ pub fn heart_button(ui: &mut Ui, t: &Theme, on: bool, tooltip: &str) -> Response
     icon_button(ui, t, crate::icons::HEART, tooltip, on, 0)
 }
 
+/// How wide [`button`] draws this.
+pub fn button_width(ui: &Ui, t: &Theme, icon: Option<&str>, label: &str, size: Size) -> f32 {
+    let (fs, pad) = match size {
+        Size::Sm => (13.0, 12.0),
+        Size::Md => (13.5, 16.0),
+        Size::Lg => (15.0, 22.0),
+    };
+    let pad = t.native_metrics.map(|m| m.padding[1].max(m.padding[3])).unwrap_or(pad);
+    let text = icon.map(|i| format!("{i}  {label}")).unwrap_or_else(|| label.to_string());
+    ui.painter().layout_no_wrap(text, font_medium(fs), t.text).size().x + pad * 2.0
+}
+
+/// How wide [`price_tag`] draws this.
+pub fn price_tag_width(ui: &Ui, label: &str, original: Option<&str>, discount: u8) -> f32 {
+    let width = |text: &str, font| ui.painter().layout_no_wrap(text.to_string(), font, Color32::WHITE).size().x;
+    let new = width(label, font_semibold(14.0));
+    if discount == 0 {
+        return new;
+    }
+    let old = original.map_or(0.0, |o| width(o, font(11.0)));
+    width(&format!("-{discount}%"), font_bold(17.0)) + 16.0 + new.max(old) + 16.0
+}
+
 /// [`icon_button`] at another size (the header uses larger controls).
 pub fn icon_button_sized(ui: &mut Ui, t: &Theme, icon: &str, tooltip: &str, active: bool, badge: usize, size: f32) -> Response {
     let size = control_height(t, size);

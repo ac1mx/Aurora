@@ -660,6 +660,7 @@
 "In library" = "В библиотеке"
 "Free" = "Бесплатно"
 "Your wishlist" = "Ваш список желаемого"
+"Your wishlist didn't load" = "Ваш список желаемого не загрузился"
 "Your wishlist is empty" = "Список желаемого пуст"
 "Add games from their store pages and you'll be told when they go on sale." = "Добавляйте игры со страниц магазина — вы узнаете, когда на них будет скидка."
 "{n} games · {sale} on sale now" = "игр: {n} · со скидкой сейчас: {sale}"
@@ -667,6 +668,7 @@
 "Added to your cart" = "Добавлено в корзину"
 "Remove from wishlist" = "Убрать из желаемого"
 "Your cart" = "Ваша корзина"
+"Your cart didn't load" = "Ваша корзина не загрузилась"
 "Your cart is empty" = "Корзина пуста"
 "Add games from the store; it's the same cart as on Steam's website." = "Добавляйте игры из магазина — это та же корзина, что и на сайте Steam."
 "Gift for {name}" = "Подарок для {name}"
@@ -2311,6 +2313,7 @@
 "No games found" = "Игры не найдены"
 "Sign in to browse Points Shop items from games you own." = "Войдите, чтобы просматривать предметы Магазина очков для ваших игр."
 "The Points Shop didn't load" = "Не удалось загрузить Магазин очков"
+"Couldn't load more items: {error}" = "Не удалось загрузить другие предметы: {error}"
 "Steam has no items of this kind right now." = "В Steam сейчас нет предметов этого типа."
 "points" = "очков"
 # --- Community home: Friends activity, Explore, Developers, Discussions ---

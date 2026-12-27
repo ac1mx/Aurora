@@ -606,6 +606,7 @@
 "In library" = "Dans la bibliothèque"
 "Free" = "Gratuit"
 "Your wishlist" = "Votre liste de souhaits"
+"Your wishlist didn't load" = "Votre liste de souhaits ne s'est pas chargée"
 "Your wishlist is empty" = "Votre liste de souhaits est vide"
 "Add games from their store pages and you'll be told when they go on sale." = "Ajoutez des jeux depuis leur page du Magasin et vous serez prévenu quand ils seront en promotion."
 "{n} games · {sale} on sale now" = "{n} jeux · {sale} en promotion actuellement"
@@ -613,6 +614,7 @@
 "Added to your cart" = "Ajouté à votre panier"
 "Remove from wishlist" = "Retirer de la liste de souhaits"
 "Your cart" = "Votre panier"
+"Your cart didn't load" = "Votre panier ne s'est pas chargé"
 "Your cart is empty" = "Votre panier est vide"
 "Add games from the store; it's the same cart as on Steam's website." = "Ajoutez des jeux depuis le Magasin ; c'est le même panier que sur le site de Steam."
 "Gift for {name}" = "Cadeau pour {name}"
@@ -2202,6 +2204,7 @@
 "No games found" = "Aucun jeu trouvé"
 "Sign in to browse Points Shop items from games you own." = "Connectez-vous pour parcourir les objets de la boutique des points de vos jeux."
 "The Points Shop didn't load" = "La boutique des points n'a pas pu charger"
+"Couldn't load more items: {error}" = "Impossible de charger d'autres objets : {error}"
 "Steam has no items of this kind right now." = "Steam n'a aucun objet de ce type pour le moment."
 "points" = "points"
 # --- Community home: Friends activity, Explore, Developers, Discussions ---

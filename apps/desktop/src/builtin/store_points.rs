@@ -4,7 +4,7 @@
 //! stickers, chat effects, keyboards, and startup movies via `ILoyaltyRewardsService`.
 //! Clicking an item opens Steam's Points Shop page in the browser for redeeming.
 
-use super::{Load, Shared, Store, View};
+use super::{failed, has_failed, Load, Shared, Store, View};
 use egui::{Align, Align2, CornerRadius, Layout, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
 use extensions::Ctx;
 use i18n::t;
@@ -84,7 +84,7 @@ pub(super) struct Points {
     pub shelf: Shelf,
     pages: Vec<Shared<std::sync::Arc<RewardPage>>>,
     key: Option<(Shelf, Vec<AppId>)>,
-    balance_asked: bool,
+    pub balance_asked: bool,
 }
 
 impl Store {
@@ -103,6 +103,19 @@ impl Store {
         let api = self.api.clone();
         let slot = self.fetch(async move { api.reward_items(&classes, &apps, cursor.as_deref(), PAGE).await.map(std::sync::Arc::new) });
         self.points.pages.push(slot);
+    }
+
+    /// Ask again for a page that didn't load; the ones before it stay.
+    pub(super) fn points_retry(&mut self) {
+        if !self.points.pages.last().is_some_and(has_failed) {
+            return;
+        }
+        self.points.pages.pop();
+        let cursor = self.points.pages.last().and_then(|p| match &*p.lock().unwrap() {
+            Load::Ready(p) => p.next.clone(),
+            _ => None,
+        });
+        self.points_more(cursor);
     }
 
     pub(super) fn points_page(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
@@ -193,10 +206,8 @@ impl Store {
                     .collect();
 
                 if let Some(Some(Err(e))) = pages.first() {
-                    w::empty(ui, t, icons::WARNING, t!("The Points Shop didn't load"), e);
-                    ui.add_space(8.0);
-                    if w::button(ui, t, Some(icons::REFRESH), t!("Try again"), w::Kind::Secondary, w::Size::Md).clicked() {
-                        self.points.key = None;
+                    if failed(ui, t, t!("The Points Shop didn't load"), e) {
+                        self.points_retry();
                     }
                     return;
                 }
@@ -233,6 +244,15 @@ impl Store {
 
                 match pages.last() {
                     Some(None) => w::loading(ui, t, t!("Loading…")),
+                    Some(Some(Err(e))) => {
+                        ui.vertical_centered(|ui| {
+                            ui.label(w::text(t!("Couldn't load more items: {error}", error = i18n::tr_dyn(e)), 13.0, t.text_dim));
+                            ui.add_space(6.0);
+                            if w::button(ui, t, Some(icons::REFRESH), t!("Try again"), w::Kind::Secondary, w::Size::Md).clicked() {
+                                self.points_retry();
+                            }
+                        });
+                    }
                     Some(Some(Ok(p))) if p.next.is_some() => {
                         let next = p.next.clone();
                         ui.vertical_centered(|ui| {
@@ -294,4 +314,15 @@ fn reward_card(ui: &mut Ui, t: &Theme, it: &RewardItem, width: f32) -> egui::Res
 
     let resp = if it.description.is_empty() { resp } else { resp.on_hover_text(&it.description) };
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+#[cfg(test)]
+impl Points {
+    /// One page of items, then one that failed.
+    pub fn fail_second_page(&mut self, error: &str) {
+        let item = RewardItem { name: "Background".into(), ..Default::default() };
+        let page = RewardPage { items: vec![item], next: Some("2".into()), ..Default::default() };
+        let slot = |v| std::sync::Arc::new(std::sync::Mutex::new(v));
+        self.pages = vec![slot(Load::Ready(std::sync::Arc::new(page))), slot(Load::Failed(error.into()))];
+    }
 }

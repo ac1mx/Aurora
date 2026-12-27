@@ -3,7 +3,7 @@
 //! Enriched rows, Clear (n) filter header, skeleton placeholders, and wishlist
 //! rank reordering adapted from upstream work by `madonchik123` (PR #68, #74, #108, #116).
 
-use super::{Load, Shared, Store, View};
+use super::{Load, Shared, Store, View, failed};
 use client::Command;
 use egui::{Align, Align2, Color32, Layout, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 use extensions::Ctx;
@@ -14,6 +14,10 @@ use ui::{Theme, icons, widgets as w};
 
 /// Popular tags offered as quick filters (Steam tag ids).
 const TAGS: &[u32] = &[19, 21, 122, 9, 597, 599, 492, 1664, 1667, 1774, 1695, 3810, 1662, 4182, 3859, 1685, 701, 699, 1742, 3964, 128, 3871];
+
+/// A row's right margin, and the widest an icon-only button gets.
+const SIDE_PAD: f32 = 10.0;
+const ICON_BUTTON: f32 = 40.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum WishSort {
@@ -142,6 +146,12 @@ fn section_query(id: &str) -> Option<(&'static str, Filters)> {
     Some((title, Filters { sort, only_discounted: id == "specials", coming_soon: id == "coming_soon", ..Default::default() }))
 }
 
+/// The price filter's choices: any, free, and round amounts for the currency.
+fn price_bounds(currency: i32) -> [Option<u64>; 6] {
+    let [a, b, c, d] = model::price_steps(currency).map(|p| Some(p.into()));
+    [None, Some(0), a, b, c, d]
+}
+
 fn price_bound(bound: Option<u64>, currency: i32) -> String {
     match bound {
         None => t!("Any price").to_string(),
@@ -157,7 +167,14 @@ impl Store {
     pub(super) fn section(&mut self, ui: &mut Ui, t: &Theme, state: &client::State, id: &str) {
         let Some((title, mut f)) = section_query(id) else {
             let Some(personal) = self.personal_sections() else {
-                w::loading(ui, t, t!("Loading…"));
+                match self.recs.as_ref().and_then(|(_, slot)| snapshot(slot)) {
+                    Some(Err(e)) => {
+                        if failed(ui, t, t!("The store didn't load"), &e) {
+                            self.recs = None;
+                        }
+                    }
+                    _ => w::loading(ui, t, t!("Loading…")),
+                }
                 return;
             };
             let Some(s) = personal.iter().find(|s| s.id == id) else { return };
@@ -182,7 +199,9 @@ impl Store {
             }
             Some(Err(e)) => {
                 w::page_title(ui, t, &title, None);
-                w::empty(ui, t, icons::WARNING, t!("The store didn't load"), &e);
+                if failed(ui, t, t!("The store didn't load"), &e) {
+                    self.query = None;
+                }
             }
             Some(Ok(result)) => {
                 let (items, rest) = result.as_ref();
@@ -223,13 +242,17 @@ impl Store {
             ui.spacing_mut().item_spacing.x = 24.0;
             ui.vertical(|ui| {
                 ui.set_width(250.0);
-                self.filter_panel(ui, t, crate::builtin::inventory::wallet_currency(ctx));
+                self.filter_panel(ui, t, self.price_currency(ctx));
             });
             ui.vertical(|ui| {
                 let Some((_, _, slot)) = &self.query else { return };
                 match snapshot(slot) {
                     None => w::loading(ui, t, t!("Searching…")),
-                    Some(Err(e)) => w::empty(ui, t, icons::WARNING, t!("Search failed"), &e),
+                    Some(Err(e)) => {
+                        if failed(ui, t, t!("Search failed"), &e) {
+                            self.query = None;
+                        }
+                    }
                     Some(Ok(result)) => {
                         let (items, rest) = result.as_ref();
                         if let Rest::Next(Some(next)) = rest {
@@ -273,12 +296,12 @@ impl Store {
             });
             ui.add_space(10.0);
             ui.label(w::caption_text(t, t!("PRICE")));
-            for bound in [None, Some(0), Some(500), Some(1000), Some(2000), Some(4000)] {
+            for bound in price_bounds(currency) {
                 let free = bound == Some(0);
                 let max = bound.filter(|&p| p > 0);
-                let on = f.max_price == max && f.only_free == free;
-                if w::radio(ui, t, on, price_bound(bound.map(u64::from), currency)).clicked() {
-                    f.max_price = max;
+                let on = f.max_price.map(u64::from) == max && f.only_free == free;
+                if w::radio(ui, t, on, price_bound(bound, currency)).clicked() {
+                    f.max_price = max.map(|m| m as u32);
                     f.only_free = free;
                 }
             }
@@ -416,7 +439,16 @@ impl Store {
         w::image_or_skeleton(ui, t, img, &it.header, t.corner_small());
         let owned = ctx.state.owns_app(it.app_id);
         let wished = self.is_wishlisted(ctx, it.app_id);
-        let right_w = (rect.width() * 0.28).clamp(170.0, 290.0);
+        // Wide enough for the price and its discount, with the cart button's
+        // label when that fits too.
+        let price_w = match &it.formatted_price {
+            Some(p) if !it.coming_soon => w::price_tag_width(ui, p, it.formatted_original.as_deref(), it.price.discount),
+            _ => 0.0,
+        };
+        let gap = ui.spacing().item_spacing.x;
+        let buy = !owned && !it.coming_soon && it.package_id.is_some();
+        let right_w = (rect.width() * 0.28).clamp(170.0, 290.0).max(price_w + if buy { ICON_BUTTON + gap } else { 0.0 } + SIDE_PAD);
+        let label_fits = buy && price_w + gap + w::button_width(ui, t, Some(icons::CART), t!("Add to cart"), w::Size::Sm) <= right_w - SIDE_PAD;
         let mid = Rect::from_min_max(pos2(img.right() + 14.0, rect.top() + 8.0), pos2((rect.right() - right_w - 8.0).max(img.right() + 120.0), rect.bottom() - 4.0));
         let opened = resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
         let mut c = ui.new_child(egui::UiBuilder::new().max_rect(mid).layout(Layout::top_down(Align::Min)));
@@ -471,7 +503,7 @@ impl Store {
             rating_bar(&mut c, t, it.review_percent, it.review_count, 130.0);
         }
 
-        let side = Rect::from_min_max(pos2(rect.right() - right_w, rect.top() + 8.0), rect.max - vec2(10.0, 8.0));
+        let side = Rect::from_min_max(pos2(rect.right() - right_w, rect.top() + 8.0), rect.max - vec2(SIDE_PAD, 8.0));
         let mut r = ui.new_child(egui::UiBuilder::new().max_rect(side).layout(Layout::right_to_left(Align::Min)));
         r.set_clip_rect(side.intersect(ui.clip_rect()));
         let heart = if wished { t!("Remove from wishlist") } else { t!("Add to wishlist") };
@@ -488,7 +520,7 @@ impl Store {
         b.set_clip_rect(side.intersect(ui.clip_rect()));
         if !owned && !it.coming_soon {
             if let Some(pkg) = it.package_id {
-                let clicked = if side.width() < 215.0 {
+                let clicked = if !label_fits {
                     w::icon_button(&mut b, t, icons::CART, t!("Add to cart"), false, 0).clicked()
                 } else {
                     w::button(&mut b, t, Some(icons::CART), t!("Add to cart"), w::Kind::Primary, w::Size::Sm).clicked()
@@ -578,7 +610,15 @@ impl Store {
     pub(super) fn wishlist_page(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         w::page_title(ui, t, t!("Your wishlist"), None);
         let Some(list) = self.wishlist_entries(ctx) else {
-            w::loading(ui, t, t!("Loading…"));
+            match ctx.state.wishlist_error.as_ref().filter(|_| !self.wishlist_asked) {
+                Some(e) => {
+                    if failed(ui, t, t!("Your wishlist didn't load"), e) {
+                        self.wishlist_asked = true;
+                        ctx.send(Command::LoadWishlist);
+                    }
+                }
+                None => w::loading(ui, t, t!("Loading…")),
+            }
             return;
         };
         if list.is_empty() {
@@ -592,9 +632,18 @@ impl Store {
             let slot = self.fetch(async move { api.items(&ids2).await.map(std::sync::Arc::from) });
             self.wish_items = Some((sorted_ids, slot));
         }
-        let Some(Ok(items)) = self.wish_items.as_ref().and_then(|(_, s)| snapshot(s)) else {
-            w::loading(ui, t, t!("Loading…"));
-            return;
+        let items = match self.wish_items.as_ref().and_then(|(_, s)| snapshot(s)) {
+            Some(Ok(items)) => items,
+            Some(Err(e)) => {
+                if failed(ui, t, t!("Your wishlist didn't load"), &e) {
+                    self.wish_items = None;
+                }
+                return;
+            }
+            None => {
+                w::loading(ui, t, t!("Loading…"));
+                return;
+            }
         };
 
         // Order by pending drag result, else Steam's wishlist rank order.
@@ -677,6 +726,7 @@ impl Store {
             ui.vertical(|ui| {
                 ui.set_width(side_w);
                 let active = wishlist_filter_count(&self.wish);
+                let currency = self.price_currency(ctx);
                 let v = &mut self.wish;
                 let reset = filter_column(ui, t, active, |ui| {
                     let width = ui.available_width();
@@ -692,8 +742,8 @@ impl Store {
                     }
                     ui.add_space(10.0);
                     ui.label(w::caption_text(t, t!("PRICE")));
-                    for max in [None, Some(0), Some(500), Some(1000), Some(2000), Some(4000)] {
-                        if w::radio(ui, t, v.max_price == max, price_bound(max, crate::builtin::inventory::wallet_currency(ctx))).clicked() {
+                    for max in price_bounds(currency) {
+                        if w::radio(ui, t, v.max_price == max, price_bound(max, currency)).clicked() {
                             v.max_price = max;
                         }
                     }
@@ -832,7 +882,15 @@ impl Store {
     pub(super) fn cart_page(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         w::page_title(ui, t, t!("Your cart"), None);
         let Some(lines) = ctx.state.cart.clone() else {
-            w::loading(ui, t, t!("Loading…"));
+            match ctx.state.cart_error.as_ref().filter(|_| !self.cart_asked) {
+                Some(e) => {
+                    if failed(ui, t, t!("Your cart didn't load"), e) {
+                        self.cart_asked = true;
+                        ctx.send(Command::LoadCart);
+                    }
+                }
+                None => w::loading(ui, t, t!("Loading…")),
+            }
             return;
         };
         if lines.is_empty() {
@@ -845,7 +903,15 @@ impl Store {
             let slot = self.fetch(async move { api.packages(&p2).await });
             self.cart_names = Some((pkgs.clone(), slot));
         }
-        let names = self.cart_names.as_ref().and_then(|(_, s)| snapshot(s)).and_then(|r| r.ok()).unwrap_or_default();
+        let names = match self.cart_names.as_ref().and_then(|(_, s)| snapshot(s)) {
+            Some(Err(e)) => {
+                if failed(ui, t, t!("Your cart didn't load"), &e) {
+                    self.cart_names = None;
+                }
+                return;
+            }
+            names => names.and_then(|r| r.ok()).unwrap_or_default(),
+        };
         let mut acts = Vec::new();
         for l in &lines {
             let (name, art, app) = names.iter().find(|n| n.0 == l.package_id).map(|n| (n.1.clone(), n.2.clone(), n.3)).unwrap_or_else(|| (String::new(), String::new(), 0));
@@ -1106,6 +1172,9 @@ impl Store {
                 }
                 Some(Err(e)) => {
                     ui.label(w::text(t!("Price history isn't available: {error}", error = e), 13.0, t.text_faint));
+                    if w::button(ui, t, Some(icons::REFRESH), t!("Try again"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                        self.history.remove(&id);
+                    }
                 }
                 Some(Ok(h)) => {
                     if let Some((low, when)) = h.low {
@@ -1398,6 +1467,10 @@ mod tests {
     fn price_bounds_use_the_wallet_currency() {
         assert_eq!(super::price_bound(Some(500), 1), "≤ $5.00");
         assert_eq!(super::price_bound(Some(500), 3), "≤ 5,00€");
+        let labels = |currency| super::price_bounds(currency).map(|b| super::price_bound(b, currency));
+        assert_eq!(labels(1), ["Any price", "Free", "≤ $5.00", "≤ $10.00", "≤ $20.00", "≤ $40.00"]);
+        assert_eq!(labels(5)[2..], ["≤ 250 ₽", "≤ 500 ₽", "≤ 1 000 ₽", "≤ 2 000 ₽"]);
+        assert_eq!(labels(8)[2..], ["≤ ¥ 500", "≤ ¥ 1,000", "≤ ¥ 2,000", "≤ ¥ 4,000"]);
     }
 
     #[test]
