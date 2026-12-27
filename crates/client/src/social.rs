@@ -438,10 +438,10 @@ pub fn parse_reviews(body: &str) -> model::UserReviews {
             let recommended = vote.contains("icon_thumbsUp");
             let url = between(vote, "class=\"title\"><a href=\"", "\"").unwrap_or_default().to_string();
             let hours = between(vote, "class=\"hours\">", "</div>").map(clean).unwrap_or_default();
-            let text = between(content, "class=\"content", "</div>").and_then(|c| c.split_once('>')).map(|(_, t)| clean(&t.replace("<br>", "\n"))).unwrap_or_default();
+            let (text, formatted) = content.split_once("class=\"content").and_then(|(_, c)| c.split_once('>')).map(|(_, t)| review_text(t)).unwrap_or_default();
             let posted = between(content, "class=\"posted\">", "</div>").map(clean).unwrap_or_default();
             let helpful = between(b, "class=\"header\">", "<div").map(|h| clean(&h.replace("<br>", " · "))).unwrap_or_default();
-            Some(model::UserReview { app_id, capsule, recommended, hours, posted, text, helpful, url })
+            Some(model::UserReview { app_id, capsule, recommended, hours, posted, text, formatted, helpful, url })
         })
         .collect();
     // "Showing 1-10 of 23 entries"
@@ -450,6 +450,33 @@ pub fn parse_reviews(body: &str) -> model::UserReviews {
         .and_then(|n| n.parse().ok())
         .unwrap_or(0);
     model::UserReviews { items, total }
+}
+
+/// A review's text, line by line, from just inside its `<div>`, and whether
+/// it has formatting that the text leaves out.
+fn review_text(html: &str) -> (String, bool) {
+    // Headings and quotes are divs of their own: read to the matching end.
+    let (mut at, mut depth) = (0, 1);
+    let end = loop {
+        let rest = &html[at..];
+        match (rest.find("<div"), rest.find("</div>")) {
+            (Some(open), Some(close)) if open < close => {
+                depth += 1;
+                at += open + 4;
+            }
+            (_, Some(close)) if depth == 1 => break at + close,
+            (_, Some(close)) => {
+                depth -= 1;
+                at += close + 6;
+            }
+            _ => break html.len(),
+        }
+    };
+    let text = html[..end].replace("<br />", "<br>").replace("<br/>", "<br>").replace(['\r', '\n'], " ");
+    let formatted = text.replace("<br>", "").contains('<');
+    // A heading's end is a line's end too.
+    let lines: Vec<String> = text.replace("</div>", "<br>").split("<br>").map(clean).collect();
+    (lines.join("\n").trim().to_string(), formatted)
 }
 
 /// The groups a profile belongs to.
@@ -626,7 +653,9 @@ mod tests {
         assert_eq!((i.app_id, i.recommended), (365360, true));
         assert_eq!(i.capsule.as_deref(), Some("https://cdn.example/capsule_184x69.jpg"));
         assert_eq!(i.hours, "1,083.3 hrs on record (223.8 hrs at review time)");
-        assert_eq!(i.text, "The best & all. Really.");
+        assert_eq!((i.text.as_str(), i.formatted), ("The best & all.\nReally.", false));
+        assert_eq!(super::review_text("One<br><br>Two</div><div>not this</div>"), ("One\n\nTwo".into(), false));
+        assert_eq!(super::review_text("<div class=\"bb_h1\">Pros</div>A <b>lot</b></div><div>x"), ("Pros\nA lot".into(), true));
         assert_eq!(i.posted, "Posted 24 March, 2017.");
         assert_eq!(i.helpful, "63 people found this review helpful · 14 people found this review funny");
         assert_eq!(i.url, "https://steamcommunity.com/id/x/recommended/365360/");

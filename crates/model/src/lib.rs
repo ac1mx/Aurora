@@ -1234,6 +1234,9 @@ pub struct UserReview {
     /// e.g. "Posted 24 March, 2017."
     pub posted: String,
     pub text: String,
+    /// The review has formatting (bold, headings, links…) that `text` leaves out.
+    #[serde(default)]
+    pub formatted: bool,
     /// e.g. "63 people found this review helpful".
     pub helpful: String,
     pub url: String,

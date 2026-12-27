@@ -13,8 +13,17 @@ use ui::{Theme, icons, widgets as w};
 /// Steam's limits for a review's text.
 const MAX_LEN: usize = 8000;
 
+/// What the editor started from: your review's text and recommendation.
+#[derive(Clone, Default, PartialEq)]
+struct Start {
+    text: String,
+    recommended: Option<bool>,
+}
+
 pub struct ReviewWindow {
     pub app: AppId,
+    /// Whose review this is (0 = not known yet).
+    account: model::SteamId,
     name: String,
     /// The game is on the account (Steam only takes reviews of owned games).
     owned: bool,
@@ -23,8 +32,14 @@ pub struct ReviewWindow {
     editing: bool,
     text: String,
     recommended: Option<bool>,
-    public: bool,
-    allow_comments: bool,
+    /// Who can see it and whether it takes comments. Steam doesn't say how an
+    /// existing review is set, so those start unset and have to be picked.
+    public: Option<bool>,
+    allow_comments: Option<bool>,
+    /// What the draft was filled from; `None` = fill it when the editor opens.
+    start: Option<Start>,
+    /// Asking whether to throw the draft away; true = then close the window.
+    confirm_discard: Option<bool>,
     saving: bool,
     confirm_delete: bool,
     /// Long reviews unfolded.
@@ -42,14 +57,17 @@ impl ReviewWindow {
     pub fn with_filter(app: AppId, name: &str, owned: bool, write: bool, filter: ReviewFilter) -> Self {
         Self {
             app,
+            account: 0,
             name: name.to_string(),
             owned,
             filter,
             editing: write,
             text: String::new(),
             recommended: None,
-            public: true,
-            allow_comments: true,
+            public: Some(true),
+            allow_comments: Some(true),
+            start: None,
+            confirm_discard: None,
             saving: false,
             confirm_delete: false,
             expanded: Default::default(),
@@ -59,6 +77,31 @@ impl ReviewWindow {
 
     fn language(&self) -> String {
         i18n::language().steam_name().to_string()
+    }
+
+    /// Something was written or picked that isn't posted yet.
+    fn unsaved(&self) -> bool {
+        self.editing && self.start.as_ref().is_some_and(|s| s.text.trim() != self.text.trim() || s.recommended != self.recommended)
+    }
+
+    /// Fill the editor from the review there is, so posting edits it instead
+    /// of replacing it blindly.
+    fn begin(&mut self, existing: Option<&model::UserReview>) {
+        let start = Start { text: existing.map(|r| r.text.clone()).unwrap_or_default(), recommended: existing.map(|r| r.recommended) };
+        // A newer answer from Steam never overwrites a draft.
+        if self.start.as_ref() == Some(&start) || self.unsaved() {
+            return;
+        }
+        self.text = start.text.clone();
+        self.recommended = start.recommended;
+        (self.public, self.allow_comments) = if existing.is_some() { (None, None) } else { (Some(true), Some(true)) };
+        self.start = Some(start);
+    }
+
+    fn stop_editing(&mut self) {
+        self.editing = false;
+        self.start = None;
+        self.confirm_discard = None;
     }
 
     fn load(&mut self, ctx: &mut Ctx) {
@@ -89,6 +132,11 @@ impl ReviewWindow {
 
     /// Results of saving or deleting. Returns nothing; toasts say how it went.
     pub fn on_event(&mut self, event: &client::Event, ctx: &mut Ctx) {
+        if event.session_changed() {
+            // Answers from the last session won't come.
+            self.loaded = false;
+            self.saving = false;
+        }
         if let client::Event::ReviewSaved { app_id, deleted, result } = event {
             if *app_id != self.app {
                 return;
@@ -96,7 +144,7 @@ impl ReviewWindow {
             self.saving = false;
             match result {
                 Ok(()) => {
-                    self.editing = false;
+                    self.stop_editing();
                     ctx.toast(if *deleted { t!("Review deleted") } else { t!("Review posted") });
                 }
                 Err(e) => ctx.toast(t!("Couldn't save the review: {error}", error = i18n::tr_dyn(e))),
@@ -106,6 +154,15 @@ impl ReviewWindow {
 
     /// Draw the window; returns false once it's closed.
     pub fn show(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) -> bool {
+        let me = ctx.state.steam_id;
+        if me != 0 && me != self.account {
+            if self.account != 0 {
+                self.stop_editing();
+                self.confirm_delete = false;
+                self.owned = ctx.state.owns_app(self.app);
+            }
+            self.account = me;
+        }
         if !self.loaded {
             self.load(ctx);
         }
@@ -134,11 +191,38 @@ impl ReviewWindow {
                 self.list(ui, t, ctx);
             });
         });
-        if !self.confirm_delete && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if !self.confirm_delete && self.confirm_discard.is_none() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             open = false;
         }
+        if !open && self.unsaved() {
+            self.confirm_discard = Some(true);
+            open = true;
+        }
         self.delete_dialog(ui, t, ctx);
-        open
+        open && !self.discard_dialog(ui, t)
+    }
+
+    /// "Discard your review?"; true when the window should close.
+    fn discard_dialog(&mut self, ui: &mut Ui, t: &Theme) -> bool {
+        let Some(then_close) = self.confirm_discard else { return false };
+        let mut discard = false;
+        let mut keep = false;
+        w::modal(ui.ctx(), egui::Id::unique(("review-discard", self.app))).show(ui.ctx(), |ui| {
+            ui.set_width(400.0);
+            ui.label(w::text_bold(t!("Discard your changes?"), 18.0, t.text));
+            ui.add(egui::Label::new(w::text(t!("What you wrote hasn't been posted."), 13.0, t.text_dim)).wrap());
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                keep = w::button(ui, t, None, t!("Keep writing"), w::Kind::Primary, w::Size::Md).clicked();
+                discard = w::button(ui, t, Some(icons::TRASH), t!("Discard"), w::Kind::Danger, w::Size::Md).clicked();
+            });
+        });
+        if discard {
+            self.stop_editing();
+        } else if keep {
+            self.confirm_discard = None;
+        }
+        discard && then_close
     }
 
     fn summary(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
@@ -206,6 +290,13 @@ impl ReviewWindow {
             }
             Some(Err(e)) => {
                 ui.label(w::text(t!("Couldn't check for your review: {error}", error = i18n::tr_dyn(e)), 12.5, t.danger));
+                if w::button(ui, t, Some(icons::REFRESH), t!("Try again"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                    ctx.send(Command::LoadMyReview { app_id: self.app });
+                }
+                // An empty editor could replace a review we don't know about.
+                if !self.unsaved() {
+                    return;
+                }
                 None
             }
             Some(Ok(r)) => r.clone(),
@@ -223,8 +314,6 @@ impl ReviewWindow {
                         }
                         if w::button(ui, t, Some(icons::NOTE), t!("Edit review"), w::Kind::Secondary, w::Size::Sm).clicked() {
                             self.editing = true;
-                            self.text = r.text.clone();
-                            self.recommended = Some(r.recommended);
                         }
                     });
                 });
@@ -242,10 +331,13 @@ impl ReviewWindow {
             });
             return;
         }
-        self.editor(ui, t, ctx, existing.is_some());
+        if !matches!(mine, Some(Err(_))) {
+            self.begin(existing.as_ref());
+        }
+        self.editor(ui, t, ctx, existing.as_ref());
     }
 
-    fn editor(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, editing_existing: bool) {
+    fn editor(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, existing: Option<&model::UserReview>) {
         w::panel(t).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(w::text_semibold(t!("Do you recommend {name}?", name = self.name.clone()), 14.0, t.text));
@@ -268,30 +360,52 @@ impl ReviewWindow {
                     .char_limit(MAX_LEN)
                     .margin(vec2(10.0, 8.0)),
             );
+            if existing.is_some_and(|r| r.formatted) {
+                ui.add(egui::Label::new(w::text(t!("Your review has formatting that isn't shown here. Updating it replaces it with this plain text."), 12.5, t.away)).wrap());
+            }
             ui.horizontal(|ui| {
-                w::check(ui, t, &mut self.public, t!("Public"));
-                w::check(ui, t, &mut self.allow_comments, t!("Allow comments"));
+                ui.label(w::text(t!("Who can see it"), 13.0, t.text_dim));
+                for (value, label) in [(true, t!("Public")), (false, t!("Friends only"))] {
+                    if w::radio(ui, t, self.public == Some(value), label).clicked() {
+                        self.public = Some(value);
+                    }
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(w::text(format!("{} / {MAX_LEN}", self.text.chars().count()), 11.5, t.text_faint));
                 });
             });
+            ui.horizontal(|ui| {
+                ui.label(w::text(t!("Comments"), 13.0, t.text_dim));
+                for (value, label) in [(true, t!("Allowed|comments")), (false, t!("Off|comments"))] {
+                    if w::radio(ui, t, self.allow_comments == Some(value), label).clicked() {
+                        self.allow_comments = Some(value);
+                    }
+                }
+            });
+            if existing.is_some() && (self.public.is_none() || self.allow_comments.is_none()) {
+                ui.add(egui::Label::new(w::text(t!("Steam doesn't tell Aurora how these are set now, so pick them again to update your review."), 12.5, t.text_faint)).wrap());
+            }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                let ready = self.recommended.is_some() && !self.text.trim().is_empty() && !self.saving;
-                let label = if self.saving { t!("Posting…") } else if editing_existing { t!("Update review") } else { t!("Post review") };
+                let ready = self.recommended.is_some() && self.public.is_some() && self.allow_comments.is_some() && !self.text.trim().is_empty() && !self.saving;
+                let label = if self.saving { t!("Posting…") } else if existing.is_some() { t!("Update review") } else { t!("Post review") };
                 if ui.add_enabled_ui(ready, |ui| w::button(ui, t, Some(icons::SEND), label, w::Kind::Primary, w::Size::Md)).inner.clicked() {
                     self.saving = true;
                     ctx.send(Command::PostReview {
                         app_id: self.app,
                         text: self.text.trim().to_string(),
                         recommended: self.recommended.unwrap_or(true),
-                        public: self.public,
-                        allow_comments: self.allow_comments,
+                        public: self.public.unwrap_or(false),
+                        allow_comments: self.allow_comments.unwrap_or(false),
                         language: i18n::language().steam_name().to_string(),
                     });
                 }
                 if w::button(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Md).clicked() {
-                    self.editing = false;
+                    if self.unsaved() {
+                        self.confirm_discard = Some(false);
+                    } else {
+                        self.stop_editing();
+                    }
                 }
             });
         });
@@ -309,6 +423,9 @@ impl ReviewWindow {
             Ok(r) => r,
             Err(e) => {
                 ui.label(w::text(i18n::tr_dyn(&e), 13.0, t.danger));
+                if w::button(ui, t, Some(icons::REFRESH), t!("Try again"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                    ctx.send(Command::LoadAppReviews { app_id: self.app, language: self.language(), cursor: None, filter: self.filter });
+                }
                 return;
             }
         };
@@ -450,4 +567,112 @@ fn filter_demo_reviews(items: &[model::AppReview], filter: ReviewFilter) -> Vec<
         ReviewOrder::Funny => out.sort_by_key(|r| std::cmp::Reverse(r.funny)),
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::builtin::test_rig::Rig;
+
+    fn mine() -> model::UserReview {
+        model::UserReview { app_id: 620, recommended: false, text: "Too short.\nStill fun.".into(), ..Default::default() }
+    }
+
+    /// The "Write a review" window for a game with `existing` as the answer.
+    fn open(existing: Result<Option<model::UserReview>, String>) -> (ReviewWindow, Rig) {
+        let mut rig = Rig::new(20);
+        rig.state.my_reviews.insert(620, existing);
+        let mut w = ReviewWindow::new(620, "Portal 2", true, true);
+        draw(&mut w, &mut rig);
+        draw(&mut w, &mut rig);
+        rig.sent();
+        (w, rig)
+    }
+
+    fn draw(w: &mut ReviewWindow, rig: &mut Rig) -> bool {
+        let t = Theme::default();
+        let mut open = true;
+        rig.frame(|ui, ctx| open = w.show(ui, &t, ctx));
+        open
+    }
+
+    fn click(w: &mut ReviewWindow, rig: &mut Rig, text: &str) -> bool {
+        let t = Theme::default();
+        let mut open = true;
+        rig.click(text, |ui, ctx| open &= w.show(ui, &t, ctx));
+        open
+    }
+
+    fn escape(w: &mut ReviewWindow, rig: &mut Rig) -> bool {
+        let t = Theme::default();
+        let mut open = true;
+        rig.key(egui::Key::Escape, |ui, ctx| open &= w.show(ui, &t, ctx));
+        open
+    }
+
+    #[test]
+    fn writing_starts_from_the_review_there_is() {
+        let (mut w, mut rig) = open(Ok(Some(mine())));
+        assert_eq!((w.text.as_str(), w.recommended), ("Too short.\nStill fun.", Some(false)));
+        // Steam doesn't say who can see it: nothing is sent until that's picked.
+        click(&mut w, &mut rig, "Update review");
+        assert!(rig.sent().is_empty());
+        click(&mut w, &mut rig, "Friends only");
+        click(&mut w, &mut rig, "Allowed");
+        click(&mut w, &mut rig, "Update review");
+        let sent = rig.sent();
+        assert!(matches!(&sent[..], [Command::PostReview { recommended: false, public: false, allow_comments: true, .. }]), "{sent:?}");
+    }
+
+    #[test]
+    fn a_first_review_starts_empty_and_public() {
+        let (w, _) = open(Ok(None));
+        assert!(w.text.is_empty() && w.recommended.is_none());
+        assert_eq!((w.public, w.allow_comments), (Some(true), Some(true)));
+    }
+
+    #[test]
+    fn an_unknown_review_is_not_replaced_blindly() {
+        let (mut w, mut rig) = open(Err("offline".into()));
+        assert!(rig.shows("offline") && !rig.shows("Post review"));
+        click(&mut w, &mut rig, "Try again");
+        assert!(matches!(&rig.sent()[..], [Command::LoadMyReview { app_id: 620 }]));
+        rig.state.my_reviews.insert(620, Ok(Some(mine())));
+        draw(&mut w, &mut rig);
+        assert_eq!(w.text, "Too short.\nStill fun.");
+    }
+
+    #[test]
+    fn closing_asks_before_dropping_a_draft() {
+        let (mut w, mut rig) = open(Ok(Some(mine())));
+        // Nothing changed: closes at once.
+        assert!(!escape(&mut w, &mut rig));
+
+        let (mut w, mut rig) = open(Ok(None));
+        w.text = "A long review".into();
+        assert!(escape(&mut w, &mut rig));
+        draw(&mut w, &mut rig);
+        assert!(rig.shows("Discard your changes?"));
+        assert!(click(&mut w, &mut rig, "Keep writing"));
+        assert_eq!(w.text, "A long review");
+        // A late answer from Steam leaves the draft alone too.
+        rig.state.my_reviews.insert(620, Ok(Some(mine())));
+        draw(&mut w, &mut rig);
+        assert_eq!(w.text, "A long review");
+        assert!(escape(&mut w, &mut rig));
+        draw(&mut w, &mut rig);
+        let t = Theme::default();
+        let mut open = true;
+        rig.click("Discard", |ui, ctx| open &= w.show(ui, &t, ctx));
+        assert!(!open);
+    }
+
+    #[test]
+    fn a_draft_stays_with_its_account() {
+        let (mut w, mut rig) = open(Ok(None));
+        w.text = "Written as the first account".into();
+        rig.state.steam_id = 30;
+        draw(&mut w, &mut rig);
+        assert!(!w.editing && !w.unsaved());
+    }
 }
