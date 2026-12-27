@@ -1,7 +1,7 @@
 //! Store: search-as-you-type game suggestions for the Store search box,
 //! adapted from upstream work by `madonchik123` (PR #116 `918e2b2`).
 
-use super::{Load, Shared, Store, View};
+use super::{has_failed, Load, Shared, Store, View};
 use egui::{CornerRadius, Margin, Rect, Sense, Stroke, Ui, pos2, vec2};
 use extensions::Ctx;
 use i18n::t;
@@ -19,7 +19,7 @@ pub(crate) struct Suggest {
     typed: String,
     since: f64,
     /// The text asked about, and Steam's answer.
-    asked: Option<(String, Shared<Vec<Item>>)>,
+    pub(super) asked: Option<(String, Shared<Vec<Item>>)>,
     /// The last answer that arrived (shown while a newer one loads).
     last: Option<(String, Vec<Item>)>,
     /// The store's own search box: the dropdown is open, this row is picked.
@@ -48,8 +48,11 @@ impl Store {
             self.egui.request_repaint_after(std::time::Duration::from_secs_f64(PAUSE - (now - self.suggest.since) + 0.02));
         }
         if let Some((a, slot)) = &self.suggest.asked {
-            if let Load::Ready(v) = &*slot.lock().unwrap() {
-                self.suggest.last = Some((a.clone(), v.clone()));
+            match &*slot.lock().unwrap() {
+                Load::Ready(v) => self.suggest.last = Some((a.clone(), v.clone())),
+                // Not the games of an earlier text.
+                Load::Failed(_) => self.suggest.last = None,
+                Load::Loading => {}
             }
         }
         let (_, items) = self.suggest.last.clone()?;
@@ -58,10 +61,15 @@ impl Store {
         Some(shown)
     }
 
+    /// Steam didn't answer about `query`.
+    pub(crate) fn suggestions_failed(&self, query: &str) -> bool {
+        self.suggest.asked.as_ref().is_some_and(|(a, slot)| a == query.trim() && has_failed(slot))
+    }
+
     /// Still waiting for Steam about `query`.
     pub(crate) fn suggestions_loading(&self, query: &str) -> bool {
         let q = query.trim();
-        self.suggest.last.as_ref().is_none_or(|(a, _)| a != q) && q.chars().count() >= 2
+        !self.suggestions_failed(q) && self.suggest.last.as_ref().is_none_or(|(a, _)| a != q) && q.chars().count() >= 2
     }
 
     /// The store's search box in the subnav bar, with its suggestion dropdown.
@@ -90,6 +98,8 @@ impl Store {
         }
         if r.gained_focus() {
             self.suggest.open = true;
+            // Coming back to the box asks again.
+            self.suggest.asked.take_if(|(_, slot)| has_failed(slot));
         }
         let mut pick: Option<usize> = None;
         if r.lost_focus() {
@@ -100,8 +110,14 @@ impl Store {
             }
         }
         if self.suggest.open && q.chars().count() >= 2 {
-            let loading = self.suggestions_loading(&q);
-            let (clicked, outside) = suggestion_popup(ui.ctx(), t, r.rect, &q, &items, loading, &mut self.suggest.sel);
+            let status = if self.suggestions_loading(&q) {
+                t!("Searching…")
+            } else if self.suggestions_failed(&q) {
+                t!("Search failed")
+            } else {
+                t!("No games match.")
+            };
+            let (clicked, outside) = suggestion_popup(ui.ctx(), t, r.rect, &q, &items, status, &mut self.suggest.sel);
             if clicked.is_some() {
                 pick = clicked;
             } else if outside && !r.has_focus() {
@@ -133,8 +149,9 @@ pub(crate) fn prev_row(sel: Option<usize>) -> Option<usize> {
 
 /// The dropdown under the Store search box (`anchor`): one row per game, then
 /// "See all results for …". Kept inside the window. Returns a clicked row and
-/// whether the pointer clicked outside the dropdown and search box.
-pub(crate) fn suggestion_popup(ctx: &egui::Context, t: &Theme, anchor: Rect, query: &str, items: &[Item], loading: bool, sel: &mut Option<usize>) -> (Option<usize>, bool) {
+/// whether the pointer clicked outside the dropdown and search box. `status`
+/// is shown while there are no games.
+pub(crate) fn suggestion_popup(ctx: &egui::Context, t: &Theme, anchor: Rect, query: &str, items: &[Item], status: &str, sel: &mut Option<usize>) -> (Option<usize>, bool) {
     let screen = ctx.content_rect();
     let width = anchor.width().max(380.0).min((screen.width() - 16.0).max(200.0));
     let x = anchor.left().min(screen.right() - width - 8.0).max(screen.left() + 8.0);
@@ -153,10 +170,9 @@ pub(crate) fn suggestion_popup(ctx: &egui::Context, t: &Theme, anchor: Rect, que
                     ui.set_width(width);
                     w::menu_spacing(ui);
                     if items.is_empty() {
-                        let text = if loading { t!("Searching…") } else { t!("No games match.") };
                         ui.horizontal(|ui| {
                             ui.add_space(12.0);
-                            ui.label(w::text(text, 12.5, t.text_faint));
+                            ui.label(w::text(status, 12.5, t.text_faint));
                         });
                         ui.add_space(4.0);
                     }

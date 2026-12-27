@@ -128,6 +128,17 @@ pub(crate) struct EditState {
 }
 
 impl EditState {
+    /// See the desktop editor's `session_changed`.
+    fn session_changed(&mut self, same_account: bool) {
+        if same_account {
+            self.asked &= self.draft.is_some();
+            self.asked_locations.clear();
+            self.badges_asked = false;
+        } else {
+            *self = EditState { section: self.section, ..Default::default() };
+        }
+    }
+
     fn saving(&self) -> bool {
         self.pending > 0
     }
@@ -135,6 +146,8 @@ impl EditState {
 
 #[derive(Default)]
 pub(crate) struct ProfileState {
+    /// The account drafts and requests below belong to (0 = signed out).
+    account: SteamId,
     requested: HashSet<SteamId>,
     games_requested: HashSet<SteamId>,
     /// (steam_id, list_tag, key): tag 1=Badges, 2=Reviews, 3=Groups, 4=Cards.
@@ -149,6 +162,17 @@ pub(crate) struct ProfileState {
     pub comment_open: bool,
     comment_start: HashMap<SteamId, u32>,
     pub edit: EditState,
+}
+
+/// A profile list that Steam hides (private), or that didn't load: then with
+/// "Try again", which sends `retry`.
+#[allow(clippy::too_many_arguments)]
+fn list_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, y: f32, error: &str, title: &str, private: &str, retry: Command) {
+    if error == "private" {
+        empty(bp, ui, f, y, icons::LOCK_SIMPLE, title, private, None);
+    } else if empty(bp, ui, f, y, icons::WARNING, t!("This page didn't load"), &i18n::tr_dyn(error), Some((icons::REFRESH, t!("Try again")))) == Some(true) {
+        f.app.client.send(retry);
+    }
 }
 
 impl ProfileState {
@@ -246,6 +270,20 @@ impl ProfileState {
     }
 
     pub(crate) fn on_event(&mut self, event: &Event, client: &client::Client, my_id: SteamId, actions: &mut Vec<Action>) {
+        if let Some(account) = event.session_account() {
+            let same = account != 0 && account == self.account;
+            self.account = account;
+            self.edit.session_changed(same);
+            if !same {
+                self.comment_draft.clear();
+                self.comment_open = false;
+            }
+            self.requested.clear();
+            self.games_requested.clear();
+            self.lists_requested.clear();
+            self.showcase_requested.clear();
+            self.social_requested.clear();
+        }
         match event {
             Event::Profile(p) => {
                 self.requested.remove(&p.steam_id);
@@ -1333,8 +1371,7 @@ pub(super) fn games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
             return y - top + 32.0 * s;
         }
         Some(Err(e)) => {
-            let body = if e == "private" { t!("Its owner has chosen not to show their games.").to_string() } else { e };
-            empty(bp, ui, f, y, icons::LOCK_SIMPLE, t!("These games are hidden"), &body, None);
+            list_error(bp, ui, f, y, &e, t!("These games are hidden"), t!("Its owner has chosen not to show their games."), Command::LoadPlayerGames { steam_id: id, language: i18n::language().steam_name().into() });
             return y - top + 340.0 * s;
         }
         Some(Ok(g)) => g,
@@ -1449,8 +1486,7 @@ pub(super) fn badges_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
             return y - top + 32.0 * s;
         }
         Some(Err(e)) => {
-            let body = if e == "private" { t!("Its owner has chosen to keep it private.").to_string() } else { e };
-            empty(bp, ui, f, y, icons::LOCK_SIMPLE, t!("These badges are hidden"), &body, None);
+            list_error(bp, ui, f, y, &e, t!("These badges are hidden"), t!("Its owner has chosen to keep it private."), Command::LoadBadges { steam_id: id });
             return y - top + 340.0 * s;
         }
         Some(Ok(b)) => b,
@@ -1543,8 +1579,7 @@ pub(super) fn cards_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
             return y - top + 32.0 * s;
         }
         Some(Err(e)) => {
-            let body = if e == "private" { t!("Its owner has chosen to keep it private.").to_string() } else { e };
-            empty(bp, ui, f, y, icons::LOCK_SIMPLE, t!("This card collection is hidden"), &body, None);
+            list_error(bp, ui, f, y, &e, t!("This card collection is hidden"), t!("Its owner has chosen to keep it private."), Command::LoadCardSet { steam_id: id, app_id: app, foil });
             return y - top + 340.0 * s;
         }
         Some(Ok(s)) => s,
@@ -1683,8 +1718,7 @@ pub(super) fn reviews_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
             return y - top + 32.0 * s;
         }
         Some(Err(e)) => {
-            let body = if e == "private" { t!("Its owner has chosen to keep it private.").to_string() } else { e };
-            empty(bp, ui, f, y, icons::LOCK_SIMPLE, t!("These reviews are hidden"), &body, None);
+            list_error(bp, ui, f, y, &e, t!("These reviews are hidden"), t!("Its owner has chosen to keep it private."), Command::LoadReviews { steam_id: id, page });
             return y - top + 340.0 * s;
         }
         Some(Ok(r)) => r,
@@ -1797,8 +1831,7 @@ pub(super) fn groups_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
             return y - top + 32.0 * s;
         }
         Some(Err(e)) => {
-            let body = if e == "private" { t!("Its owner has chosen to keep it private.").to_string() } else { e };
-            empty(bp, ui, f, y, icons::LOCK_SIMPLE, t!("These groups are hidden"), &body, None);
+            list_error(bp, ui, f, y, &e, t!("These groups are hidden"), t!("Its owner has chosen to keep it private."), Command::LoadGroups { steam_id: id });
             return y - top + 340.0 * s;
         }
         Some(Ok(g)) => g,

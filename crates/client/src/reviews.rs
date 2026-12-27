@@ -5,7 +5,7 @@
 //! signed-in web session).
 
 use crate::market::Web;
-use model::{AppId, AppReview, AppReviews, ReviewFilter, ReviewKind, ReviewOrder, ReviewWindow, UserReview};
+use model::{AppId, AppReview, AppReviews, ReviewFilter, ReviewKind, ReviewOrder, ReviewWindow, UserReview, UserReviews};
 use serde_json::Value;
 
 const STORE: &str = "https://store.steampowered.com";
@@ -126,14 +126,25 @@ pub fn parse(v: &Value) -> Result<AppReviews, String> {
 pub async fn mine(web: &Web, app_id: AppId) -> Result<Option<UserReview>, String> {
     for page in 1..=30 {
         let list = crate::social::reviews(Some(web), web.me, page).await?;
-        if let Some(r) = list.items.iter().find(|r| r.app_id == app_id) {
-            return Ok(Some(r.clone()));
-        }
-        if list.items.is_empty() || page * 10 >= list.total {
-            break;
+        if let Some(found) = find_mine(&list, app_id, page)? {
+            return Ok(found);
         }
     }
     Ok(None)
+}
+
+/// What one of your Reviews pages says about a game: your review, that you
+/// have none, or nothing yet (`None`: read the next page).
+fn find_mine(list: &UserReviews, app_id: AppId, page: u32) -> Result<Option<Option<UserReview>>, String> {
+    if let Some(r) = list.items.iter().find(|r| r.app_id == app_id) {
+        return Ok(Some(Some(r.clone())));
+    }
+    // A later page is only read when there are more reviews: empty, it
+    // didn't load, and your review may be on it.
+    if list.items.is_empty() && (page > 1 || list.total > 0) {
+        return Err("Steam didn't return all of your reviews".into());
+    }
+    Ok((page * 10 >= list.total).then_some(None))
 }
 
 /// What you're posting.
@@ -233,6 +244,19 @@ mod tests {
         let next = rt.block_on(super::load(1145360, "english", first.cursor.as_deref().unwrap())).unwrap();
         assert_eq!(next.items.len(), 20);
         assert!(next.items.iter().all(|r| !first.items.iter().any(|f| f.id == r.id)), "second page repeats the first");
+    }
+
+    #[test]
+    fn an_empty_page_does_not_hide_your_review() {
+        use super::find_mine;
+        let review = |app_id| model::UserReview { app_id, ..Default::default() };
+        let list = |apps: std::ops::Range<u32>, total| model::UserReviews { items: apps.map(review).collect(), total };
+        assert_eq!(find_mine(&list(1..11, 12), 5, 1), Ok(Some(Some(review(5)))));
+        assert_eq!(find_mine(&list(1..11, 12), 620, 1), Ok(None), "read page 2");
+        assert_eq!(find_mine(&list(11..13, 12), 620, 2), Ok(Some(None)));
+        assert_eq!(find_mine(&list(0..0, 0), 620, 1), Ok(Some(None)), "no reviews at all");
+        assert!(find_mine(&list(0..0, 0), 620, 2).is_err());
+        assert!(find_mine(&list(0..0, 12), 620, 1).is_err());
     }
 
     #[test]

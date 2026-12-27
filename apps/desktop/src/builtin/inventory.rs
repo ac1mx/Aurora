@@ -50,6 +50,8 @@ enum View {
 
 #[derive(Default)]
 pub struct Inventory {
+    /// The account signed in (0 = none); a new one starts afresh.
+    account: SteamId,
     owner: Option<SteamId>,
     app: Option<(AppId, u64)>,
     selected: Option<u64>,
@@ -263,6 +265,16 @@ impl Extension for Inventory {
                     w::empty(ui, &t, icons::LOCK_SIMPLE, t!("This inventory is private"), t!("Its owner has chosen not to show it."));
                 } else {
                     w::empty(ui, &t, icons::WARNING, t!("Couldn't load this inventory"), err);
+                    ui.add_space(12.0);
+                    ui.vertical_centered(|ui| {
+                        if w::button(ui, &t, Some(icons::REFRESH), t!("Try again"), w::Kind::Secondary, w::Size::Md).clicked() {
+                            // The list of games didn't load either: it comes first.
+                            if fallback {
+                                ctx.send(Command::LoadInventoryApps { steam_id: owner });
+                            }
+                            ctx.send(Command::LoadInventory { steam_id: owner, app_id: app, context_id: cx, language: lang.clone() });
+                        }
+                    });
                 }
                 return;
             }
@@ -437,6 +449,25 @@ impl Extension for Inventory {
     }
 
     fn on_event(&mut self, event: &Event, ctx: &mut Ctx) {
+        if let Some(account) = event.session_account() {
+            self.requested.clear();
+            self.games_requested.clear();
+            self.apps_requested.clear();
+            self.price_queue.clear();
+            self.price_asked.clear();
+            self.full_asked.clear();
+            self.listings_requested = false;
+            // Items picked from another account's inventory can't be sold or traded.
+            if account != self.account {
+                self.account = account;
+                self.sell = None;
+                self.trade = None;
+                self.app = None;
+                self.selected = None;
+            } else if let Some(d) = &mut self.trade {
+                d.asked.clear();
+            }
+        }
         if let client::Event::Inventory(inv) = event {
             self.requested.remove(&(inv.steam_id, inv.app_id, inv.context_id));
         }
@@ -641,5 +672,25 @@ fn skeleton_grid(ui: &mut Ui, t: &Theme) {
             }
         });
         ui.add_space(4.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::builtin::test_rig::Rig;
+    use client::Event;
+
+    #[test]
+    fn asks_again_after_signing_in_again() {
+        let (mut page, mut rig) = (Inventory::default(), Rig::new(0));
+        for _ in 0..2 {
+            rig.event(&mut page, Event::LoggedIn { steam_id: 20, account: "a".into() });
+            for _ in 0..2 {
+                rig.frame(|ui, ctx| page.page("inventory", ui, ctx));
+            }
+            assert_eq!(rig.sent().iter().filter(|c| matches!(c, Command::LoadInventoryApps { steam_id: 20 })).count(), 1);
+            rig.event(&mut page, Event::LoggedOut { reason: String::new() });
+        }
     }
 }

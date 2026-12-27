@@ -63,6 +63,13 @@ impl Default for GroupUiState {
 }
 
 impl GroupUiState {
+    /// Load groups and channels again: the session's copies are gone.
+    pub fn session_changed(&mut self) {
+        self.loaded_groups.clear();
+        self.loaded_channels.clear();
+        self.last_search.clear();
+    }
+
     pub fn open_create(&mut self) {
         self.modal = Some(GroupModal::CreateGroup { name: String::new(), filter: String::new(), selected: HashSet::new() });
     }
@@ -695,9 +702,10 @@ pub fn invite_card(
 ) {
     let key = inv.key();
     let ask_id = egui::Id::unique(("gc-inv-asked", &key));
-    let asked = ui.ctx().data(|d| d.get_temp::<bool>(ask_id)).unwrap_or(false);
+    // Asked again after a while: the answer doesn't survive signing out.
+    let asked = ui.ctx().data(|d| d.get_temp::<std::time::Instant>(ask_id)).is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(30));
     if !state.group_invite_previews.contains_key(&key) && !asked {
-        ui.ctx().data_mut(|d| d.insert_temp(ask_id, true));
+        ui.ctx().data_mut(|d| d.insert_temp(ask_id, std::time::Instant::now()));
         client.send(Command::ResolveGroupInvite { invite: inv.clone() });
     }
     let preview = state.group_invite_previews.get(&key);

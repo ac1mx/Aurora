@@ -25,7 +25,7 @@ pub struct TradeDialog {
     url_error: bool,
     message: String,
     sending: bool,
-    asked: BTreeSet<SteamId>,
+    pub(super) asked: BTreeSet<SteamId>,
 }
 
 impl TradeDialog {

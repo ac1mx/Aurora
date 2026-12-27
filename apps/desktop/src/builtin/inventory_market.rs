@@ -31,12 +31,29 @@ fn money(cents: u64, currency: i32) -> String {
     format_money(cents as i64, currency)
 }
 
-/// "12,50" / "12.5" / "12" -> cents.
-fn parse_amount(s: &str) -> Option<u64> {
-    let s = s.trim().replace(' ', "").replace(',', ".");
-    let s: String = s.chars().filter(|c| c.is_ascii_digit() || *c == '.').collect();
-    let v: f64 = s.parse().ok()?;
-    (v > 0.0).then(|| (v * 100.0).round() as u64)
+/// The smallest amount this currency has, in minor units.
+fn smallest(currency: i32) -> u64 {
+    if model::whole_units_only(currency) { 100 } else { 1 }
+}
+
+/// A price as it's prefilled in the sell dialog.
+fn plain_amount(cents: u64, currency: i32) -> String {
+    if model::whole_units_only(currency) { (cents / 100).to_string() } else { format!("{}.{:02}", cents / 100, cents % 100) }
+}
+
+/// The fee rules, with receipts that are whole amounts of the currency.
+fn rules_for(mut rules: fees::Rules, currency: i32) -> fees::Rules {
+    rules.increment = rules.increment.max(smallest(currency));
+    rules
+}
+
+/// Why the typed price can't be used.
+fn amount_error(e: model::AmountError, typed: &str, currency: i32) -> String {
+    match e {
+        model::AmountError::Invalid => t!("Aurora can't read that price. Type it like {example}.", example = plain_amount(if model::whole_units_only(currency) { 120_000 } else { 1250 }, currency)),
+        model::AmountError::Ambiguous => t!("{amount} can be read two ways. Leave out the thousands separator.", amount = typed.trim()),
+        model::AmountError::NoDecimals => t!("Prices in {currency} have no decimals. Type a whole amount.", currency = model::currency(currency).0),
+    }
 }
 
 impl Inventory {
@@ -218,14 +235,16 @@ impl Inventory {
             ladders(ui, t, &price, currency);
         }
 
-        let rules = price.fee_rules.unwrap_or(ctx.state.fee_rules);
+        let rules = rules_for(price.fee_rules.unwrap_or(ctx.state.fee_rules), currency);
         let game_fee = item.market_fee.unwrap_or(rules.game_default);
         if mine {
             ui.add_space(10.0);
-            let min_pay = fees::buyer_pays(1, game_fee, &rules);
+            let unit = rules.increment.max(1);
+            // Up to a price that can be typed in this currency.
+            let min_pay = fees::buyer_pays(unit, game_fee, &rules).next_multiple_of(smallest(currency));
             // Steam extensions' two shortcuts: undercut the cheapest listing by
             // one unit, or sell straight to the highest buy order.
-            let quick = price.lowest_sell.or_else(|| price.lowest.as_deref().and_then(model::parse_money)).map(|l| l.saturating_sub(1).max(min_pay));
+            let quick = price.lowest_sell.or_else(|| price.lowest.as_deref().and_then(model::parse_money)).map(|l| (l.saturating_sub(1) / unit * unit).max(min_pay));
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
                 if let Some(q) = quick {
@@ -252,7 +271,6 @@ impl Inventory {
     }
 
     fn open_sell(&mut self, item: &InventoryItem, count: u64, app: AppId, game_fee: f64, pays: u64, currency: i32) {
-        let _ = currency;
         self.sell = Some(SellDialog {
             app,
             context: item.context_id,
@@ -263,7 +281,7 @@ impl Inventory {
             // Grouped tiles stand for several assets; sell from this stack only.
             max_amount: item.amount.max(1).min(count.max(1)),
             amount: 1,
-            pays: format!("{:.2}", pays as f64 / 100.0),
+            pays: plain_amount(pays, currency),
             game_fee,
         });
     }
@@ -271,7 +289,7 @@ impl Inventory {
     pub(super) fn sell_dialog(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         let Some(d) = &mut self.sell else { return };
         let currency = wallet_currency(ctx);
-        let rules = ctx.state.fee_rules;
+        let rules = rules_for(ctx.state.fee_rules, currency);
         let mut close = false;
         let mut send = None;
         ui::widgets::modal(ui.ctx(), egui::Id::unique("sell-item")).show(ui.ctx(), |ui| {
@@ -298,7 +316,8 @@ impl Inventory {
                     ui.label(w::text(t!("of {n}", n = d.max_amount), 12.5, t.text_faint));
                 });
             }
-            let pays = parse_amount(&d.pays).unwrap_or(0);
+            let typed = model::parse_amount(&d.pays, currency);
+            let pays = typed.unwrap_or(0);
             let receive = fees::you_receive(pays, d.game_fee, &rules);
             let (steam_fee, game_fee) = fees::split(receive, d.game_fee, &rules);
             ui.add_space(8.0);
@@ -312,13 +331,17 @@ impl Inventory {
                         });
                     });
                 };
+                // How the typed price was read.
+                row(ui, t!("Buyer pays"), typed.map_or_else(|_| "\u{2014}".to_string(), |p| money(p, currency)), false);
                 row(ui, t!("Steam fee"), money(steam_fee, currency), false);
                 row(ui, t!("Game fee"), money(game_fee, currency), false);
                 let each = if d.amount > 1 { format!("  ×{}", d.amount) } else { String::new() };
                 row(ui, t!("You receive"), format!("{}{each}", money(receive, currency)), true);
             });
             let valid = receive > 0;
-            if !valid && pays > 0 {
+            if let Some(e) = typed.err().filter(|_| !d.pays.trim().is_empty()) {
+                ui.add(egui::Label::new(w::text(amount_error(e, &d.pays, currency), 12.5, t.danger)).wrap());
+            } else if !valid && pays > 0 {
                 ui.label(w::text(t!("That's below the lowest price Steam allows."), 12.5, t.danger));
             }
             ui.add_space(6.0);
@@ -357,6 +380,12 @@ impl Inventory {
             }
             Some(Err(e)) => {
                 w::empty(ui, t, icons::WARNING, t!("Couldn't load your listings"), &i18n::tr_dyn(e));
+                ui.add_space(12.0);
+                ui.vertical_centered(|ui| {
+                    if w::button(ui, t, Some(icons::REFRESH), t!("Try again"), w::Kind::Secondary, w::Size::Md).clicked() {
+                        ctx.send(Command::LoadMyListings);
+                    }
+                });
                 return;
             }
             Some(Ok(d)) => d.clone(),
@@ -549,6 +578,65 @@ fn ladders(ui: &mut Ui, t: &Theme, p: &MarketPrice, currency: i32) {
             let y = rect.top() + line * (i as f32 + 1.5);
             painter.text(pos2(left, y), Align2::LEFT_CENTER, money(*price, currency), w::font(12.0), color);
             painter.text(pos2(right, y), Align2::RIGHT_CENTER, n.to_string(), w::font(12.0), t.text_faint);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::builtin::test_rig::Rig;
+
+    fn dialog(pays: &str, currency: i32) -> (Inventory, Rig) {
+        let mut rig = Rig::new(20);
+        rig.state.wallet = Some((0, currency));
+        let inventory = Inventory {
+            sell: Some(SellDialog { app: 730, context: 2, asset: 1, name: "Case".into(), icon: String::new(), name_color: None, max_amount: 1, amount: 1, pays: pays.into(), game_fee: 0.1 }),
+            ..Default::default()
+        };
+        (inventory, rig)
+    }
+
+    /// What the seller gets for the typed price, or `None` when it's refused.
+    fn listed(pays: &str, currency: i32) -> Option<u64> {
+        let (mut inventory, mut rig) = dialog(pays, currency);
+        let t = Theme::default();
+        rig.frame(|ui, ctx| inventory.sell_dialog(ui, &t, ctx));
+        rig.frame(|ui, ctx| inventory.sell_dialog(ui, &t, ctx));
+        rig.click("Put up for sale", |ui, ctx| inventory.sell_dialog(ui, &t, ctx));
+        rig.sent().into_iter().find_map(|c| if let Command::SellItem { receive, .. } = c { Some(receive) } else { None })
+    }
+
+    #[test]
+    fn a_price_with_thousands_is_never_listed_for_less() {
+        assert_eq!(listed("1234.50", 1), Some(107_349));
+        assert_eq!(listed("1,234.50", 1), Some(107_349));
+        assert_eq!(listed("1.234,50", 3), Some(107_349));
+        for doubtful in ["1.000", "1,2,3", "12a"] {
+            assert_eq!(listed(doubtful, 1), None, "{doubtful}");
+        }
+        // Whole yen only.
+        assert_eq!(listed("1,200", 8), Some(104_300));
+        assert_eq!(listed("12.5", 8), None);
+    }
+
+    #[test]
+    fn a_refused_price_says_why() {
+        for (typed, currency, why) in [("1.000", 1, "can be read two ways"), ("x", 1, "can't read that price"), ("12.5", 8, "Prices in JPY have no decimals")] {
+            let (mut inventory, mut rig) = dialog(typed, currency);
+            let t = Theme::default();
+            rig.frame(|ui, ctx| inventory.sell_dialog(ui, &t, ctx));
+            rig.frame(|ui, ctx| inventory.sell_dialog(ui, &t, ctx));
+            assert!(rig.shows(why), "{typed}");
+        }
+    }
+
+    #[test]
+    fn prefilled_prices_read_back_the_same() {
+        for currency in 1..=47 {
+            for cents in [300, 1200, 123_400, 100_000] {
+                assert_eq!(model::parse_amount(&plain_amount(cents, currency), currency), Ok(cents), "currency {currency}");
+            }
         }
     }
 }

@@ -178,6 +178,9 @@ impl Extension for Settings {
 
     fn on_event(&mut self, event: &client::Event, _ctx: &mut Ctx) {
         self.controller.on_event(event);
+        if event.session_changed() {
+            self.acct.session_changed();
+        }
     }
 
     fn page(&mut self, _page: &str, ui: &mut Ui, ctx: &mut Ctx) {

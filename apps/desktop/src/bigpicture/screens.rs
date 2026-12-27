@@ -1401,7 +1401,9 @@ fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             y += 400.0 * s;
         }
         Some(Err(e)) => {
-            empty(bp, ui, f, y, icons::WARNING, t!("The store couldn't load"), &i18n::tr_dyn(&e), None);
+            if empty(bp, ui, f, y, icons::WARNING, t!("The store couldn't load"), &i18n::tr_dyn(&e), Some((icons::REFRESH, t!("Try again")))) == Some(true) {
+                with_store(f.app, f.actions, |store, _| store.retry_front());
+            }
             y += 400.0 * s;
         }
         Some(Ok(front)) => {
@@ -1990,7 +1992,12 @@ fn search(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         }
         Some(Err(e)) => {
             p.text(pos2(left, y), Align2::LEFT_TOP, i18n::tr_dyn(&e), w::font(22.0 * s), f.t.danger);
-            y += 40.0 * s;
+            y += 48.0 * s;
+            let (_, hit) = button(bp, ui, f, Id::unique("bp-search-retry"), pos2(left, y), 0.0, Some(icons::REFRESH), t!("Try again"), Kind::Secondary, None);
+            if hit.activated {
+                with_store(f.app, f.actions, |store, _| store.retry_search());
+            }
+            y += 72.0 * s;
         }
         Some(Ok(items)) if items.is_empty() => {
             p.text(pos2(left, y), Align2::LEFT_TOP, t!("No games found"), w::font(22.0 * s), f.t.text_dim);

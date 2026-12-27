@@ -68,6 +68,19 @@ pub(super) struct EditState {
 }
 
 impl EditState {
+    /// A session started or ended. Another account's values must never be
+    /// shown, let alone saved; after a reconnect the draft is kept and only
+    /// what never arrived is asked for again.
+    fn session_changed(&mut self, same_account: bool) {
+        if same_account {
+            self.asked &= self.draft.is_some();
+            self.asked_locations.clear();
+            self.badges_asked = false;
+        } else {
+            *self = EditState { section: self.section, ..Default::default() };
+        }
+    }
+
     fn saving(&self) -> bool {
         self.pending > 0
     }
@@ -658,6 +671,29 @@ impl Profile {
         }
     }
 
+    /// Forget what was asked for (and, for another account, what was typed)
+    /// when a session starts or ends.
+    pub(super) fn session_event(&mut self, event: &client::Event) {
+        let Some(account) = event.session_account() else { return };
+        let same = account != 0 && account == self.account;
+        self.account = account;
+        self.edit.session_changed(same);
+        if !same {
+            self.comment_draft.clear();
+            self.confirm_clear_aliases = false;
+        }
+        self.vanity_requested.clear();
+        self.requested.clear();
+        self.games_requested.clear();
+        self.lists_requested.clear();
+        self.showcase_requested.clear();
+        self.classic_inventory_requested.clear();
+        self.showcase_inventories.clear();
+        self.page_requested.clear();
+        self.aliases_requested.clear();
+        self.social_requested.clear();
+    }
+
     pub(super) fn edit_event(&mut self, event: &client::Event, ctx: &mut Ctx) {
         if let client::Event::ProfileEdit(res) = event {
             if self.edit.reloading || self.edit.draft.is_none() {
@@ -1117,5 +1153,38 @@ mod tests {
         assert_eq!(community_badge_id("https://steamcommunity.com/profiles/76561197960265729/badges/2"), Some(2));
         assert_eq!(community_badge_id("https://steamcommunity.com/id/x/badges/13/"), Some(13));
         assert_eq!(community_badge_id("https://steamcommunity.com/profiles/1/gamecards/413150/"), None);
+    }
+
+    #[test]
+    fn another_accounts_profile_is_never_shown_or_saved() {
+        use crate::builtin::test_rig::Rig;
+        use client::Event;
+        let login = |steam_id: u64| Event::LoggedIn { steam_id, account: steam_id.to_string() };
+        let answer = |name: &str, level: u8| {
+            let mut e = ProfileEdit { persona_name: name.into(), ..Default::default() };
+            e.privacy.profile = level;
+            Event::ProfileEdit(Ok(e))
+        };
+        let loads = |rig: &mut Rig| rig.sent().iter().filter(|c| matches!(c, Command::LoadProfileEdit { .. })).count();
+        let (mut p, mut rig) = (Profile::new(Default::default()), Rig::new(0));
+        let t = Theme::default();
+
+        rig.event(&mut p, login(20));
+        rig.frame(|ui, ctx| p.edit_page(ui, &t, ctx));
+        assert_eq!(loads(&mut rig), 1);
+        rig.event(&mut p, answer("Alice", 3));
+        // Reconnecting keeps what was typed.
+        p.edit.draft.as_mut().unwrap().persona_name = "Alice, typing".into();
+        rig.event(&mut p, login(20));
+        assert_eq!(p.edit.draft.as_ref().unwrap().persona_name, "Alice, typing");
+
+        rig.event(&mut p, Event::LoggedOut { reason: String::new() });
+        assert!(p.edit.draft.is_none());
+        rig.event(&mut p, login(30));
+        rig.frame(|ui, ctx| p.edit_page(ui, &t, ctx));
+        assert_eq!(loads(&mut rig), 1);
+        assert!(p.edit.draft.is_none() && !rig.shows("Alice"));
+        rig.event(&mut p, answer("Bob", 1));
+        assert_eq!(p.edit.draft.as_ref().unwrap().privacy.profile, 1);
     }
 }

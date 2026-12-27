@@ -145,6 +145,11 @@ impl AccountPages {
         self.asked = [false; 4];
     }
 
+    /// The pages' data went with the session: ask again.
+    pub fn session_changed(&mut self) {
+        self.asked = [false; 4];
+    }
+
     pub fn show(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         match self.view {
             AccountView::Home => {}

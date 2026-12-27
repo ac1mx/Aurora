@@ -110,6 +110,9 @@ pub struct State {
     pub download_queue: Vec<AppId>,
     pub wishlist: Option<Vec<(AppId, u64)>>,
     pub cart: Option<Vec<model::CartLine>>,
+    /// Why the wishlist or cart didn't load, until it does.
+    pub wishlist_error: Option<String>,
+    pub cart_error: Option<String>,
     pub license_count: usize,
     /// `None` until PICS has answered.
     pub apps: Option<BTreeMap<AppId, OwnedApp>>,
@@ -782,7 +785,7 @@ impl State {
                 }
             }
             Event::KeyActivated(_) | Event::WorkshopUnsubscribed { .. } => {}
-            Event::WorkshopResults { .. } | Event::WorkshopSubscribed { .. } | Event::WorkshopSync { .. } | Event::FreeLicense { .. } => {}
+            Event::WorkshopResults { .. } | Event::WorkshopFailed { .. } | Event::WorkshopSubscribed { .. } | Event::WorkshopSync { .. } | Event::FreeLicense { .. } => {}
             Event::Download(d) => {
                 self.downloads.insert(d.app_id, d.clone());
             }
@@ -826,8 +829,16 @@ impl State {
                     }
                 }
             }
-            Event::Wishlist(w) => self.wishlist = Some(w.clone()),
-            Event::Cart(c) => self.cart = Some(c.clone()),
+            Event::Wishlist(w) => {
+                self.wishlist = Some(w.clone());
+                self.wishlist_error = None;
+            }
+            Event::Cart(c) => {
+                self.cart = Some(c.clone());
+                self.cart_error = None;
+            }
+            Event::WishlistFailed(e) => self.wishlist_error = Some(e.clone()),
+            Event::CartFailed(e) => self.cart_error = Some(e.clone()),
             Event::Unhandled { .. } => {}
             Event::LaunchMode { app_id, mode } => {
                 self.launch_modes.insert(*app_id, mode.clone());

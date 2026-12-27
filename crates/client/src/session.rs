@@ -250,7 +250,10 @@ pub async fn run(mut cmds: Cmds, sink: Sink) {
             _ => None,
         };
         sink(Event::Connecting);
-        match session(login, &mut cmds, &sink, &mut next, &storage).await {
+        let (account_sink, signed_in) = account_sink(&sink);
+        let ended = session(login, &mut cmds, &account_sink, &mut next, &storage).await;
+        signed_in.store(false, std::sync::atomic::Ordering::Release);
+        match ended {
             Ok(reason) => sink(Event::LoggedOut { reason }),
             Err(_) if next.is_some() => {} // replaced by a newer login
             Err(e) if saved.is_some() && is_network(&e) => {
@@ -262,6 +265,76 @@ pub async fn run(mut cmds: Cmds, sink: Sink) {
             Err(e) => sink(Event::LoginFailed(e.to_string())),
         }
     }
+}
+
+/// A sink for one signed-in session. Requests still running when it ends must
+/// not hand their answers to whoever signs in next, so once the flag is off,
+/// answers about "your" account that don't name it are dropped. Everything
+/// else (running games, file moves) goes through.
+fn account_sink(sink: &Sink) -> (Sink, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    let signed_in = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (sink, on) = (sink.clone(), signed_in.clone());
+    let gated: Sink = std::sync::Arc::new(move |e: Event| {
+        if on.load(std::sync::atomic::Ordering::Acquire) || !is_own_account_answer(&e) {
+            sink(e);
+        }
+    });
+    (gated, signed_in)
+}
+
+fn is_own_account_answer(e: &Event) -> bool {
+    matches!(
+        e,
+        Event::ProfileEdit(_)
+            | Event::ProfileSaved { .. }
+            | Event::AliasesCleared(_)
+            | Event::AccountInfo { .. }
+            | Event::Email { .. }
+            | Event::Level(_)
+            | Event::Wallet { .. }
+            | Event::FeeRules(_)
+            | Event::PointsBalance(_)
+            | Event::Wishlist(_)
+            | Event::WishlistChanging { .. }
+            | Event::Cart(_)
+            | Event::WishlistFailed(_)
+            | Event::CartFailed(_)
+            | Event::MyListings(_)
+            | Event::DiscoveryQueue(_)
+            | Event::StoreRecommendations(_)
+            | Event::FollowedApps(_)
+            | Event::AppFollowed { .. }
+            | Event::AppIgnored { .. }
+            | Event::MyReview { .. }
+            | Event::ReviewSaved { .. }
+            | Event::History { .. }
+            | Event::Notifications(_)
+            | Event::NotificationsArrived(_)
+            | Event::SupportTickets(_)
+            | Event::SupportTicket { .. }
+            | Event::AccountSecurity(_)
+            | Event::Purchases { .. }
+            | Event::LicenseList(_)
+            | Event::RecentPlayers(_)
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn answers_of_an_ended_session_do_not_reach_the_next_account() {
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let out = seen.clone();
+    let sink: Sink = std::sync::Arc::new(move |e| out.lock().unwrap().push(e));
+    let (alice, signed_in) = account_sink(&sink);
+    alice(Event::ProfileEdit(Err("while signed in".into())));
+    signed_in.store(false, std::sync::atomic::Ordering::Release);
+    alice(Event::ProfileEdit(Err("too late".into())));
+    alice(Event::Wishlist(vec![(620, 1)]));
+    alice(Event::CartFailed("too late".into()));
+    // Not about the account: still told.
+    alice(Event::MoveProgress { app_id: 620, done_bytes: 1, total_bytes: 2 });
+    let seen = seen.lock().unwrap();
+    assert!(matches!(&seen[..], [Event::ProfileEdit(_), Event::MoveProgress { .. }]), "{seen:?}");
 }
 
 async fn connect_any() -> Result<(Connection, net::connection::Events), Error> {
@@ -2778,7 +2851,7 @@ impl Online {
                         .collect();
                     sink(Event::WorkshopResults { request_id, total: r.total() as u64, items });
                 }
-                Err(e) => sink(Event::StoreError(e.to_string())),
+                Err(e) => sink(Event::WorkshopFailed { request_id, error: e.to_string() }),
             }
         });
     }
@@ -2846,7 +2919,7 @@ impl Online {
             use proto::webui::*;
             match conn.call::<_, CWishlistGetWishlistResponse>("Wishlist.GetWishlist#1", &CWishlistGetWishlistRequest { steamid: Some(me) }).await {
                 Ok(r) => sink(Event::Wishlist(wishlist_in_order(&r.items))),
-                Err(e) => sink(Event::StoreError(e.to_string())),
+                Err(e) => sink(Event::WishlistFailed(e.to_string())),
             }
         });
     }
@@ -2937,7 +3010,7 @@ impl Online {
             use proto::webui::*;
             match conn.call::<_, CAccountCartGetCartResponse>("AccountCart.GetCart#1", &CAccountCartGetCartRequest { user_country: country }).await {
                 Ok(r) => sink(Event::Cart(cart_lines(r.cart))),
-                Err(e) => sink(Event::StoreError(e.to_string())),
+                Err(e) => sink(Event::CartFailed(e.to_string())),
             }
         });
     }

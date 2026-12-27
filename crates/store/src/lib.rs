@@ -411,8 +411,20 @@ fn dedup(items: &mut Vec<Item>) {
     items.retain(|i| seen.insert(i.app_id));
 }
 
+/// The percentage Steam shows for a price cut. Search answers don't carry it;
+/// Steam rounds the new price down, so undo that first ($0.99 to $0.49 is 50%,
+/// not 50.5%).
 fn discount(initial: u64, final_: u64) -> u8 {
-    if initial == 0 || final_ >= initial { 0 } else { (100 - final_ * 100 / initial) as u8 }
+    if initial == 0 || final_ >= initial {
+        return 0;
+    }
+    if final_ == 0 {
+        return 100;
+    }
+    let off = (initial - final_) * 100;
+    let down = off / initial;
+    let percent = if initial * (100 - down) / 100 == final_ { down } else { (off + initial / 2) / initial };
+    percent.clamp(1, 99) as u8
 }
 
 /// Store page URL, used for checkout in the browser.
@@ -624,6 +636,11 @@ mod tests {
     fn discount_math() {
         assert_eq!(super::discount(2000, 1000), 50);
         assert_eq!(super::discount(0, 0), 0);
+        // What Steam's store shows for these prices.
+        for (initial, final_, percent) in [(999, 199, 80), (1999, 299, 85), (99, 49, 50), (1999, 1339, 33), (5999, 1499, 75), (448_000, 448_00, 90), (120_000, 80_400, 33)] {
+            assert_eq!(super::discount(initial, final_), percent, "{initial} to {final_}");
+        }
+        assert_eq!((super::discount(5999, 5998), super::discount(5999, 1), super::discount(5999, 0)), (1, 99, 100));
     }
 
     #[test]

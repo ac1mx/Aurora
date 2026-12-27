@@ -1244,6 +1244,9 @@ pub struct UserReview {
     /// e.g. "Posted 24 March, 2017."
     pub posted: String,
     pub text: String,
+    /// The review has formatting (bold, headings, links…) that `text` leaves out.
+    #[serde(default)]
+    pub formatted: bool,
     /// e.g. "63 people found this review helpful".
     pub helpful: String,
     pub url: String,
@@ -1735,11 +1738,15 @@ pub mod fees {
         pub percent: f64,
         pub base: u64,
         pub game_default: f64,
+        /// Prices are whole multiples of this many minor units
+        /// (`wallet_currency_increment`); 0 when Steam didn't say.
+        #[serde(default)]
+        pub increment: u64,
     }
 
     impl Default for Rules {
         fn default() -> Self {
-            Self { minimum: 1, percent: 0.05, base: 0, game_default: DEFAULT_GAME }
+            Self { minimum: 1, percent: 0.05, base: 0, game_default: DEFAULT_GAME, increment: 0 }
         }
     }
 
@@ -1762,7 +1769,7 @@ pub mod fees {
     /// The most you receive while the buyer pays at most `pays`.
     pub fn you_receive(pays: u64, game_fee: f64, r: &Rules) -> u64 {
         if pays <= buyer_pays(1, game_fee, r) {
-            return if pays == buyer_pays(1, game_fee, r) { 1 } else { 0 };
+            return if pays == buyer_pays(1, game_fee, r) && r.increment <= 1 { 1 } else { 0 };
         }
         let mut x = ((pays.saturating_sub(r.base)) as f64 / (1.0 + r.percent + game_fee)).floor() as u64;
         while x > 0 && buyer_pays(x, game_fee, r) > pays {
@@ -1771,7 +1778,8 @@ pub mod fees {
         while buyer_pays(x + 1, game_fee, r) <= pays {
             x += 1;
         }
-        x
+        // Steam only takes amounts the currency has.
+        x - x % r.increment.max(1)
     }
 
     #[cfg(test)]
@@ -1787,6 +1795,12 @@ pub mod fees {
             for pays in 3..5000 {
                 assert!(buyer_pays(you_receive(pays, DEFAULT_GAME, &r), DEFAULT_GAME, &r) <= pays);
             }
+        }
+        #[test]
+        fn receives_whole_amounts_in_currencies_without_decimals() {
+            let r = Rules { minimum: 100, increment: 100, ..Rules::default() };
+            assert_eq!(you_receive(120_000, 0.1, &r), 104_300);
+            assert!(buyer_pays(104_300, 0.1, &r) <= 120_000);
         }
         #[test]
         fn matches_steam_with_a_currency_minimum() {
@@ -1813,6 +1827,134 @@ pub fn parse_money(s: &str) -> Option<u64> {
     let whole: String = digits.chars().filter(|c| c.is_ascii_digit()).collect();
     let v: u64 = whole.parse().ok()?;
     Some(if has_cents { v } else { v * 100 })
+}
+
+/// Why a typed amount wasn't understood.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AmountError {
+    /// Not a number, or its separators are in odd places.
+    Invalid,
+    /// "1.000": a thousand, or one with three decimals?
+    Ambiguous,
+    /// This currency has no smaller unit.
+    NoDecimals,
+}
+
+/// Currencies whose prices are always whole ("¥ 1,200").
+pub fn whole_units_only(code: i32) -> bool {
+    matches!(currency(code).0, "JPY" | "KRW" | "VND" | "IDR" | "CLP" | "COP")
+}
+
+/// An amount as people type it in this currency ("1,234.50", "1 234,5",
+/// "12.50 €") in minor units. Both "." and "," work as the decimal mark;
+/// what can't be read for certain is an error, never a guess.
+pub fn parse_amount(typed: &str, code: i32) -> Result<u64, AmountError> {
+    use AmountError::*;
+    let (iso, symbol, _) = currency(code);
+    let mut s = typed.trim();
+    for mark in [iso, symbol.trim(), "$"].into_iter().filter(|m| !m.is_empty()) {
+        s = s.strip_prefix(mark).or_else(|| s.strip_suffix(mark)).unwrap_or(s).trim();
+    }
+    let s: String = s
+        .chars()
+        .map(|c| match c {
+            c if c.is_whitespace() => ' ',
+            '’' => '\'',
+            c => c,
+        })
+        .collect();
+    if !s.contains(|c: char| c.is_ascii_digit()) || s.contains(|c: char| !c.is_ascii_digit() && !" '.,".contains(c)) {
+        return Err(Invalid);
+    }
+    // Which mark, if any, starts the decimals.
+    let last = s.rfind(['.', ',']);
+    let (whole, cents) = match last {
+        Some(at) => {
+            let mark = &s[at..at + 1];
+            let (head, tail) = (&s[..at], &s[at + 1..]);
+            if head.contains(mark) {
+                (s.as_str(), "") // "1,234,567"
+            } else if head.contains([' ', '\'', '.', ',']) || tail.len() <= 2 {
+                (head, tail) // "1,234.50", "12.5", ".50"
+            } else if tail.len() == 3 && (1..=3).contains(&head.len()) && !head.starts_with('0') {
+                // "1,234": grouped, unless the currency writes decimals so.
+                if mark == decimal_mark(iso) && !whole_units_only(code) {
+                    return Err(Ambiguous);
+                }
+                (s.as_str(), "")
+            } else {
+                return Err(Invalid);
+            }
+        }
+        None => (s.as_str(), ""),
+    };
+    // One kind of thousands separator, in the right places.
+    let mut groups = whole.split([' ', '\'', '.', ',']);
+    let kinds: std::collections::HashSet<char> = whole.chars().filter(|c| !c.is_ascii_digit()).collect();
+    let first = groups.next().unwrap_or_default();
+    let rest: Vec<&str> = groups.collect();
+    // India also groups by two: "1,23,456".
+    let two = iso == "INR";
+    let grouped = rest.split_last().is_none_or(|(end, middle)| {
+        (1..=3).contains(&first.len()) && end.len() == 3 && middle.iter().all(|g| g.len() == 3 || (two && g.len() == 2))
+    });
+    if kinds.len() > 1 || !grouped || cents.len() > 2 || !cents.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Invalid);
+    }
+    let units: u64 = match whole.chars().filter(char::is_ascii_digit).collect::<String>() {
+        n if n.is_empty() => 0,
+        n => n.parse().map_err(|_| Invalid)?,
+    };
+    let minor: u64 = format!("{cents:0<2}").parse().map_err(|_| Invalid)?;
+    if minor > 0 && whole_units_only(code) {
+        return Err(NoDecimals);
+    }
+    units.checked_mul(100).and_then(|v| v.checked_add(minor)).filter(|v| *v <= i64::MAX as u64).ok_or(Invalid)
+}
+
+#[cfg(test)]
+mod amount_tests {
+    use super::{AmountError::*, parse_amount as p};
+
+    #[test]
+    fn thousands_separators_never_shrink_the_price() {
+        assert_eq!(p("1,234", 1), Ok(123_400)); // $
+        assert_eq!(p("$1,234.50", 1), Ok(123_450));
+        assert_eq!(p("1,234,567", 1), Ok(123_456_700));
+        assert_eq!(p("1 234,56€", 3), Ok(123_456));
+        assert_eq!(p("1.234,56", 3), Ok(123_456));
+        assert_eq!(p("1.234", 3), Ok(123_400));
+        assert_eq!(p("12\u{a0}345,5", 5), Ok(1_234_550)); // ₽
+        assert_eq!(p("1'234.50", 4), Ok(123_450)); // CHF
+        assert_eq!(p("1,23,456.50", 24), Ok(12_345_650)); // ₹
+    }
+
+    #[test]
+    fn plain_amounts() {
+        for (typed, minor) in [("12", 1200), ("12.5", 1250), ("12,50", 1250), (".5", 50), ("12.", 1200), ("0.03", 3), ("1234.5", 123_450), ("0", 0)] {
+            for code in [1, 3, 5, 37] {
+                assert_eq!(p(typed, code), Ok(minor), "{typed} in {code}");
+            }
+        }
+    }
+
+    #[test]
+    fn doubtful_amounts_are_refused() {
+        assert_eq!(p("1.000", 1), Err(Ambiguous));
+        assert_eq!(p("1,000", 3), Err(Ambiguous));
+        for typed in ["", "abc", "-5", "1e5", "1,23,4", "1,2345", "0.500", "1,234.567", "1.234,567.8", "12 34", "1234,567", "5 6 7", "99999999999999999999"] {
+            assert_eq!(p(typed, 1), Err(Invalid), "{typed}");
+        }
+    }
+
+    #[test]
+    fn currencies_without_decimals() {
+        for typed in ["1,200", "1.200", "1200", "¥ 1,200", "1200.00"] {
+            assert_eq!(p(typed, 8), Ok(120_000), "{typed}");
+        }
+        assert_eq!(p("12.5", 8), Err(NoDecimals));
+        assert_eq!(p("50.000", 10), Ok(5_000_000)); // Rp
+    }
 }
 
 /// A game that has an inventory on someone's account, as Steam lists it.
@@ -1909,13 +2051,45 @@ pub fn currency(code: i32) -> (&'static str, &'static str, bool) {
         6 => ("PLN", "zł", true),
         7 => ("BRL", "R$ ", false),
         8 => ("JPY", "¥ ", false),
+        9 => ("NOK", " kr", true),
+        10 => ("IDR", "Rp ", false),
+        11 => ("MYR", "RM", false),
+        12 => ("PHP", "₱", false),
+        13 => ("SGD", "S$", false),
+        14 => ("THB", "฿", false),
+        15 => ("VND", "₫", true),
+        16 => ("KRW", "₩ ", false),
         17 => ("TRY", "₺", false),
         18 => ("UAH", "₴", true),
+        19 => ("MXN", "Mex$ ", false),
         20 => ("CAD", "CDN$ ", false),
         21 => ("AUD", "A$ ", false),
+        22 => ("NZD", "NZ$ ", false),
         23 => ("CNY", "¥ ", false),
         24 => ("INR", "₹ ", false),
+        25 => ("CLP", "CLP$ ", false),
+        26 => ("PEN", "S/.", false),
+        27 => ("COP", "COL$ ", false),
+        28 => ("ZAR", "R ", false),
+        29 => ("HKD", "HK$ ", false),
+        30 => ("TWD", "NT$ ", false),
+        31 => ("SAR", " SR", true),
+        32 => ("AED", " AED", true),
+        33 => ("SEK", " kr", true),
+        34 => ("ARS", "ARS$ ", false),
+        35 => ("ILS", "₪", false),
+        36 => ("BYN", "Br", false),
         37 => ("KZT", "₸", true),
+        38 => ("KWD", " KD", true),
+        39 => ("QAR", " QR", true),
+        40 => ("CRC", "₡", false),
+        41 => ("UYU", "$U", false),
+        42 => ("BGN", " лв", true),
+        43 => ("HRK", " kn", true),
+        44 => ("CZK", " Kč", true),
+        45 => ("DKK", " kr.", true),
+        46 => ("HUF", " Ft", true),
+        47 => ("RON", " lei", true),
         _ => ("", "", false),
     }
 }
@@ -2021,6 +2195,76 @@ mod store_country_tests {
     }
 }
 
+/// The Steam currency a country's store is priced in: the reverse of
+/// [`currency_country`], for accounts without a wallet. `None` = not certain.
+pub fn country_currency(country: &str) -> Option<i32> {
+    const EURO: [&str; 26] =
+        ["at", "be", "bg", "cy", "cz", "de", "dk", "ee", "es", "fi", "fr", "gr", "hr", "hu", "ie", "it", "lt", "lu", "lv", "mt", "nl", "pt", "ro", "se", "si", "sk"];
+    let country = country.to_ascii_lowercase();
+    if EURO.contains(&country.as_str()) {
+        return Some(3);
+    }
+    // Steam prices these stores in dollars.
+    if matches!(country.as_str(), "tr" | "ar" | "by") {
+        return Some(1);
+    }
+    (1..=41).find(|code| currency_country(*code) == Some(country.as_str()))
+}
+
+/// Round "up to" prices for store filters in this currency, about what
+/// $5, $10, $20 and $40 games cost there, in minor units.
+pub fn price_steps(code: i32) -> [u32; 4] {
+    let units: [u32; 4] = match currency(code).0 {
+        "RUB" | "INR" | "PHP" => [250, 500, 1000, 2000],
+        "KZT" => [1000, 2500, 5000, 10_000],
+        "UAH" | "TRY" | "THB" | "CZK" => [100, 250, 500, 1000],
+        "PLN" | "BRL" | "ILS" | "MYR" | "PEN" | "SAR" | "AED" | "QAR" | "RON" => [20, 50, 100, 200],
+        "JPY" => [500, 1000, 2000, 4000],
+        "CNY" | "DKK" => [25, 50, 100, 200],
+        "KRW" | "CLP" => [5000, 10_000, 20_000, 40_000],
+        "CAD" | "AUD" | "NZD" | "SGD" => [5, 10, 25, 50],
+        "NOK" | "SEK" | "HKD" => [50, 100, 200, 400],
+        "MXN" => [100, 200, 400, 800],
+        "IDR" => [50_000, 100_000, 200_000, 400_000],
+        "VND" => [100_000, 250_000, 500_000, 1_000_000],
+        "ZAR" => [50, 100, 250, 500],
+        "TWD" => [150, 300, 600, 1200],
+        "COP" => [20_000, 50_000, 100_000, 200_000],
+        "CRC" => [2500, 5000, 10_000, 20_000],
+        "UYU" => [200, 500, 1000, 2000],
+        "HUF" => [2000, 5000, 10_000, 20_000],
+        "BGN" => [10, 20, 40, 80],
+        "KWD" => [1, 2, 5, 10],
+        _ => [5, 10, 20, 40],
+    };
+    units.map(|u| u * 100)
+}
+
+#[test]
+fn price_steps_suit_the_currency() {
+    assert_eq!(price_steps(1), [500, 1000, 2000, 4000]);
+    assert_eq!(format_money(price_steps(5)[0].into(), 5), "250 ₽");
+    assert_eq!(format_money(price_steps(8)[0].into(), 8), "¥ 500");
+    assert_eq!(format_money(price_steps(16)[1].into(), 16), "₩ 10,000");
+    assert_eq!(format_money(price_steps(37)[3].into(), 37), "10 000₸");
+    for code in 1..=47 {
+        let steps = price_steps(code);
+        assert!(steps.is_sorted() && steps[0] > 0, "currency {code}");
+        // Every wallet is labelled in its own currency, never as dollars.
+        assert_eq!(format_money(500, code).starts_with('$'), code == 1, "currency {code}");
+    }
+    assert_eq!((country_currency("NL"), country_currency("kz"), country_currency("us"), country_currency("tr")), (Some(3), Some(37), Some(1), Some(1)));
+    assert_eq!((country_currency("se"), country_currency("by"), country_currency("no")), (Some(3), Some(1), Some(9)));
+}
+
+/// What a price's decimals start with in this currency.
+fn decimal_mark(iso: &str) -> &'static str {
+    match iso {
+        "EUR" | "RUB" | "KZT" | "UAH" | "PLN" | "BRL" | "TRY" | "NOK" | "IDR" | "VND" | "CLP" | "COP" | "CRC" | "UYU" | "ARS" | "SEK" | "DKK" | "CZK" | "HUF" | "BGN" | "HRK" | "RON" => ",",
+        _ => ".",
+    }
+}
+
 pub fn format_money(cents: i64, code: i32) -> String {
     let (iso, _, _) = currency(code);
     format_price(cents, iso)
@@ -2056,6 +2300,10 @@ pub fn format_price(cents: i64, iso: &str) -> String {
         "HKD" => ("HK$ ", "", '.', ",", false),
         "ILS" => ("₪", "", '.', ",", false),
         "ZAR" => ("R ", "", '.', " ", false),
+        "TWD" => ("NT$ ", "", '.', ",", true),
+        "CLP" => ("CLP$ ", "", ',', ".", true),
+        "COP" => ("COL$ ", "", ',', ".", true),
+        "CRC" => ("₡", "", ',', ".", true),
         other => return format!("{:.2} {other}", cents as f64 / 100.0),
     };
     let negative = cents < 0;
@@ -2976,20 +3224,17 @@ pub mod chat {
                 rest = after;
                 continue;
             }
-            let kw = ["all", "here"].into_iter().find(|k| {
-                after.len() >= k.len()
-                    && after[..k.len()].eq_ignore_ascii_case(k)
-                    && after[k.len()..].chars().next().is_none_or(|c| !c.is_alphanumeric() && c != '_')
-            });
+            // `get` rather than slicing: the length of the name looked for can
+            // fall inside one of the text's characters ("@Иван").
+            let tail_of = |name: &str| after.get(..name.len()).filter(|head| head.eq_ignore_ascii_case(name)).map(|_| &after[name.len()..]);
+            let kw = ["all", "here"].into_iter().find(|k| tail_of(k).is_some_and(|tail| tail.chars().next().is_none_or(|c| !c.is_alphanumeric() && c != '_')));
             if let Some(k) = kw {
                 out.push_str(&format!("[mention={k}]@{k}[/mention]"));
                 rest = &after[k.len()..];
                 continue;
             }
             let matched = sorted.iter().find(|(_, name)| {
-                after.len() >= name.len()
-                    && after[..name.len()].eq_ignore_ascii_case(name)
-                    && after[name.len()..].chars().next().is_none_or(|c| c.is_whitespace() || ",.!?;:)]}".contains(c))
+                tail_of(name).is_some_and(|tail| tail.chars().next().is_none_or(|c| c.is_whitespace() || ",.!?;:)]}".contains(c)))
             });
             if let Some((acct, name)) = matched {
                 let exact = &after[..name.len()];
@@ -3061,6 +3306,20 @@ pub mod chat {
 
             let encoded = encode_mentions("hi @Ferris and @all! email@test.com", &[(42, "Ferris")]);
             assert_eq!(encoded, "hi [mention=42]@Ferris[/mention] and [mention=all]@all[/mention]! email@test.com");
+        }
+
+        #[test]
+        fn mentions_next_to_non_ascii_text() {
+            let members = [(7, "Иван"), (8, "José"), (9, "Ana")];
+            assert_eq!(encode_mentions("@Иван привет", &members), "[mention=7]@Иван[/mention] привет");
+            assert_eq!(encode_mentions("hi @José!", &members), "hi [mention=8]@José[/mention]!");
+            // ASCII letters still match in any case; the rest must be exact.
+            assert_eq!(encode_mentions("hi @josé", &members), "hi [mention=8]@josé[/mention]");
+            assert_eq!(encode_mentions("@ALL @Анна", &members), "[mention=all]@all[/mention] @Анна");
+            for unknown in ["@😀 hi", "@é", "@日本語 です", "@", "@ał", "@herę"] {
+                assert_eq!(encode_mentions(unknown, &members), unknown);
+                assert_eq!(encode_mentions(unknown, &[]), unknown);
+            }
         }
 
         #[test]

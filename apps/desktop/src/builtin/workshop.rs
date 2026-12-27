@@ -42,9 +42,15 @@ pub struct Workshop {
     submitted: String,
     request: u64,
     loading: bool,
+    /// The list was asked for (an empty answer is an answer too).
+    asked: bool,
+    /// Why the last query failed.
+    error: Option<String>,
     items: Vec<WorkshopEntry>,
     total: u64,
     subscribed: HashSet<u64>,
+    /// Unsubscribed from while Aurora runs: their files can still be there.
+    unsubscribed: HashSet<u64>,
     /// Trending period in days.
     period: u32,
     /// The game's own tag groups (from its Workshop page), and picked tags.
@@ -61,6 +67,12 @@ impl Workshop {
         let Some(app) = self.app else { return };
         self.request += 1;
         self.loading = true;
+        self.asked = true;
+        self.error = None;
+        // Its tag groups didn't load either: ask again along with the list.
+        if matches!(self.categories, Some(Err(_))) {
+            self.tags_requested = None;
+        }
         let (q, days) = self.tab.query();
         let days = if self.tab == Tab::Trending && self.period > 0 { self.period } else { days };
         let tags = self.tags.iter().cloned().collect();
@@ -85,6 +97,8 @@ impl Extension for Workshop {
             self.items.clear();
             self.request += 1;
             self.loading = false;
+            self.asked = false;
+            self.error = None;
             self.search.clear();
             self.submitted.clear();
             self.categories = None;
@@ -93,6 +107,17 @@ impl Extension for Workshop {
     }
 
     fn on_event(&mut self, event: &Event, ctx: &mut Ctx) {
+        if event.session_changed() {
+            // Another account has other subscriptions, and an answer still
+            // on its way won't come.
+            self.request += 1;
+            self.loading = false;
+            self.asked = false;
+            self.error = None;
+            self.subscribed.clear();
+            self.unsubscribed.clear();
+            self.tags_requested = None;
+        }
         match event {
             Event::WorkshopResults { request_id, total, items } if *request_id == self.request => {
                 self.items = items.clone();
@@ -100,9 +125,17 @@ impl Extension for Workshop {
 
                 self.loading = false;
             }
+            Event::WorkshopFailed { request_id, error } if *request_id == self.request => {
+                self.loading = false;
+                self.error = Some(error.clone());
+            }
             // Downloads of subscribed items (after subscribing, or before a launch).
             Event::WorkshopSync { result, .. } => match result {
                 Ok(r) => {
+                    // Subscribed again somewhere else.
+                    for (id, _) in &r.downloaded {
+                        self.unsubscribed.remove(id);
+                    }
                     match r.downloaded.as_slice() {
                         [] => {}
                         [(_, title)] => ctx.toast(t!("Workshop item downloaded: {title}", title = title)),
@@ -120,10 +153,15 @@ impl Extension for Workshop {
             Event::WorkshopSubscribed { file_id, result } => match result {
                 Ok(()) => {
                     self.subscribed.insert(*file_id);
+                    self.unsubscribed.remove(file_id);
                     ctx.toast(t!("Subscribed. Downloading it if the game is installed…"));
                 }
                 Err(e) => ctx.toast(e.clone()),
             },
+            Event::WorkshopUnsubscribed { file_id, result: Ok(()) } => {
+                self.subscribed.remove(file_id);
+                self.unsubscribed.insert(*file_id);
+            }
             _ => {}
         }
     }
@@ -134,7 +172,7 @@ impl Extension for Workshop {
             w::empty(ui, &t, icons::CUBE, t!("Workshop"), t!("Open a game's Workshop from its library page."));
             return;
         };
-        if self.items.is_empty() && !self.loading {
+        if !self.asked {
             self.query(ctx);
         }
         if self.tags_requested != Some(app) {
@@ -144,7 +182,9 @@ impl Extension for Workshop {
         // Items already installed count as subscribed.
         if let Some(g) = ctx.local.games.iter().find(|g| g.app_id == app) {
             for i in local::manage::workshop_items(g) {
-                self.subscribed.insert(i.id);
+                if !self.unsubscribed.contains(&i.id) {
+                    self.subscribed.insert(i.id);
+                }
             }
         }
         let name = ctx.state.app_name(app).map(String::from).unwrap_or_default();
@@ -226,6 +266,16 @@ impl Extension for Workshop {
                 ui.add_space(14.0);
                 if self.loading && self.items.is_empty() {
                     w::loading(ui, &t, t!("Loading…"));
+                    return;
+                }
+                if let Some(e) = self.error.clone() {
+                    w::empty(ui, &t, icons::WARNING, t!("The Workshop didn't load"), &i18n::tr_dyn(&e));
+                    ui.add_space(12.0);
+                    ui.vertical_centered(|ui| {
+                        if w::button(ui, &t, Some(icons::REFRESH), t!("Try again"), w::Kind::Secondary, w::Size::Md).clicked() {
+                            self.query(ctx);
+                        }
+                    });
                     return;
                 }
                 if self.items.is_empty() {
@@ -439,4 +489,67 @@ fn small_chip(ui: &mut Ui, t: &Theme, label: &str) -> egui::Response {
     p.rect_filled(rect, CornerRadius::same(12), t.accent.gamma_multiply(0.14 + 0.08 * hover));
     p.galley(egui::pos2(rect.left() + 10.0, rect.center().y - galley.size().y / 2.0), galley, w::mix(t.accent, t.text, 0.3 * hover));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t!("Remove"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::builtin::test_rig::Rig;
+
+    fn queries(rig: &mut Rig) -> Vec<u64> {
+        rig.sent().into_iter().filter_map(|c| if let Command::WorkshopQuery { request_id, .. } = c { Some(request_id) } else { None }).collect()
+    }
+
+    fn draw(w: &mut Workshop, rig: &mut Rig) {
+        rig.frame(|ui, ctx| w.page("workshop", ui, ctx));
+    }
+
+    #[test]
+    fn asks_once_and_recovers_from_a_failure() {
+        let (mut w, mut rig) = (Workshop::default(), Rig::new(20));
+        w.on_navigate("workshop", Some("620"));
+        draw(&mut w, &mut rig);
+        let first = queries(&mut rig);
+        assert_eq!(first.len(), 1);
+
+        // Nothing matches: say so, and don't ask again.
+        rig.event(&mut w, Event::WorkshopResults { request_id: first[0], total: 0, items: vec![] });
+        for _ in 0..5 {
+            draw(&mut w, &mut rig);
+        }
+        assert!(queries(&mut rig).is_empty());
+        assert!(rig.shows("Nothing here yet"));
+
+        // A failed query shows why, and only a click asks again.
+        rig.event(&mut w, Event::LoggedIn { steam_id: 20, account: "a".into() });
+        draw(&mut w, &mut rig);
+        let id = queries(&mut rig)[0];
+        rig.event(&mut w, Event::WorkshopFailed { request_id: id, error: "no route".into() });
+        for _ in 0..5 {
+            draw(&mut w, &mut rig);
+        }
+        assert!(rig.shows("no route") && queries(&mut rig).is_empty());
+        rig.click("Try again", |ui, ctx| w.page("workshop", ui, ctx));
+        assert_eq!(queries(&mut rig).len(), 1);
+        assert!(rig.shows("Loading"));
+    }
+
+    #[test]
+    fn unsubscribing_elsewhere_offers_subscribe_again() {
+        let (mut w, mut rig) = (Workshop::default(), Rig::new(20));
+        w.on_navigate("workshop", Some("620"));
+        draw(&mut w, &mut rig);
+        let request_id = queries(&mut rig)[0];
+        rig.event(&mut w, Event::WorkshopResults { request_id, total: 1, items: vec![WorkshopEntry { id: 9, title: "Map".into(), ..Default::default() }] });
+        rig.event(&mut w, Event::WorkshopSubscribed { file_id: 9, result: Ok(()) });
+        draw(&mut w, &mut rig);
+        assert!(rig.shows("Subscribed"));
+        // A failed attempt changes nothing.
+        rig.event(&mut w, Event::WorkshopUnsubscribed { file_id: 9, result: Err("no".into()) });
+        draw(&mut w, &mut rig);
+        assert!(rig.shows("Subscribed"));
+        rig.event(&mut w, Event::WorkshopUnsubscribed { file_id: 9, result: Ok(()) });
+        draw(&mut w, &mut rig);
+        assert!(!rig.shows("Subscribed") && rig.shows("Subscribe"));
+    }
 }

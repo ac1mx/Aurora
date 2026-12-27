@@ -629,6 +629,9 @@ impl Extension for Hub {
     }
 
     fn on_event(&mut self, event: &Event, ctx: &mut Ctx) {
+        if event.session_changed() {
+            self.view.asked.clear();
+        }
         match event {
             Event::WorkshopSubscribed { file_id, result: Ok(()) } => set_subscribed(*file_id, true),
             Event::WorkshopUnsubscribed { file_id, result } => match result {
