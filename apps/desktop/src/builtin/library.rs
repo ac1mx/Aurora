@@ -32,8 +32,11 @@ struct GameSettings {
     disabled_dlc: BTreeSet<AppId>,
     /// DLC the user turned on after installing (added on the next update).
     enabled_dlc: BTreeSet<AppId>,
-    /// Version branch ("" = installed/public).
+    /// Version branch the player chose ("" = installed/public).
     branch: String,
+    /// `branch` has been installed since it was chosen: from then on, the
+    /// version on disk counts (Steam can switch it too).
+    branch_applied: bool,
     beta_code: String,
     /// 0 always, 1 on launch, 2 high priority.
     auto_update: u8,
@@ -61,6 +64,7 @@ impl Default for GameSettings {
             disabled_dlc: BTreeSet::new(),
             enabled_dlc: BTreeSet::new(),
             branch: String::new(),
+            branch_applied: false,
             beta_code: String::new(),
             auto_update: 0,
             background: 0,
@@ -785,6 +789,7 @@ impl Extension for Library {
 
     fn tick(&mut self, ctx: &mut Ctx) {
         self.finish_uninstalls(ctx);
+        self.note_applied_branches(ctx);
     }
 
     fn as_any(&mut self) -> Option<&mut dyn std::any::Any> {
@@ -1396,6 +1401,12 @@ impl Library {
             .map(|g| (g.app_id, g.library.clone()))
             .collect();
         for (id, lib) in due {
+            // Nothing to be done about it here, so don't bring it up either.
+            let installed = ctx.local.games.iter().find(|g| g.app_id == id);
+            if !Self::branch_available(ctx, id, &self.branch_for(id, installed)) {
+                self.auto_queued.remove(&id);
+                continue;
+            }
             self.queue_install(ctx, id, Some(lib));
         }
     }
@@ -3339,8 +3350,43 @@ impl Library {
     /// what changed (after a failed verify).
     fn queue_download(&mut self, ctx: &mut Ctx, id: AppId, library: Option<std::path::PathBuf>, platform: String, repair: bool) {
         let request = self.install_request(ctx, id, library, platform, repair);
+        if !Self::branch_available(ctx, id, &request.branch) {
+            let name = ctx.state.app_name(id).unwrap_or_default().to_string();
+            ctx.toast(t!("{name}: version {branch} needs a code, and Aurora can't download it yet. Use Steam for it, or pick another one in Properties, Versions & betas.", name = name, branch = request.branch));
+            return;
+        }
         ctx.send(Command::Install(request));
         ctx.toast(t!("Added to downloads"));
+    }
+
+    /// Which version (branch) of a game to download: the one the player chose,
+    /// or else the one installed, whoever installed it.
+    fn branch_for(&self, id: AppId, installed: Option<&InstalledGame>) -> String {
+        let s = self.games.get(&id);
+        let chosen = s.map(|s| s.branch.as_str()).filter(|b| !b.is_empty());
+        match (chosen, installed) {
+            (Some(b), None) => b.to_string(),
+            (Some(b), Some(_)) if s.is_some_and(|s| !s.branch_applied) => b.to_string(),
+            (_, Some(g)) => local::manage::installed_build(g).1,
+            (None, None) => "public".into(),
+        }
+    }
+
+    /// See `GameSettings::branch_applied`.
+    fn note_applied_branches(&mut self, ctx: &Ctx) {
+        for (id, s) in self.games.iter_mut().filter(|(_, s)| !s.branch.is_empty() && !s.branch_applied) {
+            if let Some(g) = ctx.local.games.iter().find(|g| g.app_id == *id) {
+                s.branch_applied = local::manage::installed_build(g).1 == s.branch;
+            }
+        }
+    }
+
+    /// Can `branch` be downloaded? Steam doesn't say what files are in one
+    /// behind a code, which Aurora can't unlock yet: asking for it would get
+    /// the public version's.
+    fn branch_available(ctx: &Ctx, id: AppId, branch: &str) -> bool {
+        let Some(o) = ctx.state.apps.as_ref().and_then(|a| a.get(&id)) else { return true };
+        !o.branches.iter().any(|b| b.name == branch && b.password) || o.depots.iter().any(|d| d.manifests.iter().any(|m| m.0 == branch))
     }
 
     /// What installing or updating `id` sends: the game's own settings
@@ -3350,11 +3396,17 @@ impl Library {
         let library = library.or_else(|| ctx.local.libraries.first().cloned()).unwrap_or_else(|| ctx.local.steam_root.clone());
         let steam_root = if ctx.local.steam_root.as_os_str().is_empty() { library.clone() } else { ctx.local.steam_root.clone() };
         let language = if s.language.is_empty() { i18n::language().steam_name().to_string() } else { s.language.clone() };
+        let installed = ctx.local.games.iter().find(|g| g.app_id == id);
+        let mut branch = self.branch_for(id, installed);
+        // The developer took it down: there's only the default version now.
+        if ctx.state.apps.as_ref().and_then(|a| a.get(&id)).is_some_and(|o| !o.branches.is_empty() && !o.branches.iter().any(|b| b.name == branch)) {
+            branch = "public".into();
+        }
         client::download::InstallRequest {
             app_id: id,
             library,
             steam_root,
-            branch: if s.branch.is_empty() { "public".into() } else { s.branch.clone() },
+            branch,
             language,
             skip_dlc: s.disabled_dlc.iter().copied().collect(),
             add_dlc: s.enabled_dlc.iter().copied().collect(),
@@ -3928,6 +3980,10 @@ impl Library {
     /// newer build that changes none of this account's content isn't one.
     /// (Cached: it reads the game's manifest from disk.)
     fn needs_update(&mut self, ctx: &Ctx, g: &InstalledGame) -> bool {
+        // An update Aurora can't download mustn't stand in the way of playing.
+        if !Self::branch_available(ctx, g.app_id, &self.branch_for(g.app_id, Some(g))) {
+            return false;
+        }
         if g.state == model::InstallState::UpdateRequired {
             return true;
         }
@@ -5904,6 +5960,79 @@ mod themed_library_tests {
     }
 
     #[test]
+    fn updates_and_repairs_stay_on_the_installed_branch() {
+        use client::Event;
+        let root = std::env::temp_dir().join(format!("aurora-branch-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("steamapps")).unwrap();
+        let path = root.join("steamapps/appmanifest_620.acf");
+        let write = |beta: &str| std::fs::write(&path, format!(r#""AppState" {{ "appid" "620" "buildid" "10" "InstalledDepots" {{ "1" {{ "manifest" "5" }} }} "UserConfig" {{ {beta} }} }}"#)).unwrap();
+        let beta = r#""BetaKey" "legacy""#;
+        write(beta);
+        let branch = |name: &str, build_id, password| model::Branch { name: name.into(), build_id, password, ..Default::default() };
+        let mut app = model::OwnedApp {
+            app_id: 620,
+            branches: vec![branch("public", 30, false), branch("legacy", 20, false), branch("private", 40, true)],
+            depots: vec![model::DepotInfo { id: 1, manifests: vec![("public".into(), 7, 1), ("legacy".into(), 6, 1)], ..Default::default() }],
+            ..Default::default()
+        };
+        let mut local = local::LocalState::default();
+        local.libraries = vec![root.clone()];
+        local.games = vec![InstalledGame {
+            app_id: 620, name: "Test".into(), install_dir: root.join("steamapps/common/game"), library: root.clone(),
+            size_on_disk: 0, last_updated: None, last_update_bytes: None, last_played: None,
+            playtime_minutes: None, state: model::InstallState::UpdateRequired,
+        }];
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let theme = Theme::default();
+        let mut registry = extensions::Registry::default();
+        let mut state = client::State::default();
+        let mut run = |library: &mut Library, app: &model::OwnedApp, act: &mut dyn FnMut(&mut Library, &mut Ctx)| {
+            let mut actions = Vec::new();
+            state.apply(&Event::Apps(vec![app.clone()]));
+            act(library, &mut Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions));
+            let mut sent = Vec::new();
+            while let Ok(command) = commands.try_recv() {
+                if let Command::Install(r) = command {
+                    sent.push(r.branch);
+                }
+            }
+            sent
+        };
+        let mut library = Library { flags: Some(Arc::new(Mutex::new(super::super::settings::AppFlags { auto_updates: true, ..Default::default() }))), ..Default::default() };
+        let update = &mut |l: &mut Library, ctx: &mut Ctx| l.queue_install(ctx, 620, None);
+
+        // The Update button, automatic updates, and the repair after a check.
+        assert_eq!(run(&mut library, &app, update), ["legacy"]);
+        assert_eq!(run(&mut library, &app, &mut |l, ctx| l.auto_update(ctx)), ["legacy"]);
+        let damaged = local::manage::VerifyReport { files: 2, ok: 1, missing: vec!["a".into()], ..Default::default() };
+        assert_eq!(run(&mut library, &app, &mut |l, ctx| l.verify_finished(ctx, 620, &Ok(damaged.clone()))), ["legacy"]);
+
+        // Leaving the beta is still one choice away, also from Big Picture.
+        library.set_game_branch(620, "public".into());
+        run(&mut library, &app, &mut |l, ctx| l.tick(ctx));
+        assert_eq!(run(&mut library, &app, update), ["public"]);
+        assert_eq!(run(&mut library, &app, &mut |l, ctx| assert_eq!(l.game_manage_snapshot(ctx, 620).branch, "public")), [""; 0]);
+        // Once it's installed, what Steam does later counts again.
+        write("");
+        run(&mut library, &app, &mut |l, ctx| l.tick(ctx));
+        assert!(library.games[&620].branch_applied);
+        write(beta);
+        assert_eq!(run(&mut library, &app, update), ["legacy"]);
+
+        // A version behind a code is never replaced with the public one.
+        write(r#""BetaKey" "private""#);
+        assert!(run(&mut library, &app, update).is_empty());
+        library.auto_queued.clear();
+        assert!(run(&mut library, &app, &mut |l, ctx| l.auto_update(ctx)).is_empty());
+        run(&mut library, &app, &mut |l, ctx| assert!(!l.needs_update(ctx, &ctx.local.games[0])));
+        // One the developer took down is.
+        app.branches.retain(|b| b.name != "private");
+        assert_eq!(run(&mut library, &app, update), ["public"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn navigating_home_cancels_stale_install_requests() {
         let mut library = Library::default();
         library.on_navigate("library", Some("install:620"));
@@ -6539,7 +6668,7 @@ impl Library {
     }
 
     /// Per-game settings & state snapshot for Big Picture's Manage page.
-    pub(crate) fn game_manage_snapshot(&self, id: AppId) -> GameManageSnapshot {
+    pub(crate) fn game_manage_snapshot(&self, ctx: &Ctx, id: AppId) -> GameManageSnapshot {
         let s = self.games.get(&id);
         let verify_report = self.reports.get(&id).map(|r| (r.ok, r.files, r.healthy()));
         GameManageSnapshot {
@@ -6549,7 +6678,7 @@ impl Library {
             overlay_on: s.map_or(true, |g| g.overlay_on),
             auto_update: s.map_or(0, |g| g.auto_update),
             background: s.map_or(0, |g| g.background),
-            branch: s.map(|g| g.branch.clone()).unwrap_or_default(),
+            branch: self.branch_for(id, ctx.local.games.iter().find(|g| g.app_id == id)),
             disabled_dlc: s.map(|g| g.disabled_dlc.clone()).unwrap_or_default(),
             enabled_dlc: s.map(|g| g.enabled_dlc.clone()).unwrap_or_default(),
             uninstalling: self.uninstalling.contains_key(&id),
@@ -6666,7 +6795,9 @@ impl Library {
     }
 
     pub(crate) fn set_game_branch(&mut self, id: AppId, branch: String) {
-        self.games.entry(id).or_default().branch = branch;
+        let s = self.games.entry(id).or_default();
+        s.branch = branch;
+        s.branch_applied = false;
     }
 
     pub(crate) fn toggle_game_dlc(&mut self, id: AppId, dlc_id: AppId, enable: bool) {

@@ -472,6 +472,7 @@
 "Aurora measures Steam's content servers and uses the fastest one, reuses unchanged parts of games when updating, and checks every piece as it arrives." = "Aurora mide los servidores de contenido de Steam y usa el más rápido, reutiliza las partes de los juegos que no cambian al actualizar y comprueba cada fragmento al llegar."
 "{name} is ready to play" = "{name} está listo para jugar"
 "Download failed: {error}" = "Error en la descarga: {error}"
+"{name}: version {branch} needs a code, and Aurora can't download it yet. Use Steam for it, or pick another one in Properties, Versions & betas." = "{name}: la versión «{branch}» necesita un código y Aurora todavía no puede descargarla. Usa Steam para ella o elige otra en Propiedades, Versiones y betas."
 "Added to downloads" = "Añadido a descargas"
 "Add desktop shortcut" = "Añadir acceso directo al escritorio"
 "Shortcut added to your desktop" = "Acceso directo añadido al escritorio"

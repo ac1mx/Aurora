@@ -681,7 +681,7 @@ impl Library {
     }
 
     fn tab_updates(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, app: AppId, installed: Option<&InstalledGame>, owned: Option<&OwnedApp>) {
-        let branch = self.games.get(&app).map(|g| g.branch.clone()).filter(|b| !b.is_empty()).unwrap_or_else(|| "public".into());
+        let branch = self.branch_for(app, installed);
         if let Some(g) = installed {
             let (build, _) = local::manage::installed_build(g);
             let latest = owned.and_then(|o| o.branches.iter().find(|b| b.name == branch)).map(|b| (b.build_id, b.updated));
@@ -881,7 +881,8 @@ impl Library {
             ui.label(w::text(t!("Version information appears once your owned games are loaded from Steam."), 13.5, t.text_faint));
             return;
         }
-        let mut chosen = self.games.get(&app).map(|g| g.branch.clone()).filter(|b| !b.is_empty()).unwrap_or(installed_branch.clone());
+        let before = self.branch_for(app, installed);
+        let mut chosen = before.clone();
         for b in &branches {
             let label = if b.name == "public" { t!("None (default version)").to_string() } else { b.name.clone() };
             let r = w::panel(t).show(ui, |ui| {
@@ -905,8 +906,12 @@ impl Library {
             let _ = r;
             ui.add_space(6.0);
         }
+        // Only a choice made here counts as one: just looking at this tab must
+        // not pin the version.
+        if chosen != before {
+            self.set_game_branch(app, chosen.clone());
+        }
         let s = self.settings_mut(app);
-        s.branch = chosen.clone();
         ui.add_space(8.0);
         section(ui, t, t!("Private beta code"), t!("Some betas need a code from the developer."), |ui| {
             ui.add(egui::TextEdit::singleline(&mut s.beta_code).desired_width(260.0).margin(vec2(10.0, 8.0))).with_edit_menu();

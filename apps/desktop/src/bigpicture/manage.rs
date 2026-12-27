@@ -105,7 +105,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
         .unwrap_or_else(|| format!("App {id}"));
 
     let (snap, op_busy) = with_library(f.app, f.actions, |lib, cx| {
-        (lib.game_manage_snapshot(id), lib.is_app_busy(cx, id))
+        (lib.game_manage_snapshot(cx, id), lib.is_app_busy(cx, id))
     })
     .unwrap_or_default();
     let running = f.app.state.playing == Some(id);

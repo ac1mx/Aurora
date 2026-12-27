@@ -518,6 +518,7 @@
 "Aurora measures Steam's content servers and uses the fastest one, reuses unchanged parts of games when updating, and checks every piece as it arrives." = "Aurora сам выбирает самый быстрый сервер Steam, при обновлении повторно использует неизменившиеся части игры и проверяет каждый загруженный фрагмент."
 "{name} is ready to play" = "{name} готова к игре"
 "Download failed: {error}" = "Не удалось загрузить: {error}"
+"{name}: version {branch} needs a code, and Aurora can't download it yet. Use Steam for it, or pick another one in Properties, Versions & betas." = "{name}: версия «{branch}» требует код, и Aurora пока не может её скачать. Используйте для неё Steam или выберите другую в «Свойства», «Версии и бета-версии»."
 "Added to downloads" = "Добавлено в загрузки"
 
 # --- Library page ---
