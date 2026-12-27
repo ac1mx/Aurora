@@ -6022,7 +6022,7 @@ mod reorder_tests {
         use std::sync::atomic::Ordering::Relaxed;
         for cancelled in [false, true] {
             let mut d = Downloads::new(9_000_000_017);
-            d.add(1);
+            install(&mut d, 1);
             let p = d.st.active.as_ref().unwrap().1.clone();
             if cancelled {
                 d.st.cancel_download(1, &d.sink);
