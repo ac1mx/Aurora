@@ -31,6 +31,13 @@ the in-game overlay responsive on Wayland.
   down (which forced users to click twice on the titlebar, edges, or UI). Also
   release any pointer buttons egui still considers pressed when
   `WindowEvent::Focused(false)` arrives.
+- `native/file_storage.rs`: `app.ron` is written to a temporary file in the same
+  folder, flushed and renamed over the old one (upstream truncates it in place),
+  and a failed save is retried. A file that isn't valid is copied to
+  `app.ron.bak-<unix time>` before anything replaces it, and one that can't be
+  opened isn't written at all. `epi.rs` `Storage::load_problem` and
+  `Storage::backup` let the app salvage the text and keep a copy itself;
+  `FileStorage` is exported for its tests (`apps/desktop/src/salvage.rs`).
 
 ## epaint
 

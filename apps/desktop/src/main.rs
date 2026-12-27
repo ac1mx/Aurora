@@ -18,6 +18,7 @@ mod local_art;
 mod login;
 mod offline_ui;
 mod overlay;
+mod salvage;
 mod shell;
 #[cfg(windows)]
 mod shell_link;

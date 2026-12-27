@@ -792,7 +792,7 @@ impl Extension for Library {
     }
 
     fn load(&mut self, data: &str) {
-        let saved: Saved = serde_json::from_str(data).unwrap_or_default();
+        let (mut saved, lost) = crate::salvage::json_checked::<Saved>(data);
         self.tile = if saved.tile > 0.0 { saved.tile } else { 160.0 };
         self.games = saved.games;
         self.favorites = saved.favorites;
@@ -807,6 +807,13 @@ impl Extension for Library {
         // Saved before lists had an owner: the account they were last in step
         // with, if any.
         self.lists_owner = saved.lists_owner.or_else(|| saved.collections_base.as_ref().map(|(who, _)| *who));
+        if lost {
+            // A game or collection missing here may just not have been
+            // readable: without a base, the next sync takes Steam's copy of it
+            // instead of deleting it there.
+            saved.collections_base = None;
+            saved.other_lists.values_mut().for_each(|l| l.base = None);
+        }
         self.collections_base = saved.collections_base;
         self.other_lists = saved.other_lists;
         self.through_steam = saved.through_steam;
@@ -6012,6 +6019,22 @@ mod themed_library_tests {
         assert_eq!(sent[0].1.iter().find(|(id, _)| id == "favorite").unwrap().1.games, BTreeSet::from([1, 5]));
         sign_in(&mut lib, 30, true, Some(vec![]));
         assert!(lib.favorites.is_empty());
+    }
+
+    #[test]
+    fn a_damaged_library_never_deletes_from_steam() {
+        let mut lib = Library::default();
+        lib.load(r#"{"games":{"620":{"notes":"mine","launch_route":"FromTheFuture"}},"lists_owner":20,"favorites":[1],
+            "custom":[{"name":"Tekken 8","exe":"/games/t8.exe"}],
+            "collections":[{"name":"Lost","games":"?","steam_id":"uc-a"},{"name":"Kept","games":[3],"steam_id":"uc-b"}],
+            "collections_base":[20,{"favorite":{"name":"","games":[1]},"uc-a":{"name":"Lost","games":[2]},"uc-b":{"name":"Kept","games":[3]}}]}"#);
+        assert_eq!(lib.games[&620].notes, "mine");
+        assert_eq!(lib.custom[0].name, "Tekken 8");
+        assert_eq!(lib.lists_owner, Some(20));
+        let steam = vec![steam_list("favorite", "", &[1]), steam_list("uc-a", "Lost", &[2]), steam_list("uc-b", "Kept", &[3])];
+        let sent = sign_in(&mut lib, 20, true, Some(steam));
+        assert!(sent.iter().all(|(_, _, delete)| delete.is_empty()), "{sent:?}");
+        assert_eq!(lib.collections.len(), 2);
     }
 
     #[test]

@@ -1002,6 +1002,14 @@ impl Extension for Store {
         } else if let Ok(h) = serde_json::from_str(data) {
             // Older format: just the hidden descriptors.
             self.hidden = h;
+        } else {
+            let saved: Saved = crate::salvage::json(data);
+            self.hidden = saved.hidden.into_iter().collect();
+            self.itad_key = saved.itad_key;
+            self.price_log = saved.price_log;
+            let mut f = self.ai_flagged.lock().unwrap();
+            f.ids = saved.ai_flagged.into_iter().collect();
+            f.fetched_at = saved.ai_flagged_at;
         }
     }
 }

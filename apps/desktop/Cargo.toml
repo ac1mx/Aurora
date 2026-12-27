@@ -28,6 +28,8 @@ fast_image_resize = { version = "6", default-features = false, features = ["std"
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# What eframe stores the settings as (salvage.rs).
+ron = "0.12.2"
 fs4 = "1"
 qrcode.workspace = true
 global-hotkey.workspace = true

@@ -241,7 +241,7 @@ impl Extension for Downloads {
     }
 
     fn load(&mut self, data: &str) {
-        self.settings = serde_json::from_str(data).unwrap_or_default();
+        self.settings = crate::salvage::json(data);
     }
 }
 

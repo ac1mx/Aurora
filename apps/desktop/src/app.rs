@@ -224,6 +224,37 @@ pub struct Toast {
     pub until: f64,
 }
 
+/// Something the player should know about the settings file.
+enum SettingsNotice {
+    /// Parts of it were lost; where the copy of the original is, if one could
+    /// be made.
+    Damaged(Option<PathBuf>),
+    /// It couldn't be opened (why), so nothing is saved this time.
+    Unreadable(String),
+}
+
+/// The saved settings, or what still reads of them.
+fn load_prefs(storage: Option<&dyn eframe::Storage>) -> Prefs {
+    let text = storage.and_then(|s| match s.load_problem() {
+        Some(eframe::LoadProblem::Damaged(text)) => crate::salvage::ron::<HashMap<String, String>>(text).remove("prefs"),
+        _ => s.get_string("prefs"),
+    });
+    text.map(|text| crate::salvage::ron(&text)).unwrap_or_default()
+}
+
+/// What to tell the player once everything is loaded. Keeps a copy of the
+/// file first when something in it was left out.
+fn settings_notice(storage: Option<&dyn eframe::Storage>) -> Option<SettingsNotice> {
+    let lost = crate::salvage::take_lost();
+    let storage = storage?;
+    match storage.load_problem() {
+        Some(eframe::LoadProblem::Unreadable(error)) => Some(SettingsNotice::Unreadable(error.clone())),
+        Some(eframe::LoadProblem::Damaged(_)) => Some(SettingsNotice::Damaged(storage.backup())),
+        None if lost => Some(SettingsNotice::Damaged(storage.backup())),
+        None => None,
+    }
+}
+
 struct AntiCheatNotice {
     app_id: model::AppId,
     install_dir: PathBuf,
@@ -287,6 +318,7 @@ pub struct SteamApp {
     links: std::sync::mpsc::Receiver<crate::links::LinkRequest>,
     pub launch_popup: Option<crate::launch_popup::LaunchPopup>,
     anti_cheat_notices: VecDeque<AntiCheatNotice>,
+    settings_notice: Option<SettingsNotice>,
     /// Links waiting for sign-in to finish.
     pending_links: Vec<String>,
     /// Main window is hidden in the tray.
@@ -315,7 +347,7 @@ impl SteamApp {
         // screen). Other systems keep grayscale text: only Linux gets the
         // per-channel blending (see vendor/egui_glow).
         ui::install_fonts_with(&cc.egui_ctx, lcd_subpixel_enabled());
-        let mut prefs: Prefs = cc.storage.and_then(|s| eframe::get_value(s, "prefs")).unwrap_or_default();
+        let mut prefs = load_prefs(cc.storage);
         let cfg_dir = client::store::config_dir();
         let mut theme_manager = themes::ThemeManager::new(cfg_dir.join("themes"), cfg_dir.join("theme-data"));
         match theme_manager.sync_bundled_themes() {
@@ -440,6 +472,7 @@ impl SteamApp {
         for (id, data) in &prefs.ext_data {
             registry.load(id, data);
         }
+        let settings_notice = settings_notice(cc.storage);
 
         let saved = client::store::load();
         // Someone who already signed in here has used the app before.
@@ -505,6 +538,7 @@ impl SteamApp {
             links: crate::links::listen(cc.egui_ctx.clone()),
             launch_popup: None,
             anti_cheat_notices: VecDeque::new(),
+            settings_notice,
             pending_links: link.into_iter().collect(),
             hidden: false,
             tray_restore_retry_at: None,
@@ -1042,6 +1076,67 @@ impl SteamApp {
         }
         sync_texture(ctx, &mut self.bg_tex, bg_path.as_deref(), bg_wrap, "theme-bg");
         sync_texture(ctx, &mut self.logo_tex, logo_path.as_deref(), egui::TextureWrapMode::ClampToEdge, "theme-logo");
+    }
+
+    /// The settings file was damaged or couldn't be opened: say so, once.
+    fn show_settings_notice(&mut self, ctx: &egui::Context) {
+        use i18n::t;
+        use ui::{icons, widgets as w};
+
+        let Some(notice) = &self.settings_notice else { return };
+        let theme = &self.prefs.theme;
+        let (title, texts) = match notice {
+            SettingsNotice::Damaged(copy) => (
+                t!("Some settings couldn't be read"),
+                [
+                    t!("Aurora's settings file is damaged, or has something in it that this version doesn't know. Everything that could still be read was kept, the rest was reset.").to_string(),
+                    match copy {
+                        Some(path) => t!("The original file was kept as {path}", path = path.display()),
+                        None => t!("The original file couldn't be copied, so Aurora won't save new settings over it until it can.").to_string(),
+                    },
+                ],
+            ),
+            SettingsNotice::Unreadable(error) => (
+                t!("Aurora couldn't open its settings"),
+                [
+                    t!("It started with the default ones and won't save changes this time, so your settings file stays as it is. Restart Aurora to try again.").to_string(),
+                    match eframe::storage_dir("SteamInRust") {
+                        Some(dir) => format!("{}: {error}", dir.join("app.ron").display()),
+                        None => error.clone(),
+                    },
+                ],
+            ),
+        };
+        let folder = match notice {
+            SettingsNotice::Damaged(copy) => copy.as_ref().and_then(|p| p.parent()).map(PathBuf::from),
+            SettingsNotice::Unreadable(_) => eframe::storage_dir("SteamInRust"),
+        };
+        let mut close = false;
+        let modal = w::modal(ctx, egui::Id::unique("settings-notice")).show(ctx, |ui| {
+            // Fits the sign-in window too.
+            ui.set_width((ctx.content_rect().width() - 80.0).clamp(220.0, 460.0));
+            ui.label(w::text(icons::WARNING, 28.0, theme.away));
+            ui.label(w::text_bold(title, 20.0, theme.text));
+            ui.add_space(6.0);
+            for text in texts {
+                ui.add(egui::Label::new(w::text(text, 14.0, theme.text_dim)).wrap());
+                ui.add_space(6.0);
+            }
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                let button = w::button(ui, theme, None, t!("OK"), w::Kind::Primary, w::Size::Md);
+                w::autofocus(&button, true);
+                close = button.clicked();
+                if let Some(folder) = &folder
+                    && w::button(ui, theme, Some(icons::FOLDER), t!("Open folder"), w::Kind::Secondary, w::Size::Md).clicked()
+                {
+                    local::open_folder(folder);
+                }
+            });
+        });
+        if close || modal.should_close() {
+            self.settings_notice = None;
+        }
     }
 
     fn anti_cheat_notice(&mut self, ctx: &egui::Context, actions: &mut Vec<extensions::Action>) {
@@ -1608,7 +1703,7 @@ impl eframe::App for SteamApp {
         let launch_dialog = signed_in_now && self.registry.with_ext::<crate::builtin::library::Library, _>(
             "library", env, |lib, _| lib.launch_dialog_pending(),
         ).unwrap_or(false);
-        let launch_dialog = launch_dialog || !self.anti_cheat_notices.is_empty();
+        let launch_dialog = launch_dialog || !self.anti_cheat_notices.is_empty() || self.settings_notice.is_some();
         self.bigpicture.launch_dialog = launch_dialog;
         let big_picture = self.bigpicture.active;
         let fullscreen = big_picture && !self.bigpicture.is_windowed();
@@ -1871,6 +1966,7 @@ impl eframe::App for SteamApp {
             self.registry.with_ext::<crate::builtin::library::Library, _>("library", env, |lib, cx| lib.background_dialogs(ui, cx));
             self.anti_cheat_notice(&ctx, &mut actions);
         }
+        self.show_settings_notice(&ctx);
         let env = Env {
             state: &self.state, local: &self.local, theme: &self.prefs.theme,
             zoom: self.prefs.zoom, client: &self.client, actions: &mut actions,
@@ -2174,5 +2270,63 @@ mod memory_trim_tests {
         pending_memory_trim = 1;
         assert!(finish_memory_trim(&ctx, &mut pending_memory_trim));
         assert!(!finish_memory_trim(&ctx, &mut pending_memory_trim));
+    }
+}
+
+#[cfg(test)]
+mod prefs_tests {
+    use super::*;
+
+    struct Saved(Option<eframe::LoadProblem>, HashMap<String, String>);
+
+    impl eframe::Storage for Saved {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.1.get(key).cloned()
+        }
+        fn set_string(&mut self, _: &str, _: String) {}
+        fn remove_string(&mut self, _: &str) {}
+        fn flush(&mut self) {}
+        fn load_problem(&self) -> Option<&eframe::LoadProblem> {
+            self.0.as_ref()
+        }
+    }
+
+    fn sample() -> Prefs {
+        Prefs {
+            zoom: 1.25,
+            language: Some("fr".into()),
+            fps_counter: crate::builtin::settings::FpsCorner::TopRight,
+            proton_per_app: [(620, "proton_9".to_string())].into(),
+            ext_data: [("library".to_string(), r#"{"games":{"620":{"notes":"it's \"mine\"","args":"-novid"}},"custom":[{"name":"Tekken 8","exe":"/games/t8.exe"}]}"#.to_string())].into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn one_unknown_setting_keeps_the_others() {
+        let text = ron::to_string(&sample()).unwrap();
+        let newer = text.replace("fps_counter:TopRight", "fps_counter:Floating(3)");
+        assert_ne!(newer, text);
+        let got = load_prefs(Some(&Saved(None, [("prefs".to_string(), newer)].into())));
+        assert_eq!(got.zoom, 1.25);
+        assert_eq!(got.language.as_deref(), Some("fr"));
+        assert_eq!(got.proton_per_app, sample().proton_per_app);
+        assert_eq!(got.ext_data, sample().ext_data);
+        assert!(got.fps_counter == crate::builtin::settings::FpsCorner::Off);
+    }
+
+    #[test]
+    fn a_settings_file_cut_short_keeps_what_came_before() {
+        let file = ron::ser::to_string_pretty(&HashMap::from([("prefs", ron::to_string(&sample()).unwrap())]), Default::default()).unwrap();
+        let at = file.find("t8.exe").unwrap();
+        let got = load_prefs(Some(&Saved(Some(eframe::LoadProblem::Damaged(file[..at].into())), HashMap::new())));
+        assert_eq!(got.zoom, 1.25);
+        // The extension's own data was cut too: it reads what is left of it.
+        let library: serde_json::Value = crate::salvage::json(&got.ext_data["library"]);
+        assert_eq!(library["games"]["620"]["notes"], "it's \"mine\"");
+        assert_eq!(library["custom"][0]["name"], "Tekken 8");
+        // Nothing to go on: the defaults, like a first run.
+        let empty = load_prefs(Some(&Saved(Some(eframe::LoadProblem::Damaged(String::new())), HashMap::new())));
+        assert_eq!(empty.zoom, 1.0);
     }
 }

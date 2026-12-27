@@ -1124,6 +1124,29 @@ pub trait Storage {
 
     /// write-to-disk or similar
     fn flush(&mut self);
+
+    /// Aurora: why the saved state couldn't be read when it was opened.
+    fn load_problem(&self) -> Option<&LoadProblem> {
+        None
+    }
+
+    /// Aurora: keep a copy of the saved state as it is on disk, for when the
+    /// app can't make sense of all of it. Nothing is written over it until
+    /// that worked. Returns where the copy is.
+    fn backup(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+}
+
+/// Aurora: see [`Storage::load_problem`].
+#[derive(Clone, Debug)]
+pub enum LoadProblem {
+    /// The file is there but couldn't be opened (what the system said). It's
+    /// left alone: nothing is saved this time.
+    Unreadable(String),
+
+    /// The file isn't valid (its text as it is). A copy was kept.
+    Damaged(String),
 }
 
 /// Get and deserialize the [RON](https://github.com/ron-rs/ron) stored at the given key.

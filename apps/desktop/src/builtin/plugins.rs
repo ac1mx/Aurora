@@ -33,7 +33,8 @@ fn parse_enabled(data: &str) -> BTreeMap<String, BTreeSet<Permission>> {
     if let Ok(legacy) = serde_json::from_str::<BTreeSet<String>>(data) {
         return legacy.into_iter().map(|id| (id, BTreeSet::new())).collect();
     }
-    BTreeMap::new()
+    // A permission that's gone missing here is asked for again.
+    crate::salvage::json(data)
 }
 
 fn permissions_approved(manifest: &[Permission], approved: &BTreeSet<Permission>) -> bool {
