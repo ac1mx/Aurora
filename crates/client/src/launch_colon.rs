@@ -215,7 +215,7 @@ fn mono_game_starts_from_a_colon_path() {
                 break s.code();
             }
             if std::time::Instant::now() > end {
-                let _ = std::process::Command::new("kill").args(["-KILL", &format!("-{}", child.id())]).status();
+                unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
                 break None; // still running: past Mono for sure
             }
             std::thread::sleep(std::time::Duration::from_millis(200));
