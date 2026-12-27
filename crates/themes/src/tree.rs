@@ -958,12 +958,8 @@ fn limit_room(room: (f32, f32), style: &NodeStyle) -> (f32, f32) {
     (room.0.min(width), room.1.min(height))
 }
 
-/// Pixels `style` keeps for its node along `axis`, whatever is in it.
-fn fixed_extent(style: &NodeStyle, axis: Direction) -> f32 {
-    let (size, min) = match axis {
-        Direction::Horizontal => (style.width, style.min_width),
-        Direction::Vertical => (style.height, style.min_height),
-    };
+/// Pixels a node keeps in one direction, whatever is in it.
+fn fixed_extent(size: Option<SizeVal>, min: Option<f32>) -> f32 {
     let min = min.unwrap_or(0.0);
     match size {
         Some(SizeVal::Px(v)) => v.max(min),
@@ -971,18 +967,24 @@ fn fixed_extent(style: &NodeStyle, axis: Direction) -> f32 {
     }
 }
 
-/// Take `amount` pixels along `axis`. Either may be infinite.
-fn use_room(room: &mut (f32, f32), axis: Direction, amount: f32) {
-    let left = match axis {
-        Direction::Horizontal => &mut room.0,
-        Direction::Vertical => &mut room.1,
-    };
-    *left = if amount < *left { *left - amount } else { 0.0 };
+const NO_LIMIT: (f32, f32) = (f32::INFINITY, f32::INFINITY);
+
+/// What is left of `room` after `used`. Either may be infinite.
+fn room_left(room: (f32, f32), used: (f32, f32)) -> (f32, f32) {
+    let left = |room: f32, used: f32| if used < room { room - used } else { 0.0 };
+    (left(room.0, used.0), left(room.1, used.1))
+}
+
+fn smaller(a: (f32, f32), b: (f32, f32)) -> (f32, f32) {
+    (a.0.min(b.0), a.1.min(b.1))
+}
+
+fn is_flex(node: &Node) -> bool {
+    matches!(node, Node::Spacer { flex: true, .. })
 }
 
 /// Children of a row that doesn't wrap, in the order the renderer gives them room.
 fn row_order(justify: Justify, children: &[Node]) -> Vec<&Node> {
-    let is_flex = |n: &Node| matches!(n, Node::Spacer { flex: true, .. });
     let fills = |n: &Node| match n {
         Node::Button { style, .. } | Node::Box { style, .. } | Node::Row { style, .. } | Node::Col { style, .. } | Node::Text { style, .. } => {
             style.width == Some(SizeVal::Fill)
@@ -1004,18 +1006,12 @@ fn row_order(justify: Justify, children: &[Node]) -> Vec<&Node> {
     }
 }
 
-/// Nodes that take all the room they are given.
+/// The room nodes take, at least.
 #[derive(Clone, Copy, Default)]
-struct Fills {
+struct Taken {
+    size: (f32, f32),
+    /// `page_content` is among them.
     page: bool,
-    scroll: bool,
-}
-
-impl std::ops::BitOrAssign for Fills {
-    fn bitor_assign(&mut self, other: Self) {
-        self.page |= other.page;
-        self.scroll |= other.scroll;
-    }
 }
 
 /// What the user can't do without in a custom shell.
@@ -1038,121 +1034,134 @@ impl Essentials {
     /// Nodes that are only shown at times (notifications, wallet, the friends
     /// drawer) don't count as a way to Settings.
     ///
-    /// Nodes follow each other along `axis`; without one they wrap. Returns
-    /// what among them takes all the room it is given.
-    fn find<'a>(&mut self, nodes: impl IntoIterator<Item = &'a Node>, axis: Option<Direction>, mut room: (f32, f32)) -> Fills {
-        let mut fills = Fills::default();
+    /// Nodes follow each other along `axis`; without one they wrap. They
+    /// have `all` to fill, and can be seen up to `shown`: what is larger than
+    /// its container sticks out. Returns the room they take.
+    fn find<'a>(&mut self, nodes: impl IntoIterator<Item = &'a Node>, axis: Option<Direction>, all: (f32, f32), shown: (f32, f32)) -> Taken {
+        let mut taken = Taken::default();
+        // Room that nodes after it don't get.
+        let mut used = (0.0, 0.0);
         for node in nodes {
+            let before = used;
+            let room = room_left(all, before);
+            let visible = room_left(shown, before);
+            // The node's size, as far as known, and which way others follow it.
+            let mut size = (0.0, 0.0);
+            let mut along = axis;
             match node {
-                Node::Panel { side, size, children, .. } => {
-                    let sized = |avail: f32| size.map_or(avail, |s| s.min(avail));
-                    match side {
-                        PanelSide::Top | PanelSide::Bottom => {
-                            fills |= self.find(children, Some(Direction::Vertical), (room.0, sized(room.1)));
-                            room.1 -= size.unwrap_or(0.0).min(room.1);
-                        }
-                        PanelSide::Left | PanelSide::Right => {
-                            fills |= self.find(children, Some(Direction::Vertical), (sized(room.0), room.1));
-                            room.0 -= size.unwrap_or(0.0).min(room.0);
-                        }
-                        // Takes everything: panels after it get nothing.
-                        PanelSide::Center => {
-                            fills |= self.find(children, Some(Direction::Vertical), room);
-                            room = (0.0, 0.0);
+                Node::Panel { side, size: fixed, children, .. } => {
+                    let mut inner = room;
+                    // Nodes after a panel without a size are checked as if it wasn't there.
+                    along = None;
+                    if let Some(fixed) = *fixed {
+                        match side {
+                            PanelSide::Top | PanelSide::Bottom => (inner.1, along) = (fixed.min(room.1), Some(Direction::Vertical)),
+                            PanelSide::Left | PanelSide::Right => (inner.0, along) = (fixed.min(room.0), Some(Direction::Horizontal)),
+                            PanelSide::Center => {}
                         }
                     }
+                    let inside = self.find(children, Some(Direction::Vertical), inner, smaller(inner, visible));
+                    taken.page |= inside.page;
+                    size = smaller(inside.size, inner);
+                    match along {
+                        Some(Direction::Horizontal) => size.0 = inner.0,
+                        Some(Direction::Vertical) => size.1 = inner.1,
+                        None => {}
+                    }
+                    if *side == PanelSide::Center {
+                        used = NO_LIMIT; // Nodes after it get nothing.
+                    }
                 }
-                Node::Row { justify, wrap, style, children, .. } => {
+                Node::Row { style, children, .. } | Node::Col { style, children, .. } | Node::Box { style, children } => {
                     let mut inner = limit_room(room, style);
-                    if !wrap && !matches!(style.height, Some(SizeVal::Px(_))) {
-                        inner.1 = inner.1.min(AUTO_ROW_HEIGHT.max(style.min_height.unwrap_or(0.0)));
-                    }
-                    let inside = if *wrap {
-                        self.find(children, None, inner)
-                    } else {
-                        self.find(row_order(*justify, children), Some(Direction::Horizontal), inner)
+                    let own = limit_room(NO_LIMIT, style);
+                    // A control can shrink to fit a container this small.
+                    let visible = if own.0 < MIN_CONTROL_SIZE || own.1 < MIN_CONTROL_SIZE { (0.0, 0.0) } else { visible };
+                    let inside = match node {
+                        Node::Row { wrap: true, .. } => {
+                            let mut inside = self.find(children, None, inner, visible);
+                            if !inside.page {
+                                inside.size.1 = 0.0; // Its lines are as high as they need, also for a scroll.
+                            }
+                            inside
+                        }
+                        Node::Row { justify, .. } => {
+                            if !matches!(style.height, Some(SizeVal::Px(_))) {
+                                inner.1 = inner.1.min(AUTO_ROW_HEIGHT.max(style.min_height.unwrap_or(0.0)));
+                            }
+                            let mut visible = visible;
+                            if *justify != Justify::Start || children.iter().any(is_flex) {
+                                visible.0 = visible.0.min(inner.0); // Sticks out to the left.
+                            }
+                            let inside = self.find(row_order(*justify, children), Some(Direction::Horizontal), inner, visible);
+                            Taken { size: smaller(inside.size, inner), ..inside }
+                        }
+                        // A box goes on in the direction of what it's in.
+                        Node::Box { .. } => self.find(children, axis, inner, visible),
+                        _ => self.find(children, Some(Direction::Vertical), inner, visible),
                     };
-                    fills |= inside;
-                    use_container_room(&mut room, axis, style, inner, inside);
-                }
-                Node::Col { style, children, .. } | Node::Box { style, children } => {
-                    let inner = limit_room(room, style);
-                    // A box goes on in the direction of what it's in.
-                    let along = if matches!(node, Node::Box { .. }) { axis } else { Some(Direction::Vertical) };
-                    let inside = self.find(children, along, inner);
-                    fills |= inside;
-                    use_container_room(&mut room, axis, style, inner, inside);
+                    taken.page |= inside.page;
+                    size = (
+                        inside.size.0.max(fixed_extent(style.width, style.min_width)),
+                        inside.size.1.max(fixed_extent(style.height, style.min_height)),
+                    );
+                    if inside.page && axis.is_none() {
+                        used = NO_LIMIT; // Nodes after it get nothing.
+                    }
                 }
                 Node::Scroll { direction, style, children } => {
                     let mut inner = limit_room(room, style);
+                    let mut visible = smaller(room, visible);
                     // What doesn't fit can be scrolled to.
-                    let along = match direction {
-                        Direction::Horizontal => &mut inner.0,
-                        Direction::Vertical => &mut inner.1,
+                    let (reach, visible_reach) = match direction {
+                        Direction::Horizontal => (&mut inner.0, &mut visible.0),
+                        Direction::Vertical => (&mut inner.1, &mut visible.1),
                     };
-                    if *along >= MIN_PAGE_SIZE {
-                        *along = f32::INFINITY;
+                    if *reach >= MIN_PAGE_SIZE {
+                        (*reach, *visible_reach) = (f32::INFINITY, f32::INFINITY);
                     }
-                    fills.scroll = true;
-                    if self.find(children, Some(*direction), inner).page {
-                        fills.page = true;
-                        room = (0.0, 0.0);
+                    if self.find(children, Some(*direction), inner, visible).page {
+                        taken.page = true;
+                        size = room;
+                        used = NO_LIMIT; // Nodes after it get nothing.
                     } else {
                         // It's as large as it can be, whatever its style (that
                         // is for what it holds). Unless it can be scrolled past.
-                        use_finite_room(&mut room, axis);
+                        let finite = |room: f32| if room.is_finite() { room } else { 0.0 };
+                        size = (finite(room.0), finite(room.1));
                     }
                 }
-                Node::Spacer { size, flex: false, .. } => {
-                    if let Some(axis) = axis {
-                        use_room(&mut room, axis, size.unwrap_or(8.0));
-                    }
-                }
+                Node::Spacer { size: gap, flex: false, .. } => match axis {
+                    Some(Direction::Horizontal) => size.0 = gap.unwrap_or(8.0),
+                    Some(Direction::Vertical) => size.1 = gap.unwrap_or(8.0),
+                    None => {}
+                },
                 // Takes everything: nodes after it get nothing.
                 Node::PageContent { .. } => {
                     let visible = room.0 >= MIN_PAGE_SIZE && room.1 >= MIN_PAGE_SIZE;
                     self.page |= visible;
                     self.page_hidden |= !visible;
-                    fills.page = true;
-                    room = (0.0, 0.0);
+                    taken.page = true;
+                    size = room;
+                    used = NO_LIMIT; // Nodes after it get nothing.
                 }
-                Node::Button { action, style, .. } if opens_settings(action) => self.found_settings(limit_room(room, style)),
-                Node::Menu { items, style, .. } if menu_opens_settings(items) => self.found_settings(limit_room(room, style)),
+                Node::Button { action, style, .. } if opens_settings(action) => self.found_settings(limit_room(visible, style)),
+                Node::Menu { items, style, .. } if menu_opens_settings(items) => self.found_settings(limit_room(visible, style)),
                 // Without an action it opens the account menu, which has Settings.
                 Node::Account { action, style, .. } if action.as_deref().is_none_or(opens_settings) => {
                     let height = NodeStyle { height: style.height, ..Default::default() };
-                    self.found_settings(limit_room(room, &height));
+                    self.found_settings(limit_room(visible, &height));
                 }
                 _ => {}
             }
+            taken.size = (taken.size.0.max(before.0 + size.0), taken.size.1.max(before.1 + size.1));
+            match along {
+                Some(Direction::Horizontal) => used.0 += size.0,
+                Some(Direction::Vertical) => used.1 += size.1,
+                None => {}
+            }
         }
-        fills
-    }
-}
-
-/// Take the room of a container: all it was given (`inner`) if what it holds
-/// fills it, else its explicit size.
-fn use_container_room(room: &mut (f32, f32), axis: Option<Direction>, style: &NodeStyle, inner: (f32, f32), fills: Fills) {
-    let Some(axis) = axis else {
-        if fills.page {
-            *room = (0.0, 0.0);
-        }
-        return;
-    };
-    let given = match axis {
-        Direction::Horizontal => inner.0,
-        Direction::Vertical => inner.1,
-    };
-    let filled = fills.page || (fills.scroll && given.is_finite());
-    use_room(room, axis, if filled { given } else { fixed_extent(style, axis) });
-}
-
-/// Take all the room along `axis`, unless there is no end to it.
-fn use_finite_room(room: &mut (f32, f32), axis: Option<Direction>) {
-    match axis {
-        Some(Direction::Horizontal) if room.0.is_finite() => room.0 = 0.0,
-        Some(Direction::Vertical) if room.1.is_finite() => room.1 = 0.0,
-        _ => {}
+        taken
     }
 }
 
@@ -1163,7 +1172,7 @@ fn check_essentials(shell: &[Node]) -> Result<(), String> {
         return Ok(()); // Aurora's own shell.
     }
     let mut found = Essentials::default();
-    found.find(shell, Some(Direction::Vertical), WINDOW_SIZE);
+    found.find(shell, Some(Direction::Vertical), WINDOW_SIZE, WINDOW_SIZE);
     if !found.page {
         return Err(if found.page_hidden {
             "the page_content node in [[shell]] has no room: put it in a center panel, after all other panels".into()
@@ -1354,6 +1363,8 @@ items = [{ label = "1", items = [{ label = "2", items = [{ label = "3", items = 
             (true, node("row", tall, &format!("{}, {account}", node("col", "style = { width = 'fill' }", page)))),
             (true, node("row", &format!("justify = 'end', {tall}"), &format!("{page}, {account}"))),
             (false, node("row", &format!("justify = 'end', {tall}"), &format!("{account}, {page}"))),
+            (true, format!("{}, {account}", node("col", plain, &node("box", tall, page)))),
+            (false, format!("{}, {account}", node("box", plain, &format!("{}, {page}", node("panel", "side = 'top', size = 60", ""))))),
             // Fixed sizes in front of it.
             (false, format!("{}, {page}", node("row", plain, &format!("{}, {account}", gap(3000))))),
             (true, format!("{}, {page}", node("row", plain, &format!("{}, {account}", gap(300))))),
@@ -1393,6 +1404,36 @@ items = [{ label = "1", items = [{ label = "2", items = [{ label = "3", items = 
             (true, node("scroll", plain, &format!("{scroll}, {account}"))),
             (true, node("scroll", plain, &format!("{}, {account}", node("box", plain, &scroll)))),
             (true, node("row", "wrap = true", &format!("{scroll}, {account}"))),
+        ] {
+            let e = beside("left", 240, &children);
+            assert_eq!(e.is_empty(), ok, "{children}: {e}");
+            assert!(ok || e.contains("no room"), "{children}: {e}");
+        }
+
+        // ...of what it's in, which can have a fixed size.
+        let short = node("box", "style = { height = 200 }", &scroll);
+        let narrow = node("col", "style = { width = 100 }", &scroll);
+        let high = "style = { height = 300 }";
+        for (ok, children) in [
+            (true, format!("{}, {account}", node("col", plain, &short))),
+            (true, node("col", plain, &format!("{short}, {account}"))),
+            (true, format!("{}, {account}", node("box", plain, &format!("{{ type = 'text', value = 'a' }}, {short}")))),
+            (true, node("row", high, &format!("{}, {account}", node("col", plain, &narrow)))),
+            (true, node("row", high, &format!("{}, {account}", node("col", "style = { max_width = 100 }", &scroll)))),
+            (true, format!("{}, {account}", node("box", plain, &node("panel", "side = 'top', size = 60", &sideways)))),
+            (true, format!("{}, {account}", node("row", "wrap = true", &scroll))),
+            // Only in that direction.
+            (false, node("row", high, &format!("{}, {account}", node("col", "style = { height = 100 }", &scroll)))),
+            (false, format!("{}, {account}", node("box", "style = { width = 100 }", &scroll))),
+            (false, format!("{}, {account}", node("box", plain, &node("panel", "side = 'left', size = 60", &scroll)))),
+            // What is larger than its container sticks out.
+            (true, node("col", "style = { height = 200 }", &format!("{scroll}, {account}"))),
+            (true, node("row", plain, &node("col", plain, &format!("{scroll}, {account}")))),
+            (false, format!("{}, {account}", node("box", "style = { height = 200 }", &node("box", "style = { height = 900 }", "")))),
+            // Fixed sizes add up, unless they are side by side.
+            (false, format!("{}, {account}", node("col", plain, &[short.as_str(); 5].join(", ")))),
+            (true, format!("{}, {account}", node("row", high, &[short.as_str(); 5].join(", ")))),
+            (true, format!("{}, {account}", node("box", plain, &format!("{}, {}", node("panel", "side = 'left', size = 60", &node("box", "style = { height = 500 }", "")), node("box", "style = { height = 500 }", ""))))),
         ] {
             let e = beside("left", 240, &children);
             assert_eq!(e.is_empty(), ok, "{children}: {e}");

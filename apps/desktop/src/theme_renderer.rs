@@ -1778,6 +1778,93 @@ mod tests {
         output
     }
 
+    /// A theme is refused if its way to Settings is drawn outside the window
+    /// (`themes::LayoutTree::parse`), so that has to agree with the renderer.
+    #[test]
+    fn settings_check_agrees_with_what_is_drawn() {
+        let theme = Theme::default();
+        fn draw(ui: &mut Ui, t: &Theme, node: &Node, account: &mut Rect) {
+            let mut child = |ui: &mut Ui, n: &Node| draw(ui, t, n, account);
+            match node {
+                Node::Row { justify, align, wrap, style, children } => render_row_generic(ui, t, *justify, *align, *wrap, style, children, &mut child),
+                Node::Col { align, style, children } => render_col_generic(ui, t, *align, style, children, &mut child),
+                Node::Box { style, children } => render_box_generic(ui, t, style, children, &mut child),
+                Node::Scroll { direction, style, children } => render_scroll_generic(ui, t, *direction, style, children, &mut child),
+                Node::Panel { side, size, children, .. } => {
+                    let panel = match side {
+                        PanelSide::Top => egui::Panel::top("top"),
+                        PanelSide::Left => egui::Panel::left("left"),
+                        _ => unreachable!(),
+                    };
+                    panel.resizable(false).frame(egui::Frame::NONE).exact_size(size.unwrap()).show(ui, |ui| {
+                        for n in children { child(ui, n); }
+                    });
+                }
+                Node::Spacer { size, .. } => ui.add_space(size.unwrap_or(8.0)),
+                Node::NavTabs { .. } => { ui.allocate_exact_size(vec2(60.0, 20.0), Sense::hover()); }
+                Node::Account { .. } => *account = ui.allocate_exact_size(vec2(100.0, 30.0), Sense::hover()).0,
+                _ => unreachable!(),
+            }
+        }
+        // The children of a side panel: whether they are accepted, and where the account is drawn.
+        let panel = Rect::from_min_size(egui::Pos2::ZERO, vec2(240.0, 900.0));
+        let check = |children: &str| {
+            let src = format!("[[shell]]\ntype = 'panel'\nside = 'left'\nsize = 240\nchildren = [{children}]\n[[shell]]\ntype = 'page_content'\n");
+            // With another way to Settings it's never refused.
+            let any = format!("[[shell]]\ntype = 'button'\nlabel = 'x'\naction = 'navigate:settings'\n{src}");
+            let shell = themes::LayoutTree::parse(&any).unwrap().shell;
+            let ctx = egui::Context::default();
+            let mut account = Rect::NOTHING;
+            for _ in 0..3 {
+                let mut output = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1440.0, 900.0))),
+                    ..Default::default()
+                }, |ui| {
+                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                    draw(ui, &theme, &shell[1], &mut account);
+                });
+                output.textures_delta.clear();
+            }
+            (themes::LayoutTree::parse(&src).is_ok(), account)
+        };
+        let scroll = "{ type = 'scroll', direction = 'vertical', children = [{ type = 'nav_tabs' }] }";
+        let sideways = "{ type = 'scroll', children = [{ type = 'nav_tabs' }] }";
+        let account = "{ type = 'account' }";
+        let node = |kind: &str, props: &str, children: &str| format!("{{ type = '{kind}', {props}, children = [{children}] }}");
+        let plain = "style = {}";
+        let short = node("box", "style = { height = 200 }", scroll);
+        let narrow = node("col", "style = { width = 100 }", scroll);
+        for (visible, children) in [
+            // The scroll is as large as what it's in, and so is what that is in...
+            (false, format!("{scroll}, {account}")),
+            (false, format!("{sideways}, {account}")),
+            (false, format!("{}, {account}", node("box", plain, scroll))),
+            (false, format!("{}, {account}", node("col", plain, &node("box", plain, scroll)))),
+            // ...up to a fixed size.
+            (true, format!("{}, {account}", node("col", plain, &short))),
+            (true, node("col", plain, &format!("{short}, {account}"))),
+            (true, format!("{}, {account}", node("box", plain, &format!("{{ type = 'spacer', size = 20 }}, {short}")))),
+            (true, node("row", "style = { height = 300 }", &format!("{}, {account}", node("col", plain, &narrow)))),
+            (true, node("row", "style = { height = 300 }", &format!("{}, {account}", node("col", "style = { max_width = 100 }", scroll)))),
+            (false, node("row", "style = { height = 300 }", &format!("{}, {account}", node("col", "style = { height = 100 }", scroll)))),
+            (true, format!("{}, {account}", node("box", plain, &node("panel", "side = 'top', size = 60", sideways)))),
+            (false, format!("{}, {account}", node("box", plain, &node("panel", "side = 'left', size = 60", scroll)))),
+            (true, format!("{}, {account}", node("row", plain, scroll))),
+            (true, format!("{}, {account}", node("row", "wrap = true", scroll))),
+            // What is larger than its container sticks out.
+            (true, node("col", "style = { height = 200 }", &format!("{scroll}, {account}"))),
+            (true, node("row", plain, &node("col", plain, &format!("{scroll}, {account}")))),
+            (false, format!("{}, {account}", node("box", "style = { height = 200 }", &node("box", "style = { height = 900 }", "")))),
+            // Fixed sizes add up.
+            (false, format!("{}, {account}", node("col", plain, &[short.as_str(); 5].join(", ")))),
+            (true, format!("{}, {account}", node("row", "style = { height = 200 }", &[short.as_str(); 5].join(", ")))),
+        ] {
+            let (accepted, rect) = check(&children);
+            assert_eq!(accepted, visible, "checked: {children}");
+            assert_eq!(panel.shrink(8.0).intersects(rect), visible, "drawn at {rect:?}: {children}");
+        }
+    }
+
     #[test]
     fn steam_centered_footer_regrows_after_window_resize() {
         let ctx = egui::Context::default();
