@@ -1754,17 +1754,8 @@ async fn online(
                     }
                 }
                 Some(Command::AutoInstall(req)) => {
-                    let id = req.app_id;
-                    let busy = st.active.as_ref().is_some_and(|(a, _)| *a == id) || st.queue.iter().any(|q| q.app_id == id);
-                    if !st.gate.may_auto_update(id, crate::update_policy::local_hour()) {
-                        // The window closed in the meantime: say so.
-                        st.check_update_window(sink);
-                    } else if !busy && !storage_busy(storage, id) && !st.running.contains_key(&id) && !st.verifying.contains_key(&id) {
-                        st.enqueue(req);
-                        st.gate.auto.insert(id);
-                        st.pump(sink, &dl_tx);
-                        st.save_downloads();
-                    }
+                    let in_storage = storage_busy(storage, req.app_id);
+                    st.auto_install(req, in_storage, sink, &dl_tx);
                 }
                 Some(Command::DownloadPolicy(policy)) => {
                     st.gate.window_open = policy.window_open(crate::update_policy::local_hour());
@@ -2626,6 +2617,24 @@ impl Online {
     fn enqueue(&mut self, req: crate::download::InstallRequest) {
         let at = self.gate.queue_position(self.queue.iter().map(|q| q.app_id), req.app_id);
         self.queue.insert(at, req);
+    }
+
+    /// Queue an update found by itself, if it may start.
+    fn auto_install(&mut self, req: crate::download::InstallRequest, in_storage: bool, sink: &Sink, done: &mpsc::UnboundedSender<(AppId, Result<String, String>)>) {
+        let id = req.app_id;
+        if !self.gate.may_auto_update(id, crate::update_policy::local_hour()) {
+            // The window closed in the meantime: say so.
+            self.check_update_window(sink);
+        } else if self.active.as_ref().is_some_and(|(a, _)| *a == id) || self.queue.iter().any(|q| q.app_id == id) {
+            // Already on its way.
+        } else if in_storage || self.running.contains_key(&id) || self.verifying.contains_key(&id) {
+            sink(Event::AutoInstallRefused { app_id: id });
+        } else {
+            self.enqueue(req);
+            self.gate.auto.insert(id);
+            self.pump(sink, done);
+            self.save_downloads();
+        }
     }
 
     fn cancel_download(&mut self, app_id: AppId, sink: &Sink) {
@@ -5425,6 +5434,19 @@ mod reorder_tests {
         assert!(removed(&d).is_empty());
         d.st.cancel_download(3, &d.sink);
         assert_eq!(removed(&d), [3]);
+    }
+
+    #[tokio::test]
+    async fn an_automatic_update_of_a_game_in_use_is_refused_out_loud() {
+        let mut d = Downloads::new(9_000_000_009);
+        d.policy(crate::update_policy::DownloadPolicy { auto_updates: true, while_playing: true, ..Default::default() });
+        d.st.running.insert(1, 0);
+        for (id, in_storage) in [(1, false), (2, true), (3, false), (3, false)] {
+            d.st.auto_install(super::reorder_tests::request(id), in_storage, &d.sink, &d.tx);
+        }
+        let refused: Vec<_> = d.events.lock().unwrap().iter().filter_map(|e| if let crate::Event::AutoInstallRefused { app_id } = e { Some(*app_id) } else { None }).collect();
+        assert_eq!(refused, [1, 2], "not the one already on its way");
+        assert_eq!((d.active().map(|a| a.0), d.queue()), (Some(3), vec![]));
     }
 
     #[tokio::test]

@@ -335,7 +335,8 @@ pub enum Command {
     /// Install or update a game (queued; one download runs at a time).
     Install(download::InstallRequest),
     /// An update found by itself: starts only when the [`DownloadPolicy`]
-    /// lets automatic updates start, and is dropped otherwise.
+    /// lets automatic updates start, and is dropped otherwise. For a game in
+    /// use it is answered with [`Event::AutoInstallRefused`].
     ///
     /// [`DownloadPolicy`]: update_policy::DownloadPolicy
     AutoInstall(download::InstallRequest),
@@ -783,6 +784,9 @@ pub enum Event {
     /// The player took a download out of the queue before it started. (One
     /// that was running ends with [`Event::DownloadFinished`].)
     DownloadRemoved { app_id: AppId },
+    /// This automatic update can't start now: its game is running, being
+    /// verified, or having its files moved or backed up.
+    AutoInstallRefused { app_id: AppId },
     /// Automatic updates may start now, or have to wait for the update
     /// schedule. Sent for every new policy and when the hour changes it.
     UpdateWindow { open: bool },

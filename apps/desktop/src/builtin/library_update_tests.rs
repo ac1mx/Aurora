@@ -368,6 +368,21 @@ fn a_queued_update_the_player_removes_doesnt_hold_the_game_back() {
 }
 
 #[test]
+fn an_update_refused_while_its_game_runs_is_tried_again() {
+    let mut w = World::new("refused", &[10, 20]);
+    w.send(Event::UpdateWindow { open: true });
+    // Two games at once: only the last one started is known here.
+    w.send(Event::GameStarted { app_id: 10 });
+    w.send(Event::GameStarted { app_id: 20 });
+    w.check(&[(10, 6), (20, 5)]);
+    assert_eq!(w.auto(), [10]);
+    w.send(Event::AutoInstallRefused { app_id: 10 });
+    assert!(w.auto().is_empty(), "not in a loop");
+    w.send(Event::GameStopped { app_id: 10 });
+    assert_eq!(w.auto(), [10]);
+}
+
+#[test]
 fn the_pause_notice_follows_each_games_choice() {
     let mut w = World::new("pause", &[]);
     w.settings(10, |s| s.background = 1);

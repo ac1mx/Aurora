@@ -555,6 +555,10 @@ impl Extension for Library {
                 self.update_failed.insert(*app_id, build);
                 self.launch_after_update.remove(app_id);
             }
+            // Tried again when a game closes or at the next check.
+            client::Event::AutoInstallRefused { app_id } => {
+                self.auto_tried.remove(app_id);
+            }
             client::Event::UpdateWindow { open } => {
                 if !open {
                     self.auto_tried.clear();
