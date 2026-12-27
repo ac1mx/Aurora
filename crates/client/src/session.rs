@@ -2711,13 +2711,34 @@ impl Online {
         self.queue.insert(at, req);
     }
 
-    /// Queue a download the player asked for.
-    fn install(&mut self, req: crate::download::InstallRequest, sink: &Sink, done: &mpsc::UnboundedSender<(AppId, Result<String, String>)>) {
-        // A download being cancelled doesn't count: "Apply now" restarts it.
-        let running = self.active.as_ref().is_some_and(|(a, p)| *a == req.app_id && !p.cancel.load(std::sync::atomic::Ordering::Relaxed));
-        self.start_by_hand(req.app_id);
-        if !running && !self.queue.iter().any(|q| q.app_id == req.app_id) {
-            self.enqueue(req);
+    /// Queue a download the player asked for. One already queued or running
+    /// for the same game takes over what is asked now (version, DLC, repair).
+    fn install(&mut self, mut req: crate::download::InstallRequest, sink: &Sink, done: &mpsc::UnboundedSender<(AppId, Result<String, String>)>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let id = req.app_id;
+        // (None once the player cancelled it: that one doesn't count.)
+        if let Some(old) = self.active_req.as_ref().filter(|r| r.app_id == id) {
+            req.carry_over(old);
+            if req == *old {
+                return;
+            }
+            // Its list of files is fixed: start again, right where it was.
+            self.with_progress(id, |p| {
+                p.keep.store(false, Relaxed);
+                p.cancel.store(true, Relaxed);
+            });
+            self.active_req = None;
+            self.start_by_hand(id);
+            let after = self.queue.front().is_some_and(|q| self.gate.first == Some(q.app_id));
+            self.queue.insert(usize::from(after), req);
+        } else {
+            self.start_by_hand(id);
+            if let Some(queued) = self.queue.iter_mut().find(|q| q.app_id == id) {
+                req.carry_over(queued);
+                *queued = req;
+            } else {
+                self.enqueue(req);
+            }
         }
         self.pump(sink, done);
         self.save_downloads();
@@ -2851,9 +2872,12 @@ impl Online {
 
     /// The running download ended. True when it only made way for another
     /// (while a game runs, or for one the player waits for): it is first in
-    /// the queue again, or right after the one the player waits for.
+    /// the queue again, or right after the one the player waits for. Also
+    /// when the player asked for it again, another way: that one is queued.
     fn back_to_queue(&mut self, result: &Result<String, String>) -> bool {
-        let (made_way, paused) = self.active.take().map_or((false, false), |(_, p)| {
+        let ended = self.active.take();
+        let again = ended.as_ref().is_some_and(|(id, _)| self.queue.iter().any(|q| q.app_id == *id));
+        let (made_way, paused) = ended.map_or((false, false), |(_, p)| {
             (p.keep.load(std::sync::atomic::Ordering::Relaxed), p.paused.load(std::sync::atomic::Ordering::Relaxed))
         });
         let by_player = paused && !self.auto_paused && !self.gate.paused_for_game;
@@ -2861,14 +2885,13 @@ impl Online {
         self.auto_paused = false;
         self.gate.paused_for_game = false;
         match req {
+            _ if again => result.is_err(),
             Some(req) if made_way && result.is_err() => {
-                if !self.queue.iter().any(|q| q.app_id == req.app_id) {
-                    if by_player {
-                        self.gate.keep_paused.insert(req.app_id);
-                    }
-                    let after = self.queue.front().is_some_and(|q| self.gate.first == Some(q.app_id));
-                    self.queue.insert(usize::from(after), req);
+                if by_player {
+                    self.gate.keep_paused.insert(req.app_id);
                 }
+                let after = self.queue.front().is_some_and(|q| self.gate.first == Some(q.app_id));
+                self.queue.insert(usize::from(after), req);
                 true
             }
             _ => false,
@@ -5783,6 +5806,64 @@ mod reorder_tests {
         d.st.auto_downloads = true;
         d.st.restore_downloads(&d.sink, &d.tx);
         assert_eq!((d.active().map(|a| a.0), d.queue()), (Some(3), vec![1, 2]));
+    }
+
+    fn changed(app_id: model::AppId, change: impl FnOnce(&mut crate::download::InstallRequest)) -> crate::download::InstallRequest {
+        let mut req = super::reorder_tests::request(app_id);
+        change(&mut req);
+        req
+    }
+
+    fn told_it_ended(d: &Downloads) -> bool {
+        d.events.lock().unwrap().iter().any(|e| matches!(e, crate::Event::DownloadRemoved { .. } | crate::Event::DownloadFinished { .. }))
+    }
+
+    #[tokio::test]
+    async fn asking_again_for_a_queued_game_replaces_the_request_in_its_place() {
+        let mut d = Downloads::new(9_000_000_013);
+        for id in [1, 2, 3, 4] {
+            d.add(id);
+        }
+        d.st.gate.auto = [3].into();
+        d.st.install(changed(3, |r| (r.branch, r.repair, r.platform) = ("legacy".into(), true, "linux".into())), &d.sink, &d.tx);
+        // An ordinary update after it: the new version, still a repair.
+        d.st.install(changed(3, |r| (r.branch, r.skip_dlc) = ("public".into(), vec![7])), &d.sink, &d.tx);
+        assert_eq!((d.active(), d.queue()), (Some((1, false, false)), vec![2, 3, 4]));
+        let r = &d.st.queue[1];
+        assert_eq!((r.branch.as_str(), r.repair, r.platform.as_str(), r.skip_dlc.as_slice()), ("public", true, "linux", &[7][..]));
+        assert!(d.st.gate.auto.is_empty(), "the player's now");
+        assert!(!told_it_ended(&d));
+    }
+
+    #[tokio::test]
+    async fn asking_again_for_the_running_download_restarts_it_only_for_something_new() {
+        let mut d = Downloads::new(9_000_000_014);
+        d.st.install(changed(1, |r| r.platform = "linux".into()), &d.sink, &d.tx);
+        d.add(2);
+        let cancelled = |d: &Downloads| d.st.active.as_ref().unwrap().1.cancel.load(std::sync::atomic::Ordering::Relaxed);
+        install(&mut d, 1);
+        assert!(!cancelled(&d));
+        assert_eq!((d.active(), d.queue()), (Some((1, false, false)), vec![2]));
+
+        d.st.install(changed(1, |r| r.repair = true), &d.sink, &d.tx);
+        assert!(cancelled(&d));
+        assert_eq!(d.queue(), [1, 2]);
+        assert_eq!(on_disk(&d), [1, 2]);
+        assert!(d.ended(), "not reported as a failed download");
+        assert_eq!((d.active(), d.queue()), (Some((1, false, false)), vec![2]));
+        assert!(!cancelled(&d));
+
+        // Less than what runs isn't something new.
+        install(&mut d, 1);
+        assert!(!cancelled(&d));
+        let running = d.st.active_req.as_ref().unwrap();
+        assert_eq!((running.repair, running.platform.as_str()), (true, "linux"));
+        assert!(!told_it_ended(&d));
+
+        // Done after all before it noticed: said so, and the new one follows.
+        d.st.install(changed(1, |r| r.branch = "legacy".into()), &d.sink, &d.tx);
+        assert!(!d.st.back_to_queue(&Ok(String::new())));
+        assert_eq!(d.queue(), [1, 2]);
     }
 
     #[tokio::test]

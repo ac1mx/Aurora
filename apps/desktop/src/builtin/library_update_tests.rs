@@ -398,3 +398,16 @@ fn the_pause_notice_follows_each_games_choice() {
     // The engine does the pausing; nothing left to resume from here.
     assert!(!w.sent().iter().any(|c| matches!(c, Command::PauseDownload { .. } | Command::ResumeDownload { .. })));
 }
+
+#[test]
+fn applying_a_choice_to_a_running_download_doesnt_cancel_it_first() {
+    let mut w = World::new("apply", &[10]);
+    w.check(&[(10, 6)]);
+    w.downloading(10, DownloadPhase::Downloading);
+    w.sent();
+    w.settings(10, |s| drop(s.disabled_dlc.insert(11)));
+    let root = w.root.clone();
+    w.call(|lib, cx| lib.apply_game_changes(cx, 10, root));
+    // The engine restarts it by itself; a cancel would forget a repair.
+    assert!(matches!(&w.sent()[..], [Command::Install(r)] if r.skip_dlc == [11]));
+}

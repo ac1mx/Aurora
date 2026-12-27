@@ -7005,12 +7005,6 @@ impl Library {
     }
 
     pub(crate) fn apply_game_changes(&mut self, ctx: &mut Ctx, id: AppId, library: std::path::PathBuf) {
-        let running = ctx.state.downloads.get(&id).is_some_and(|d| {
-            !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed) && !d.verifying()
-        });
-        if running {
-            ctx.send(Command::CancelDownload { app_id: id });
-        }
         self.queue_install(ctx, id, Some(library));
     }
 

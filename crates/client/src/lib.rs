@@ -335,7 +335,9 @@ pub enum Command {
     CheckAchievementUnlocks { app_id: AppId, language: String, since: u64, seen: Vec<u32> },
     /// Redeem a product key (CD key).
     ActivateKey { key: String },
-    /// Install or update a game (queued; one download runs at a time).
+    /// Install or update a game (queued; one download runs at a time). For a
+    /// game already queued it replaces that request in its place, and a
+    /// running download starts again if this asks for something else.
     Install(download::InstallRequest),
     /// An update found by itself: starts only when the [`DownloadPolicy`]
     /// lets automatic updates start, and is dropped otherwise. For a game in

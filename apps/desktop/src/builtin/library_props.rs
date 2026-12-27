@@ -527,10 +527,6 @@ impl Library {
             let running = ctx.state.downloads.get(&app).is_some_and(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed) && !d.verifying());
             let hint = if running { t!("Restarts the running download with your DLC choice") } else { t!("Downloads ticked DLC and removes unticked DLC") };
             if w::button(ui, t, Some(icons::DOWNLOAD), t!("Apply now"), w::Kind::Primary, w::Size::Sm).on_hover_text(hint).clicked() {
-                // A running download has its file list fixed: start it again.
-                if running {
-                    ctx.send(Command::CancelDownload { app_id: app });
-                }
                 self.queue_install(ctx, app, Some(g.library.clone()));
             }
         }
