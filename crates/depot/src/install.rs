@@ -58,6 +58,15 @@ pub struct Progress {
     /// Things worth telling the user that don't stop the download,
     /// e.g. a part of the game this account doesn't include.
     pub notes: std::sync::Mutex<Vec<String>>,
+    /// Bytes fetched since the current speed limit was set.
+    rate: Mutex<Option<Rate>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Rate {
+    limit: u64,
+    /// Everything counted so far is within the limit at this moment.
+    clear_at: Instant,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -416,7 +425,6 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
     // files use positional writes (`pwrite`/`seek_write`) instead of open+close per chunk.
     let open_handles: Arc<Mutex<HashMap<usize, Arc<File>>>> = Arc::new(Mutex::new(HashMap::new()));
     let reused = Arc::new(AtomicU64::new(0));
-    let started = Instant::now();
     let dir_buf = dir.to_path_buf();
     let concurrency = progress.concurrency.load(Ordering::Relaxed).clamp(1, 64) as usize;
     let writes = Arc::new(Semaphore::new(concurrency));
@@ -460,11 +468,11 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
                         }
                         None => {
                             progress.download_total.fetch_add(w.chunk.compressed as u64, Ordering::Relaxed);
-                            download(&cdn, &w, &progress, started).await?
+                            download(&cdn, &w, &progress).await?
                         }
                     }
                 }
-                None => download(&cdn, &w, &progress, started).await?,
+                None => download(&cdn, &w, &progress).await?,
             };
             let data_len = data.len() as u64;
             let file_idx = w.file;
@@ -573,7 +581,7 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
     Ok(report)
 }
 
-async fn download(cdn: &Cdn, w: &Work, progress: &Progress, started: Instant) -> Result<Vec<u8>> {
+async fn download(cdn: &Cdn, w: &Work, progress: &Progress) -> Result<Vec<u8>> {
     let mut last = None;
     for _ in 0..3 {
         let raw = cdn.chunk(w.depot, &w.chunk.sha).await?;
@@ -593,8 +601,8 @@ async fn download(cdn: &Cdn, w: &Work, progress: &Progress, started: Instant) ->
         .map_err(|e| Error::Format(format!("chunk decode task failed: {e}")))?;
         match decoded {
             Ok(Some(data)) => {
-                let total = progress.downloaded.fetch_add(len, Ordering::Relaxed) + len;
-                throttle(progress, total, started).await;
+                progress.downloaded.fetch_add(len, Ordering::Relaxed);
+                throttle(progress, len).await;
                 return Ok(data);
             }
             Ok(None) => last = Some(Error::Format(format!("chunk {} failed verification", chunk::hex(&w.chunk.sha)))),
@@ -604,16 +612,35 @@ async fn download(cdn: &Cdn, w: &Work, progress: &Progress, started: Instant) ->
     Err(last.unwrap_or(Error::NoServers))
 }
 
-/// Keep the average rate under the user's limit.
-async fn throttle(progress: &Progress, total: u64, started: Instant) {
+/// Keep the rate under the user's limit, counted from when that limit was
+/// set. Returns early when the download is cancelled or paused or the limit
+/// changes, so none of those waits for a sleep planned earlier.
+async fn throttle(progress: &Progress, len: u64) {
     let limit = progress.limit_kbps.load(Ordering::Relaxed);
     if limit == 0 {
+        // Turning the same limit on again starts a new count.
+        *progress.rate.lock().unwrap() = None;
         return;
     }
-    let should_take = Duration::from_secs_f64(total as f64 / (limit as f64 * 1024.0));
-    let took = started.elapsed();
-    if should_take > took {
-        tokio::time::sleep(should_take - took).await;
+    let clear_at = {
+        let now = Instant::now();
+        let mut rate = progress.rate.lock().unwrap();
+        // Time spent idle isn't saved up for a burst later.
+        let from = rate.filter(|r| r.limit == limit).map_or(now, |r| r.clear_at.max(now));
+        let clear_at = from + Duration::from_secs_f64(len as f64 / (limit as f64 * 1024.0));
+        *rate = Some(Rate { limit, clear_at });
+        clear_at
+    };
+    loop {
+        let left = clear_at.saturating_duration_since(Instant::now());
+        if left.is_zero()
+            || progress.cancel.load(Ordering::Relaxed)
+            || progress.paused.load(Ordering::Relaxed)
+            || progress.limit_kbps.load(Ordering::Relaxed) != limit
+        {
+            return;
+        }
+        tokio::time::sleep(left.min(Duration::from_millis(200))).await;
     }
 }
 
@@ -1004,5 +1031,50 @@ mod repair_tests {
         assert!(install(cdn, &dir, vec![job(&["a.bin"])], progress.clone()).await.is_err());
         assert_eq!(progress.download_total.load(Ordering::Relaxed), 4);
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod throttle_tests {
+    use super::*;
+
+    /// How long `throttle` takes when `change` happens after 100 ms.
+    async fn stops_after(progress: Arc<Progress>, len: u64, change: impl FnOnce(&Progress)) -> Duration {
+        let start = Instant::now();
+        let p = progress.clone();
+        let wait = tokio::spawn(async move { throttle(&p, len).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!wait.is_finished(), "the limit has to hold the task back first");
+        change(&progress);
+        tokio::time::timeout(Duration::from_secs(2), wait).await.expect("still asleep").unwrap();
+        start.elapsed()
+    }
+
+    fn limited(kbps: u64) -> Arc<Progress> {
+        let p = Progress::default();
+        p.limit_kbps.store(kbps, Ordering::Relaxed);
+        Arc::new(p)
+    }
+
+    #[tokio::test]
+    async fn cancel_pause_and_limit_changes_wake_the_wait() {
+        const HUGE: u64 = 10 << 30;
+        assert!(stops_after(limited(100), HUGE, |p| p.cancel.store(true, Ordering::Relaxed)).await < Duration::from_secs(1));
+        assert!(stops_after(limited(100), HUGE, |p| p.paused.store(true, Ordering::Relaxed)).await < Duration::from_secs(1));
+        assert!(stops_after(limited(100), HUGE, |p| p.limit_kbps.store(0, Ordering::Relaxed)).await < Duration::from_secs(1));
+        assert!(stops_after(limited(100), HUGE, |p| p.limit_kbps.store(50, Ordering::Relaxed)).await < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn a_new_limit_ignores_what_was_fetched_before_it() {
+        let p = limited(0);
+        p.downloaded.store(20 << 30, Ordering::Relaxed);
+        throttle(&p, 1 << 20).await;
+        p.limit_kbps.store(1024, Ordering::Relaxed);
+        let start = Instant::now();
+        // 3 x 100 KiB at 1 MiB/s, from several tasks at once.
+        futures_util::future::join_all((0..3).map(|_| throttle(&p, 100 << 10))).await;
+        let took = start.elapsed();
+        assert!(took >= Duration::from_millis(280) && took < Duration::from_secs(2), "{took:?}");
     }
 }
