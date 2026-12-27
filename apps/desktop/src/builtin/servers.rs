@@ -445,6 +445,9 @@ impl Extension for Servers {
     }
 
     fn on_event(&mut self, event: &Event, _ctx: &mut Ctx) {
+        if event.session_changed() {
+            self.queried_saved.clear();
+        }
         match event {
             Event::GameServerList { request_id, result } if Some(*request_id) == self.internet_req => {
                 self.internet_loading = false;

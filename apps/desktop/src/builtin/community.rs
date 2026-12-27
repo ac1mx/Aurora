@@ -83,6 +83,11 @@ impl Extension for Community {
     }
 
     fn on_event(&mut self, event: &Event, _ctx: &mut Ctx) {
+        if event.session_changed() {
+            self.loaded.clear();
+            self.players_loaded = false;
+            self.group_ui.session_changed();
+        }
         match event {
             Event::GroupJoined(gid) => {
                 self.selected = Some(ChatTarget::Group(*gid));

@@ -39,7 +39,12 @@ impl Profile {
         ui.label(w::text_bold(title, 24.0, t.text));
         let b = match ctx.state.badges.get(&id).cloned() {
             None => return skeleton_rows(ui, t, 70.0),
-            Some(Err(e)) => return hidden(ui, t, &e, t!("These badges are hidden")),
+            Some(Err(e)) => {
+                if hidden(ui, t, &e, t!("These badges are hidden")) {
+                    ctx.send(Command::LoadBadges { steam_id: id });
+                }
+                return;
+            }
             Some(Ok(b)) => b,
         };
         ui.add_space(8.0);
@@ -98,7 +103,12 @@ impl Profile {
                 ui.label(w::text_bold(t!("Card collection"), 24.0, t.text));
                 return skeleton_rows(ui, t, 80.0);
             }
-            Some(Err(e)) => return hidden(ui, t, &e, t!("This card collection is hidden")),
+            Some(Err(e)) => {
+                if hidden(ui, t, &e, t!("This card collection is hidden")) {
+                    ctx.send(Command::LoadCardSet { steam_id: id, app_id: app, foil });
+                }
+                return;
+            }
             Some(Ok(s)) => s,
         };
         ui.horizontal(|ui| {
@@ -173,7 +183,12 @@ impl Profile {
         ui.label(w::text_bold(title, 24.0, t.text));
         let reviews = match ctx.state.reviews.get(&(id, page)).cloned() {
             None => return skeleton_rows(ui, t, 120.0),
-            Some(Err(e)) => return hidden(ui, t, &e, t!("These reviews are hidden")),
+            Some(Err(e)) => {
+                if hidden(ui, t, &e, t!("These reviews are hidden")) {
+                    ctx.send(Command::LoadReviews { steam_id: id, page });
+                }
+                return;
+            }
             Some(Ok(r)) => r,
         };
         ui.label(w::text(t!("{n} reviews", n = reviews.total), 13.5, t.text_dim));
@@ -212,7 +227,12 @@ impl Profile {
         let groups = match data {
             None => return skeleton_rows(ui, t, 64.0),
             Some(Err(e)) if common => { ui.label(w::text(t!("Could not load groups in common"), 14.0, t.text)); ui.label(w::text(&e, 12.5, t.text_dim)); return; }
-            Some(Err(e)) => return hidden(ui, t, &e, t!("These groups are hidden")),
+            Some(Err(e)) => {
+                if hidden(ui, t, &e, t!("These groups are hidden")) {
+                    ctx.send(Command::LoadGroups { steam_id: id });
+                }
+                return;
+            }
             Some(Ok(g)) => g,
         };
         ui.label(w::text(t!("{n} groups", n = groups.len()), 13.5, t.text_dim));
@@ -304,11 +324,17 @@ fn skeleton_rows(ui: &mut Ui, t: &Theme, height: f32) {
     }
 }
 
-/// Steam hides the list (private profile), or it couldn't load.
-fn hidden(ui: &mut Ui, t: &Theme, error: &str, title: &str) {
-    let body = if error == "private" { t!("Its owner has chosen to keep it private.").to_string() } else { error.to_string() };
+/// Steam hides the list (private profile), or it couldn't load: then with
+/// "Try again" (true when clicked).
+pub(super) fn hidden(ui: &mut Ui, t: &Theme, error: &str, title: &str) -> bool {
     ui.add_space(10.0);
-    w::empty(ui, t, icons::LOCK_SIMPLE, title, &body);
+    if error == "private" {
+        w::empty(ui, t, icons::LOCK_SIMPLE, title, t!("Its owner has chosen to keep it private."));
+        return false;
+    }
+    w::empty(ui, t, icons::WARNING, t!("This page didn't load"), &i18n::tr_dyn(error));
+    ui.add_space(12.0);
+    ui.vertical_centered(|ui| w::button(ui, t, Some(icons::REFRESH), t!("Try again"), w::Kind::Secondary, w::Size::Md).clicked()).inner
 }
 
 /// One trading card; missing ones dimmed, extra copies counted.

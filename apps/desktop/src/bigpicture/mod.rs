@@ -397,6 +397,11 @@ impl BigPicture {
     }
 
     pub fn on_event(&mut self, event: &client::Event, client: &client::Client, my_id: SteamId, actions: &mut Vec<Action>) {
+        if event.session_changed() {
+            self.asked.clear();
+            self.reviews_requested = None;
+            self.chat_for = None;
+        }
         self.profile.on_event(event, client, my_id, actions);
     }
 

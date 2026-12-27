@@ -617,6 +617,10 @@ impl SteamApp {
             }
             crate::offline_ui::on_event(self, &e, now);
             self.state.apply(&e);
+            if e.session_changed() {
+                self.friends_window.group_ui.session_changed();
+                self.overlay.group_ui.session_changed();
+            }
             match &e {
                 Event::LoggedIn { account, .. } => {
                     if !self.demo {
@@ -626,6 +630,10 @@ impl SteamApp {
                 }
                 Event::LoggedOut { reason } => {
                     self.anti_cheat_notices.clear();
+                    // The next account has other friends and histories.
+                    self.friends_window.chat = None;
+                    self.overlay.chat_with = None;
+                    self.cart_count = None;
                     if !self.bigpicture.system.is_steam_deck() {
                         self.bigpicture.leave(ctx);
                     }

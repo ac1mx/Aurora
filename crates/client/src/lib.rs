@@ -768,6 +768,8 @@ pub enum Event {
     DownloadFinished { app_id: AppId, result: Result<String, String> },
     WorkshopUnsubscribed { file_id: u64, result: Result<(), String> },
     WorkshopResults { request_id: u64, total: u64, items: Vec<model::WorkshopEntry> },
+    /// A [`Command::WorkshopQuery`] that got no answer.
+    WorkshopFailed { request_id: u64, error: String },
     WorkshopSubscribed { file_id: u64, result: Result<(), String> },
     /// A verification ended (its row leaves the Downloads page).
     VerifyFinished { app_id: AppId, result: Result<local::manage::VerifyReport, String> },
@@ -795,12 +797,34 @@ pub enum Event {
     Cart(Vec<model::CartLine>),
     /// A store action failed (cart, wishlist).
     StoreError(String),
+    /// [`Command::LoadWishlist`] or [`Command::LoadCart`] got no answer.
+    WishlistFailed(String),
+    CartFailed(String),
     /// A message the client doesn't handle yet; useful for extension authors.
     Unhandled { emsg: u32, name: String },
     LoggedOut { reason: String },
     Error(String),
     /// Answer to a [`Command::Hub`] request.
     Hub(hub::Response),
+}
+
+impl Event {
+    /// A session started or ended (`LoggedIn` is also sent after a
+    /// reconnect). [`state::State`] may have been emptied, so anything that
+    /// remembers what it already asked for has to ask again.
+    pub fn session_changed(&self) -> bool {
+        matches!(self, Event::LoggedIn { .. } | Event::LoggedOut { .. } | Event::LoginFailed(_))
+    }
+
+    /// The account now signed in, when this event may have changed it
+    /// (0 = signed out).
+    pub fn session_account(&self) -> Option<SteamId> {
+        match self {
+            Event::LoggedIn { steam_id, .. } => Some(*steam_id),
+            Event::LoggedOut { .. } | Event::LoginFailed(_) => Some(0),
+            _ => None,
+        }
+    }
 }
 
 /// How the client is connected to Steam right now.

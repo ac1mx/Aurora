@@ -69,6 +69,8 @@ enum GameSort {
 #[derive(Default)]
 pub struct Profile {
     flags: super::settings::SharedFlags,
+    /// The account drafts and requests below belong to (0 = signed out).
+    account: SteamId,
     /// `None` = your own profile.
     viewing: Option<SteamId>,
     /// A custom profile URL (steamcommunity.com/id/<name>) waiting for its
@@ -127,6 +129,7 @@ impl Extension for Profile {
             client::Event::Reviews { steam_id, page, .. } => { self.lists_requested.remove(&(*steam_id, Section::Reviews, *page)); }
             _ => {}
         }
+        self.session_event(event);
         self.edit_event(event, ctx);
         if let client::Event::AliasesCleared(result) = event {
             match result {
@@ -819,8 +822,11 @@ impl Profile {
                     return;
                 }
                 Some(Err(e)) => {
-                    let body = if e == "private" { t!("Its owner has chosen not to show their games.").to_string() } else { e };
-                    w::empty(ui, t, icons::LOCK_SIMPLE, t!("These games are hidden"), &body);
+                    if e == "private" {
+                        w::empty(ui, t, icons::LOCK_SIMPLE, t!("These games are hidden"), t!("Its owner has chosen not to show their games."));
+                    } else if pages::hidden(ui, t, &e, "") {
+                        ctx.send(Command::LoadPlayerGames { steam_id: id, language: i18n::language().steam_name().into() });
+                    }
                     return;
                 }
                 Some(Ok(g)) => g,

@@ -38,6 +38,13 @@ impl Extension for Support {
         self.requested = false;
     }
 
+    fn on_event(&mut self, event: &client::Event, _ctx: &mut Ctx) {
+        if event.session_changed() {
+            self.requested = false;
+            self.asked.clear();
+        }
+    }
+
     fn page(&mut self, _page: &str, ui: &mut Ui, ctx: &mut Ctx) {
         let t = ctx.theme.clone();
         if !self.requested && ctx.state.steam_id != 0 {
