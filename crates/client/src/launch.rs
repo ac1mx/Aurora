@@ -1075,9 +1075,52 @@ pub fn kill_tree(pid: u32) {
     }
     #[cfg(not(windows))]
     {
-        let _ = Command::new("kill").args(["-TERM", &format!("-{pid}")]).status();
-        let _ = Command::new("kill").args(["-TERM", &pid.to_string()]).status();
+        // Pid 1 is never a game, and to kill(2) 0 and -1 mean "a whole lot".
+        let Some(pid) = libc::pid_t::try_from(pid).ok().filter(|p| *p > 1) else { return };
+        // SAFETY: plain system calls without pointers; signal 0 only asks
+        // whether the group exists.
+        let (own_group, group_exists) = unsafe { (libc::getpgrp(), libc::kill(-pid, 0) == 0) };
+        for target in kill_targets(pid, group_exists && own_group != pid, std::process::id() as libc::pid_t, &parents()) {
+            unsafe { libc::kill(target, libc::SIGTERM) };
+        }
     }
+}
+
+/// What to hand to kill(2) to stop `pid` and what it started: its process
+/// group when it leads one (every game Aurora starts does), else the process
+/// and its descendants one by one, since its group is somebody else's.
+#[cfg(not(windows))]
+fn kill_targets(pid: libc::pid_t, leads_group: bool, me: libc::pid_t, parents: &[(libc::pid_t, libc::pid_t)]) -> Vec<libc::pid_t> {
+    if leads_group {
+        return vec![-pid];
+    }
+    let mut out = vec![pid];
+    let mut i = 0;
+    while let Some(&parent) = out.get(i) {
+        for &(child, _) in parents.iter().filter(|(c, p)| *p == parent && *c > 1) {
+            if !out.contains(&child) {
+                out.push(child);
+            }
+        }
+        i += 1;
+    }
+    out.retain(|p| *p != me);
+    out
+}
+
+/// Every process with its parent.
+#[cfg(not(windows))]
+fn parents() -> Vec<(libc::pid_t, libc::pid_t)> {
+    let Ok(dir) = std::fs::read_dir("/proc") else { return Vec::new() };
+    dir.flatten()
+        .filter_map(|e| {
+            let pid = e.file_name().to_str()?.parse().ok()?;
+            let stat = std::fs::read_to_string(e.path().join("stat")).ok()?;
+            // `pid (comm) state ppid …`, see `group_alive`.
+            let ppid = stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()?;
+            Some((pid, ppid))
+        })
+        .collect()
 }
 
 /// Close every process running from a game's folder (for games the
@@ -2930,7 +2973,7 @@ pub fn proton_builds() -> Vec<(String, String)> {
 }
 
 /// Linux: the Windows user folder in the Proton prefix of a game that runs
-/// with Proton (for Steam Cloud), once the prefix exists.
+/// with Proton (for Steam Cloud), whether or not the prefix exists yet.
 pub fn proton_user_dir(app: &OwnedApp, install_dir: &Path) -> Option<PathBuf> {
     #[cfg(not(windows))]
     {
@@ -4145,6 +4188,60 @@ mod tests {
         assert_eq!(rx.recv_timeout(Duration::from_secs(15)).unwrap(), 1);
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn stopping_a_game_signals_only_its_own_processes() {
+        // A game Aurora started: its group, whatever digit the id begins with.
+        assert_eq!(super::kill_targets(13361, true, 50, &[]), [-13361]);
+        // Found by its folder, in another program's group: it and what it
+        // started, but not its parent, its siblings or Aurora.
+        let procs = [(2, 1), (100, 2), (101, 100), (102, 101), (103, 2), (50, 101), (104, 50)];
+        assert_eq!(super::kill_targets(100, false, 50, &procs), [100, 101, 102, 104]);
+        assert!(super::kill_targets(13361, false, 50, &procs).iter().all(|p| *p > 1));
+    }
+
+    /// Sends real signals: run it alone in its own pid namespace,
+    /// `unshare --pid --fork --mount-proc <test binary> --ignored kill_tree_stops`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore]
+    fn kill_tree_stops_the_game_and_nothing_else() {
+        use std::os::unix::process::CommandExt;
+        if std::process::id() > 50 {
+            return; // not isolated
+        }
+        let alive = |pid: u32| std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z "));
+        let sleeper = || Command::new("sleep").arg("60").process_group(0).spawn().unwrap();
+        let shell = |group: bool| {
+            let mut c = Command::new("sh");
+            c.args(["-c", "sleep 60 & echo $!; wait"]).stdout(std::process::Stdio::piped());
+            if group {
+                c.process_group(0);
+            }
+            let mut c = c.spawn().unwrap();
+            let mut line = String::new();
+            std::io::BufRead::read_line(&mut std::io::BufReader::new(c.stdout.take().unwrap()), &mut line).unwrap();
+            (c, line.trim().parse::<u32>().unwrap())
+        };
+        let other = sleeper();
+        std::fs::write("/proc/sys/kernel/ns_last_pid", "13360").unwrap();
+        for group in [true, false] {
+            let (mut game, child) = shell(group);
+            if group {
+                assert_eq!(game.id(), 13361);
+            }
+            super::kill_tree(game.id());
+            game.wait().unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!alive(child), "what the game started survived");
+            assert!(alive(other.id()), "an unrelated program was stopped");
+        }
+        for pid in [0, 1, u32::MAX, u32::MAX - 1, 1 << 31] {
+            super::kill_tree(pid);
+        }
+        assert!(alive(other.id()));
+    }
+
     /// A launcher that starts the game in the background and exits.
     #[cfg(not(windows))]
     #[test]
@@ -4180,7 +4277,7 @@ mod tests {
         // Still "running" well after dowser exits: the launcher is up.
         assert!(rx.recv_timeout(Duration::from_secs(10)).is_err(), "treated the game as closed during the hand-off");
         assert!(super::group_alive(group));
-        let _ = Command::new("kill").args(["-KILL", &format!("-{group}")]).status();
+        unsafe { libc::kill(-(group as libc::pid_t), libc::SIGKILL) };
         assert!(rx.recv_timeout(Duration::from_secs(15)).is_ok(), "didn't notice the launcher closing");
     }
 

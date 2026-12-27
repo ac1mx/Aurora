@@ -3505,6 +3505,9 @@ impl Online {
         tracing::info!("{} starts as {mode:?}", app.name);
         sink(Event::LaunchMode { app_id, mode: mode.clone() });
         sink(Event::GameLaunching { app_id });
+        if mode.uses_aurora_sync() && let Some(target) = self.cloud_target_any(app_id, dir) {
+            crate::cloud::note_launch(&target);
+        }
         let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         match mode {
             crate::LaunchMode::OfficialSteam { .. } => {

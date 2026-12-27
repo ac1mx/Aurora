@@ -210,6 +210,16 @@ pub struct CloudReport {
     /// Every file in the cloud, for the file list in Properties.
     #[serde(default)]
     pub files: Vec<CloudFile>,
+    /// Save folders on this PC that couldn't be looked into (links, or no
+    /// access). Nothing in them was synced.
+    #[serde(default)]
+    pub blocked: Vec<String>,
+    /// Cloud files with no place on this PC (another system's folder).
+    #[serde(default)]
+    pub skipped: u32,
+    /// Only a check for showing: nothing was synced.
+    #[serde(default)]
+    pub look_only: bool,
 }
 
 /// One file in a game's Steam Cloud.

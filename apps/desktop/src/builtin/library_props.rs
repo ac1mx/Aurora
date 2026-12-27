@@ -337,6 +337,14 @@ impl Library {
                 ui.label(w::text(text, 12.5, if r.conflicts.is_empty() { t.text_faint } else { t.away }));
             }
         });
+        if let Some(r) = &report {
+            for path in &r.blocked {
+                ui.add(egui::Label::new(w::text(t!("Steam Cloud can't sync {path}: it's a link or can't be read. Saves in it stay on this PC only.", path = path), 12.5, t.away)).wrap());
+            }
+            if r.skipped > 0 && installed.is_some() {
+                ui.add(egui::Label::new(w::text(t!("{n} files in the cloud have no place on this PC (another system's saves) and were left alone", n = r.skipped), 12.5, t.text_faint)).wrap());
+            }
+        }
         if let (Some(r), Some(g)) = (&report, installed) {
             if !r.conflicts.is_empty() {
                 ui.horizontal(|ui| {

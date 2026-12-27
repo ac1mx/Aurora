@@ -321,7 +321,10 @@ impl Wizard {
         let x = area.left() + 16.0;
         let width = area.width() - 32.0;
         let uninstall = self.mode == Mode::Uninstall;
-        let (title, body) = match (self.page, uninstall) {
+        let mut kept: Vec<String> = self.progress.lock().map(|g| g.kept.iter().filter_map(|k| Some(k.parent()?.display().to_string())).collect()).unwrap_or_default();
+        kept.sort();
+        kept.dedup();
+        let (title, mut body) = match (self.page, uninstall) {
             (Page::Welcome, _) => (
                 t!("Welcome to {app} Setup", app = self.product()),
                 [
@@ -334,6 +337,10 @@ impl Wizard {
             (_, false) => (t!("Completing {app} Setup", app = self.product()), [t!("{app} has been installed on your computer.", app = self.product()), t!("Click Finish to close Setup.").to_string()].join("\n\n")),
             (_, true) => (t!("Completing {app} Uninstall", app = self.product()), [t!("{app} has been uninstalled from your computer.", app = self.product()), t!("Click Finish to close this wizard.").to_string()].join("\n\n")),
         };
+        for path in kept {
+            body.push_str("\n\n");
+            body.push_str(&t!("Your installed games and saves were kept in {path}", path = path));
+        }
         let tg = p.layout(title, bold(16.0), TEXT, width);
         let th = tg.size().y;
         p.galley(pos2(x, o.y + 16.0), tg, TEXT);
@@ -434,6 +441,7 @@ impl Wizard {
                 p.rect_stroke(field, CornerRadius::ZERO, Stroke::new(1.0, BTN_BORDER), StrokeKind::Inside);
                 p.text(field.left_center() + vec2(5.0, 0.0), Align2::LEFT_CENTER, &self.dir, font(12.5), TEXT);
                 checkbox(ui, pos2(x, y + 42.0), &t!("Also delete my settings, saved sign-ins and caches"), &mut self.remove_data);
+                p.text(pos2(x + 19.0, y + 62.0), Align2::LEFT_TOP, t!("Installed games and local saves are kept."), font(11.5), DISABLED);
             }
             Page::Working => {
                 let g = self.progress.lock().unwrap().clone();

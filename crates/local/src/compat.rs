@@ -189,10 +189,10 @@ pub fn prefix_dir(install_dir: &Path, app: AppId) -> Option<PathBuf> {
 }
 
 /// The Windows user folder inside a game's Proton prefix, where its saves
-/// go (`…/pfx/drive_c/users/steamuser`), if the prefix exists.
+/// go (`…/pfx/drive_c/users/steamuser`). It may not exist yet: like Steam,
+/// saves can be put there first, Proton fills in the rest around them.
 pub fn prefix_user_dir(install_dir: &Path, app: AppId) -> Option<PathBuf> {
-    let dir = compat_data(install_dir, app)?.join("pfx").join("drive_c").join("users").join("steamuser");
-    dir.is_dir().then_some(dir)
+    Some(compat_data(install_dir, app)?.join("pfx").join("drive_c").join("users").join("steamuser"))
 }
 
 #[cfg(test)]

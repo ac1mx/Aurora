@@ -15,7 +15,7 @@ use model::{AppId, CloudConfig, CloudConflict, CloudReport};
 use net::Connection;
 use proto::*;
 use sha1::{Digest, Sha1};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -43,7 +43,8 @@ pub struct Target {
     pub cell_id: u32,
     /// Linux, a game run with Proton: its Windows user folder inside the
     /// Proton prefix (`…/pfx/drive_c/users/steamuser`), where its Windows
-    /// save locations really are.
+    /// save locations really are. Set before the prefix exists, too: Proton
+    /// keeps what is already there when it creates the rest.
     pub prefix_user: Option<PathBuf>,
 }
 
@@ -220,12 +221,24 @@ impl Target {
         resolve_under_root(&base, &segs)
     }
 
+    /// Where a cloud file goes on this PC, or why it has no place here.
+    fn locate(&self, name: &str) -> Place {
+        let Some((base, segs)) = self.resolve_cloud_target(name) else { return Place::Elsewhere };
+        match resolve_under_root(&base, &segs) {
+            Some(p) => Place::File(p),
+            None => Place::Blocked(blocking_folder(&base, &segs)),
+        }
+    }
+
     /// Files on this PC that belong in the cloud: everything in the API
     /// folder plus files matching the Auto-Cloud rules. Cloud name -> path.
-    fn scan_local(&self) -> BTreeMap<String, PathBuf> {
+    /// Folders that can't be looked into, and links, which aren't followed,
+    /// are added to `blocked`: their files
+    /// are unknown, not gone.
+    fn scan_local(&self, blocked: &mut BTreeSet<PathBuf>) -> BTreeMap<String, PathBuf> {
         let mut out = BTreeMap::new();
         let remote = self.remote_dir();
-        for file in walk(&remote, true) {
+        for file in walk(&remote, true, "*", blocked) {
             if let Ok(rel) = file.strip_prefix(&remote) {
                 out.insert(slashes(rel), file);
             }
@@ -234,11 +247,7 @@ impl Target {
             let sub = self.expand(&rule_dir(&rule.path));
             let Some((base, disk_sub)) = self.effective_root_and_sub(&rule.root, &sub) else { continue };
             let dir = join(&base, &disk_sub);
-            for file in walk(&dir, rule.recursive) {
-                let Some(fname) = file.file_name().and_then(|n| n.to_str()) else { continue };
-                if !glob(&rule.pattern, fname) {
-                    continue;
-                }
+            for file in walk(&dir, rule.recursive, &rule.pattern, blocked) {
                 let Ok(rel) = file.strip_prefix(&dir) else { continue };
                 let mut name = format!("%{}%", canonical_root(&rule.root));
                 if !sub.is_empty() {
@@ -251,6 +260,14 @@ impl Target {
         }
         out
     }
+}
+
+enum Place {
+    File(PathBuf),
+    /// Behind this folder, which is a link or can't be read.
+    Blocked(PathBuf),
+    /// Another system's folder, or no longer covered by the game's rules.
+    Elsewhere,
 }
 
 fn override_matches_current_os(ro: &model::RootOverride) -> bool {
@@ -292,19 +309,12 @@ fn slashes(p: &Path) -> String {
     p.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/")
 }
 
-fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
-    }
-    false
+/// A symlink or junction, which saves are never synced through. On Windows
+/// the standard library says so for every reparse point that stands for
+/// another path (its tag's "name surrogate" bit), but not for the ones
+/// OneDrive puts on the folders it keeps: those are ordinary folders.
+fn is_link(meta: &std::fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
 }
 
 fn is_windows_reserved(seg: &str) -> bool {
@@ -385,7 +395,7 @@ fn resolve_under_root(base: &Path, segs: &[String]) -> Option<PathBuf> {
         return None;
     }
     match std::fs::symlink_metadata(base) {
-        Ok(m) if is_symlink_or_reparse(&m) || !m.is_dir() => return None,
+        Ok(m) if is_link(&m) || !m.is_dir() => return None,
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => return None,
@@ -396,7 +406,7 @@ fn resolve_under_root(base: &Path, segs: &[String]) -> Option<PathBuf> {
         let is_last = idx + 1 == segs.len();
         match std::fs::symlink_metadata(&cur) {
             Ok(m) => {
-                if is_symlink_or_reparse(&m) {
+                if is_link(&m) {
                     return None;
                 }
                 if !is_last && !m.is_dir() {
@@ -418,13 +428,25 @@ fn resolve_under_root(base: &Path, segs: &[String]) -> Option<PathBuf> {
     Some(cur)
 }
 
+/// The part of a path `resolve_under_root` refused.
+fn blocking_folder(base: &Path, segs: &[String]) -> PathBuf {
+    let mut cur = base.to_path_buf();
+    for seg in segs {
+        match std::fs::symlink_metadata(&cur) {
+            Ok(m) if !is_link(&m) && m.is_dir() => cur.push(seg),
+            _ => break,
+        }
+    }
+    cur
+}
+
 fn prepare_parent_under_root(base: &Path, segs: &[String]) -> Result<PathBuf, String> {
     if segs.is_empty() {
         return Err("empty cloud path".into());
     }
     std::fs::create_dir_all(base).map_err(|e| e.to_string())?;
     let base_meta = std::fs::symlink_metadata(base).map_err(|e| e.to_string())?;
-    if is_symlink_or_reparse(&base_meta) || !base_meta.is_dir() {
+    if is_link(&base_meta) || !base_meta.is_dir() {
         return Err("refusing symlink save root".into());
     }
     let mut cur = base.to_path_buf();
@@ -432,7 +454,7 @@ fn prepare_parent_under_root(base: &Path, segs: &[String]) -> Result<PathBuf, St
         cur.push(seg);
         match std::fs::symlink_metadata(&cur) {
             Ok(m) => {
-                if is_symlink_or_reparse(&m) || !m.is_dir() {
+                if is_link(&m) || !m.is_dir() {
                     return Err("refusing symlink or non-directory component in cloud path".into());
                 }
             }
@@ -444,7 +466,7 @@ fn prepare_parent_under_root(base: &Path, segs: &[String]) -> Result<PathBuf, St
     }
     cur.push(&segs[segs.len() - 1]);
     if let Ok(m) = std::fs::symlink_metadata(&cur)
-        && (is_symlink_or_reparse(&m) || m.is_dir())
+        && (is_link(&m) || m.is_dir())
     {
         return Err("refusing symlink or directory cloud target".into());
     }
@@ -481,24 +503,50 @@ fn canonical_root(root: &str) -> String {
     }
 }
 
-fn walk(dir: &Path, recursive: bool) -> Vec<PathBuf> {
+/// The files under `dir` whose name matches `pattern`.
+fn walk(dir: &Path, recursive: bool, pattern: &str, blocked: &mut BTreeSet<PathBuf>) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    let Ok(meta) = std::fs::symlink_metadata(dir) else { return out };
-    if is_symlink_or_reparse(&meta) || !meta.is_dir() {
-        return out;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else { return out };
+    let entries = match std::fs::symlink_metadata(dir) {
+        Ok(m) if is_link(&m) => {
+            blocked.insert(dir.to_path_buf());
+            return out;
+        }
+        Ok(m) if !m.is_dir() => return out,
+        Ok(_) => std::fs::read_dir(dir),
+        Err(e) => Err(e),
+    };
+    let entries = match entries {
+        Ok(entries) => entries,
+        Err(e) => {
+            if !matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) {
+                tracing::warn!("Steam Cloud can't read {}: {e}", dir.display());
+                blocked.insert(dir.to_path_buf());
+            }
+            return out;
+        }
+    };
     for e in entries.flatten() {
         let p = e.path();
         let Ok(em) = std::fs::symlink_metadata(&p) else { continue };
-        if is_symlink_or_reparse(&em) {
+        let matches = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| glob(pattern, n));
+        if is_link(&em) {
+            // Only what would have been synced; a target that is gone (a disk
+            // that isn't connected) can have been either.
+            let missed = match std::fs::metadata(&p) {
+                Ok(target) if target.is_dir() => recursive,
+                Ok(_) => matches,
+                Err(_) => recursive || matches,
+            };
+            if missed {
+                blocked.insert(p);
+            }
             continue;
         }
         if em.is_dir() {
             if recursive {
-                out.extend(walk(&p, true));
+                out.extend(walk(&p, true, pattern, blocked));
             }
-        } else if em.is_file() {
+        } else if em.is_file() && matches {
             out.push(p);
         }
     }
@@ -580,6 +628,55 @@ fn now() -> u64 {
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 struct Snapshot {
     files: BTreeMap<String, String>,
+    /// Files that weren't on this PC when the game was last started, although
+    /// they had been synced before (a new Proton prefix, a folder that can't
+    /// be read, a failed download). Whatever the game saved instead doesn't
+    /// build on the cloud's copy, so it must not replace it unasked.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    unseen: BTreeSet<String>,
+}
+
+impl Snapshot {
+    /// The file at the last sync, as far as this PC's copy comes from it.
+    fn last(&self, name: &str, in_cloud: bool) -> Option<&str> {
+        if in_cloud && self.unseen.contains(name) {
+            return None;
+        }
+        self.files.get(name).map(String::as_str)
+    }
+
+    fn synced(&mut self, name: &str, sha: String) {
+        self.unseen.remove(name);
+        self.files.insert(name.to_string(), sha);
+    }
+
+    /// Note which synced files the game is about to start without.
+    fn note_missing(&mut self, t: &Target) -> bool {
+        let mut missing: Vec<&String> = self
+            .files
+            .keys()
+            .filter(|n| !self.unseen.contains(*n) && !t.local_path(n).is_some_and(|p| p.is_file()))
+            .collect();
+        if !missing.is_empty() {
+            let here = t.scan_local(&mut BTreeSet::new());
+            missing.retain(|n| !here.contains_key(*n));
+        }
+        let missing: Vec<String> = missing.into_iter().cloned().collect();
+        let any = !missing.is_empty();
+        self.unseen.extend(missing);
+        any
+    }
+}
+
+/// Called right before a game starts, synced or not (offline, cloud turned
+/// off, "Play without syncing"): remember the saves it won't see, so an
+/// upload after it closes asks instead of replacing them.
+pub fn note_launch(t: &Target) {
+    let mut snap = load_snapshot(t);
+    if snap.note_missing(t) {
+        tracing::info!("game {} starts without {} saves that Steam Cloud has", t.app_id, snap.unseen.len());
+        save_snapshot(t, &snap);
+    }
 }
 
 fn snapshot_path(t: &Target) -> PathBuf {
@@ -597,7 +694,7 @@ fn load_snapshot(t: &Target) -> Snapshot {
     for (k, v) in snap.files.into_iter().filter(|(k, _)| clean_name(k) == *k) {
         files.insert(k, v);
     }
-    Snapshot { files }
+    Snapshot { files, unseen: snap.unseen }
 }
 
 /// A cloud file name with doubled slashes collapsed (`dir//file` -> `dir/file`),
@@ -623,7 +720,7 @@ fn save_snapshot(t: &Target, s: &Snapshot) {
 /// Copy a local file aside before it's replaced. Kept per app and time.
 fn backup(t: &Target, name: &str, path: &Path, stamp: u64) -> Result<(), String> {
     match std::fs::symlink_metadata(path) {
-        Ok(m) if is_symlink_or_reparse(&m) || !m.is_file() => {
+        Ok(m) if is_link(&m) || !m.is_file() => {
             return Err("refusing to back up symlink or non-regular file".into());
         }
         Ok(_) => {}
@@ -699,7 +796,7 @@ fn read_for_upload(path: &Path, expected: &str) -> Result<(Vec<u8>, Vec<u8>), St
 
 /// Run a sync. `keep_local` / `keep_cloud` resolve earlier conflicts.
 pub async fn sync(conn: &Connection, t: &Target, mode: Mode, keep_local: &[String], keep_cloud: &[String]) -> CloudReport {
-    let mut report = CloudReport { app_id: t.app_id, finished: now(), quota_bytes: t.config.as_ref().map(|c| c.quota).unwrap_or(0), ..Default::default() };
+    let mut report = CloudReport { app_id: t.app_id, look_only: mode == Mode::Check, finished: now(), quota_bytes: t.config.as_ref().map(|c| c.quota).unwrap_or(0), ..Default::default() };
     // What's in the cloud.
     let list: CCloudGetAppFileChangelistResponse = match conn
         .call("Cloud.GetAppFileChangelist#1", &CCloudGetAppFileChangelistRequest { appid: Some(t.app_id), synced_change_number: Some(0) })
@@ -737,14 +834,22 @@ pub async fn sync(conn: &Connection, t: &Target, mode: Mode, keep_local: &[Strin
     }
 
     // What's on this PC.
-    let mut local: BTreeMap<String, PathBuf> = t.scan_local();
+    let mut blocked = BTreeSet::new();
+    let mut local: BTreeMap<String, PathBuf> = t.scan_local(&mut blocked);
     for name in remote.keys() {
         if !local.contains_key(name) {
-            if let Some(p) = t.local_path(name) {
-                local.insert(name.clone(), p);
+            match t.locate(name) {
+                Place::File(p) => {
+                    local.insert(name.clone(), p);
+                }
+                Place::Blocked(folder) => {
+                    blocked.insert(folder);
+                }
+                Place::Elsewhere => report.skipped += 1,
             }
         }
     }
+    report.blocked = blocked.iter().map(|p| p.display().to_string()).collect();
     let mut snap = load_snapshot(t);
     let stamp = now();
     let mut uploads: Vec<(String, PathBuf, String)> = Vec::new();
@@ -761,7 +866,7 @@ pub async fn sync(conn: &Connection, t: &Target, mode: Mode, keep_local: &[Strin
             }
         };
         let r = remote.get(name);
-        let mut plan = decide(local_sha.as_deref(), r.map(|r| r.sha.as_str()), snap.files.get(name).map(|s| s.as_str()));
+        let mut plan = decide(local_sha.as_deref(), r.map(|r| r.sha.as_str()), snap.last(name, r.is_some()));
         if plan == Plan::Conflict {
             if keep_local.contains(name) {
                 plan = Plan::Upload;
@@ -773,7 +878,7 @@ pub async fn sync(conn: &Connection, t: &Target, mode: Mode, keep_local: &[Strin
             Plan::Same => {
                 report.up_to_date += 1;
                 if let Some(sha) = local_sha {
-                    snap.files.insert(name.clone(), sha);
+                    snap.synced(name, sha);
                 }
             }
             Plan::Skip => {}
@@ -784,7 +889,7 @@ pub async fn sync(conn: &Connection, t: &Target, mode: Mode, keep_local: &[Strin
             Plan::Download if matches!(mode, Mode::Download | Mode::Sync) => match download(conn, t, r.map(|r| r.raw.as_str()).unwrap_or(name), path, stamp).await {
                 Ok(sha) => {
                     report.downloaded += 1;
-                    snap.files.insert(name.clone(), sha);
+                    snap.synced(name, sha);
                 }
                 Err(e) => report.errors.push((name.clone(), e)),
             },
@@ -802,7 +907,7 @@ pub async fn sync(conn: &Connection, t: &Target, mode: Mode, keep_local: &[Strin
             Ok(done) => {
                 for (name, sha) in done {
                     report.uploaded += 1;
-                    snap.files.insert(name, sha);
+                    snap.synced(&name, sha);
                 }
             }
             Err(e) => report.errors.push((String::new(), e)),
@@ -866,7 +971,7 @@ async fn download(conn: &Connection, t: &Target, name: &str, path: &Path, stamp:
     let mut tmp = cloud_temp(verified.parent().ok_or("missing cloud target parent")?).map_err(|e| e.to_string())?;
     std::io::Write::write_all(&mut tmp, &data).map_err(|e| e.to_string())?;
     if let Ok(m) = std::fs::symlink_metadata(&verified)
-        && (is_symlink_or_reparse(&m) || m.is_dir())
+        && (is_link(&m) || m.is_dir())
     {
         return Err("refusing symlink cloud target".into());
     }
@@ -1513,5 +1618,118 @@ mod tests {
         std::os::unix::fs::symlink(&sym_file, t.install_dir.join("link.sav")).unwrap();
         assert!(backup(&t, "link.sav", &t.install_dir.join("link.sav"), 1).is_err());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    fn docs_game(root: &Path) -> Target {
+        Target {
+            app_id: 10,
+            steam_id: 76561197960265729,
+            install_dir: root.join("lib/steamapps/common/Game"),
+            steam_root: Some(root.join("steam")),
+            config: Some(CloudConfig {
+                quota: 1000,
+                max_files: 10,
+                save_files: vec![model::SaveRule { root: "WinMyDocuments".into(), path: "Game".into(), pattern: "*.sav".into(), recursive: false }],
+                ..Default::default()
+            }),
+            cell_id: 0,
+            prefix_user: local::compat::prefix_user_dir(&root.join("lib/steamapps/common/Game"), 10),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saves_missing_before_play_are_never_uploaded_over() {
+        const NAME: &str = "%WinMyDocuments%Game/a.sav";
+        let root = tempfile::tempdir().unwrap();
+        // The prefix was deleted, but the file still has a place in it, so it
+        // is downloaded before the game starts.
+        let t = docs_game(root.path());
+        let path = t.local_path(NAME).expect("a place inside the prefix Proton will create");
+        assert_eq!(path, root.path().join("lib/steamapps/compatdata/10/pfx/drive_c/users/steamuser/Documents/Game/a.sav"));
+        let mut snap = Snapshot::default();
+        snap.synced(NAME, "cloud".into());
+        assert_eq!(decide(None, Some("cloud"), snap.last(NAME, true)), Plan::Download);
+
+        // Couldn't be downloaded, and the game made its own.
+        assert!(snap.note_missing(&t));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"new game").unwrap();
+        assert_eq!(decide(Some("new"), Some("cloud"), snap.last(NAME, true)), Plan::Conflict);
+        // It survives a restart of Aurora, and records without it still load.
+        let mut snap: Snapshot = serde_json::from_str(&serde_json::to_string(&snap).unwrap()).unwrap();
+        assert_eq!(snap.last(NAME, true), None);
+        assert!(serde_json::from_str::<Snapshot>(r#"{"files":{"a":"b"}}"#).unwrap().unseen.is_empty());
+        // Deleted from the cloud on purpose stays deleted.
+        assert_eq!(decide(Some("new"), None, snap.last(NAME, false)), Plan::Skip);
+        // Playing again doesn't clear it; settling the conflict does.
+        assert!(!snap.note_missing(&t));
+        assert_eq!(snap.last(NAME, true), None);
+        snap.synced(NAME, "new".into());
+        assert!(!snap.note_missing(&t));
+        assert_eq!(decide(Some("newer"), Some("new"), snap.last(NAME, true)), Plan::Upload);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_or_unreadable_save_folder_is_reported() {
+        const NAME: &str = "%WinMyDocuments%Game/a.sav";
+        let root = tempfile::tempdir().unwrap();
+        let t = docs_game(root.path());
+        let documents = t.prefix_user.clone().unwrap().join("Documents");
+        let elsewhere = root.path().join("disk2");
+        std::fs::create_dir_all(&documents).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("a.sav"), b"save").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, documents.join("Game")).unwrap();
+
+        let mut blocked = BTreeSet::new();
+        assert!(t.scan_local(&mut blocked).is_empty());
+        assert_eq!(blocked.into_iter().collect::<Vec<_>>(), [documents.join("Game")]);
+        assert!(matches!(t.locate(NAME), Place::Blocked(p) if p == documents.join("Game")));
+        assert!(matches!(t.locate("%MacAppSupport%x"), Place::Elsewhere));
+
+        // Links inside the folder: only those that hide something the rule covers.
+        std::fs::remove_file(documents.join("Game")).unwrap();
+        std::fs::create_dir(documents.join("Game")).unwrap();
+        std::fs::write(documents.join("Game/b.sav"), b"save").unwrap();
+        for (target, link) in [(elsewhere.clone(), "profile1"), (elsewhere.join("a.sav"), "a.sav"), (elsewhere.join("a.sav"), "a.log")] {
+            std::os::unix::fs::symlink(target, documents.join("Game").join(link)).unwrap();
+        }
+        for recursive in [false, true] {
+            let mut t = docs_game(root.path());
+            t.config.as_mut().unwrap().save_files[0].recursive = recursive;
+            let mut blocked = BTreeSet::new();
+            assert_eq!(t.scan_local(&mut blocked).into_keys().collect::<Vec<_>>(), ["%WinMyDocuments%Game/b.sav"]);
+            let mut expected = vec![documents.join("Game/a.sav")];
+            if recursive {
+                expected.push(documents.join("Game/profile1"));
+            }
+            assert_eq!(blocked.into_iter().collect::<Vec<_>>(), expected);
+        }
+        std::fs::remove_dir_all(documents.join("Game")).unwrap();
+
+        // A folder that isn't there yet is fine, and not reported.
+        let mut blocked = BTreeSet::new();
+        assert!(t.scan_local(&mut blocked).is_empty());
+        assert!(blocked.is_empty());
+        assert!(matches!(t.locate(NAME), Place::File(_)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_found_through_a_linked_parent_count_as_present() {
+        let root = tempfile::tempdir().unwrap();
+        let t = docs_game(root.path());
+        let user = t.prefix_user.clone().unwrap();
+        let disk2 = root.path().join("disk2");
+        std::fs::create_dir_all(disk2.join("Game")).unwrap();
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::write(disk2.join("Game/a.sav"), b"save").unwrap();
+        std::os::unix::fs::symlink(&disk2, user.join("Documents")).unwrap();
+        let mut snap = Snapshot::default();
+        snap.synced("%WinMyDocuments%Game/a.sav", "x".into());
+        assert!(!snap.note_missing(&t), "the scan finds it, so uploads keep working");
     }
 }

@@ -58,6 +58,15 @@ pub struct Progress {
     /// Things worth telling the user that don't stop the download,
     /// e.g. a part of the game this account doesn't include.
     pub notes: std::sync::Mutex<Vec<String>>,
+    /// Bytes fetched since the current speed limit was set.
+    rate: Mutex<Option<Rate>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Rate {
+    limit: u64,
+    /// Everything counted so far is within the limit at this moment.
+    clear_at: Instant,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -102,17 +111,32 @@ struct Work {
     reuse_from: Option<(PathBuf, u64)>,
 }
 
-fn sha1_file_with_buf(path: &Path, buf: &mut [u8]) -> Option<Vec<u8>> {
-    let mut f = fs::File::open(path).ok()?;
+/// Between steps of blocking work: hold it while paused, end it on cancel.
+fn checkpoint(progress: &Progress) -> Result<()> {
+    loop {
+        if progress.cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        if !progress.paused.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// `None` when the file can't be read.
+fn sha1_file_with_buf(path: &Path, buf: &mut [u8], progress: &Progress) -> Result<Option<Vec<u8>>> {
+    let Ok(mut f) = fs::File::open(path) else { return Ok(None) };
     let mut h = Sha1::new();
     loop {
-        let n = f.read(buf).ok()?;
+        checkpoint(progress)?;
+        let Ok(n) = f.read(buf) else { return Ok(None) };
         if n == 0 {
             break;
         }
         h.update(&buf[..n]);
     }
-    Some(h.finalize().to_vec())
+    Ok(Some(h.finalize().to_vec()))
 }
 
 fn part_path(p: &Path) -> PathBuf {
@@ -336,6 +360,7 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
                 }
             }
             for f in &job.manifest.files {
+                checkpoint(&progress_plan)?;
                 let path = resolve_inside(dir, &f.name)?;
                 if f.directory {
                     fs::create_dir_all(&path)?;
@@ -355,7 +380,9 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
                 // launcher replaced it (NetEase swaps in its PGO executable).
                 let untouched = !job.repair && same_as_old && meta.is_some();
                 let size_ok = meta.as_ref().is_some_and(|m| m.len() == f.size);
-                if untouched || (size_ok && (same_as_old || sha1_file_with_buf(&path, &mut hash_buf).is_some_and(|h| f.sha.len() == 20 && h == f.sha))) {
+                // Anything else is judged by what is on disk. That `old` and the
+                // new version agree says nothing about a damaged file.
+                if untouched || (size_ok && f.sha.len() == 20 && sha1_file_with_buf(&path, &mut hash_buf, &progress_plan)?.is_some_and(|h| h == f.sha)) {
                     report.skipped += 1;
                     progress_plan.disk_done.fetch_add(f.size, Ordering::Relaxed);
                     continue;
@@ -414,7 +441,6 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
     // files use positional writes (`pwrite`/`seek_write`) instead of open+close per chunk.
     let open_handles: Arc<Mutex<HashMap<usize, Arc<File>>>> = Arc::new(Mutex::new(HashMap::new()));
     let reused = Arc::new(AtomicU64::new(0));
-    let started = Instant::now();
     let dir_buf = dir.to_path_buf();
     let concurrency = progress.concurrency.load(Ordering::Relaxed).clamp(1, 64) as usize;
     let writes = Arc::new(Semaphore::new(concurrency));
@@ -458,11 +484,11 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
                         }
                         None => {
                             progress.download_total.fetch_add(w.chunk.compressed as u64, Ordering::Relaxed);
-                            download(&cdn, &w, &progress, started).await?
+                            download(&cdn, &w, &progress).await?
                         }
                     }
                 }
-                None => download(&cdn, &w, &progress, started).await?,
+                None => download(&cdn, &w, &progress).await?,
             };
             let data_len = data.len() as u64;
             let file_idx = w.file;
@@ -571,7 +597,7 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
     Ok(report)
 }
 
-async fn download(cdn: &Cdn, w: &Work, progress: &Progress, started: Instant) -> Result<Vec<u8>> {
+async fn download(cdn: &Cdn, w: &Work, progress: &Progress) -> Result<Vec<u8>> {
     let mut last = None;
     for _ in 0..3 {
         let raw = cdn.chunk(w.depot, &w.chunk.sha).await?;
@@ -591,8 +617,8 @@ async fn download(cdn: &Cdn, w: &Work, progress: &Progress, started: Instant) ->
         .map_err(|e| Error::Format(format!("chunk decode task failed: {e}")))?;
         match decoded {
             Ok(Some(data)) => {
-                let total = progress.downloaded.fetch_add(len, Ordering::Relaxed) + len;
-                throttle(progress, total, started).await;
+                progress.downloaded.fetch_add(len, Ordering::Relaxed);
+                throttle(progress, len).await;
                 return Ok(data);
             }
             Ok(None) => last = Some(Error::Format(format!("chunk {} failed verification", chunk::hex(&w.chunk.sha)))),
@@ -602,16 +628,35 @@ async fn download(cdn: &Cdn, w: &Work, progress: &Progress, started: Instant) ->
     Err(last.unwrap_or(Error::NoServers))
 }
 
-/// Keep the average rate under the user's limit.
-async fn throttle(progress: &Progress, total: u64, started: Instant) {
+/// Keep the rate under the user's limit, counted from when that limit was
+/// set. Returns early when the download is cancelled or paused or the limit
+/// changes, so none of those waits for a sleep planned earlier.
+async fn throttle(progress: &Progress, len: u64) {
     let limit = progress.limit_kbps.load(Ordering::Relaxed);
     if limit == 0 {
+        // Turning the same limit on again starts a new count.
+        *progress.rate.lock().unwrap() = None;
         return;
     }
-    let should_take = Duration::from_secs_f64(total as f64 / (limit as f64 * 1024.0));
-    let took = started.elapsed();
-    if should_take > took {
-        tokio::time::sleep(should_take - took).await;
+    let clear_at = {
+        let now = Instant::now();
+        let mut rate = progress.rate.lock().unwrap();
+        // Time spent idle isn't saved up for a burst later.
+        let from = rate.filter(|r| r.limit == limit).map_or(now, |r| r.clear_at.max(now));
+        let clear_at = from + Duration::from_secs_f64(len as f64 / (limit as f64 * 1024.0));
+        *rate = Some(Rate { limit, clear_at });
+        clear_at
+    };
+    loop {
+        let left = clear_at.saturating_duration_since(Instant::now());
+        if left.is_zero()
+            || progress.cancel.load(Ordering::Relaxed)
+            || progress.paused.load(Ordering::Relaxed)
+            || progress.limit_kbps.load(Ordering::Relaxed) != limit
+        {
+            return;
+        }
+        tokio::time::sleep(left.min(Duration::from_millis(200))).await;
     }
 }
 
@@ -961,5 +1006,135 @@ mod security_tests {
         let res = install(Arc::new(Cdn::new(vec![])), &dir, vec![job], Arc::new(Progress::default())).await;
         assert!(res.is_err(), "empty SHA must not skip verification");
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod repair_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn repair_replaces_a_damaged_file_that_kept_its_size() {
+        let root = std::env::temp_dir().join(format!("depot-repair-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("game");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.bin"), b"BAD!").unwrap();
+        fs::write(dir.join("copy.bin"), b"good").unwrap();
+        let entry = |name: &str| FileEntry {
+            name: name.into(),
+            size: 4,
+            sha: Sha1::digest(b"good").to_vec(),
+            chunks: vec![Chunk { sha: Sha1::digest(b"good").to_vec(), offset: 0, size: 4, compressed: 4 }],
+            directory: false,
+            executable: false,
+            link: None,
+        };
+        // Verify leaves the same manifest as both the old and the new one.
+        let manifest = |files: &[&str]| Manifest { depot: 1, gid: 1, files: files.iter().map(|n| entry(n)).collect(), ..Default::default() };
+        let job = |files: &[&str]| DepotJob { depot: 1, manifest: manifest(files), key: vec![0; 32], old: Some(manifest(files)), repair: true };
+        let cdn = Arc::new(Cdn::new(vec![]));
+
+        // The same chunk sits undamaged in another file: copied from there.
+        let report = install(cdn.clone(), &dir, vec![job(&["copy.bin", "a.bin"])], Arc::new(Progress::default())).await.unwrap();
+        assert_eq!(fs::read(dir.join("a.bin")).unwrap(), b"good");
+        assert_eq!((report.skipped, report.reused_bytes), (1, 4));
+
+        // Only the damaged file has it: the bad chunk is not copied back but
+        // asked for from the network (which this test doesn't have).
+        fs::write(dir.join("a.bin"), b"BAD!").unwrap();
+        let progress = Arc::new(Progress::default());
+        assert!(install(cdn, &dir, vec![job(&["a.bin"])], progress.clone()).await.is_err());
+        assert_eq!(progress.download_total.load(Ordering::Relaxed), 4);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn cancel_and_pause_work_while_files_are_checked() {
+        let root = std::env::temp_dir().join(format!("depot-check-stop-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.bin"), b"good").unwrap();
+        let sha = Sha1::digest(b"good").to_vec();
+        let manifest = || Manifest {
+            depot: 1,
+            gid: 1,
+            files: vec![FileEntry {
+                name: "a.bin".into(),
+                size: 4,
+                sha: sha.clone(),
+                chunks: vec![Chunk { sha: sha.clone(), offset: 0, size: 4, compressed: 4 }],
+                directory: false,
+                executable: false,
+                link: None,
+            }],
+            ..Default::default()
+        };
+        let job = || DepotJob { depot: 1, manifest: manifest(), key: vec![0; 32], old: Some(manifest()), repair: true };
+        let cdn = Arc::new(Cdn::new(vec![]));
+
+        // Nothing needs repair, so only the check itself can notice these.
+        let cancelled = Arc::new(Progress::default());
+        cancelled.cancel.store(true, Ordering::Relaxed);
+        assert!(matches!(install(cdn.clone(), &root, vec![job()], cancelled.clone()).await, Err(Error::Cancelled)));
+        // Inside a big file too, not only between files.
+        assert!(matches!(sha1_file_with_buf(&root.join("a.bin"), &mut [0; 2], &cancelled), Err(Error::Cancelled)));
+
+        let progress = Arc::new(Progress::default());
+        progress.paused.store(true, Ordering::Relaxed);
+        let (p, dir, jobs) = (progress.clone(), root.clone(), vec![job()]);
+        let running = tokio::spawn(async move { install(cdn, &dir, jobs, p).await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!running.is_finished());
+        assert_eq!(progress.disk_done.load(Ordering::Relaxed), 0);
+        progress.paused.store(false, Ordering::Relaxed);
+        let report = tokio::time::timeout(Duration::from_secs(5), running).await.expect("resumes").unwrap().unwrap();
+        assert_eq!(report.skipped, 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod throttle_tests {
+    use super::*;
+
+    /// How long `throttle` takes when `change` happens after 100 ms.
+    async fn stops_after(progress: Arc<Progress>, len: u64, change: impl FnOnce(&Progress)) -> Duration {
+        let start = Instant::now();
+        let p = progress.clone();
+        let wait = tokio::spawn(async move { throttle(&p, len).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!wait.is_finished(), "the limit has to hold the task back first");
+        change(&progress);
+        tokio::time::timeout(Duration::from_secs(2), wait).await.expect("still asleep").unwrap();
+        start.elapsed()
+    }
+
+    fn limited(kbps: u64) -> Arc<Progress> {
+        let p = Progress::default();
+        p.limit_kbps.store(kbps, Ordering::Relaxed);
+        Arc::new(p)
+    }
+
+    #[tokio::test]
+    async fn cancel_pause_and_limit_changes_wake_the_wait() {
+        const HUGE: u64 = 10 << 30;
+        assert!(stops_after(limited(100), HUGE, |p| p.cancel.store(true, Ordering::Relaxed)).await < Duration::from_secs(1));
+        assert!(stops_after(limited(100), HUGE, |p| p.paused.store(true, Ordering::Relaxed)).await < Duration::from_secs(1));
+        assert!(stops_after(limited(100), HUGE, |p| p.limit_kbps.store(0, Ordering::Relaxed)).await < Duration::from_secs(1));
+        assert!(stops_after(limited(100), HUGE, |p| p.limit_kbps.store(50, Ordering::Relaxed)).await < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn a_new_limit_ignores_what_was_fetched_before_it() {
+        let p = limited(0);
+        p.downloaded.store(20 << 30, Ordering::Relaxed);
+        throttle(&p, 1 << 20).await;
+        p.limit_kbps.store(1024, Ordering::Relaxed);
+        let start = Instant::now();
+        // 3 x 100 KiB at 1 MiB/s, from several tasks at once.
+        futures_util::future::join_all((0..3).map(|_| throttle(&p, 100 << 10))).await;
+        let took = start.elapsed();
+        assert!(took >= Duration::from_millis(280) && took < Duration::from_secs(2), "{took:?}");
     }
 }
