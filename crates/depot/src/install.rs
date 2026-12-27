@@ -111,17 +111,32 @@ struct Work {
     reuse_from: Option<(PathBuf, u64)>,
 }
 
-fn sha1_file_with_buf(path: &Path, buf: &mut [u8]) -> Option<Vec<u8>> {
-    let mut f = fs::File::open(path).ok()?;
+/// Between steps of blocking work: hold it while paused, end it on cancel.
+fn checkpoint(progress: &Progress) -> Result<()> {
+    loop {
+        if progress.cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        if !progress.paused.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// `None` when the file can't be read.
+fn sha1_file_with_buf(path: &Path, buf: &mut [u8], progress: &Progress) -> Result<Option<Vec<u8>>> {
+    let Ok(mut f) = fs::File::open(path) else { return Ok(None) };
     let mut h = Sha1::new();
     loop {
-        let n = f.read(buf).ok()?;
+        checkpoint(progress)?;
+        let Ok(n) = f.read(buf) else { return Ok(None) };
         if n == 0 {
             break;
         }
         h.update(&buf[..n]);
     }
-    Some(h.finalize().to_vec())
+    Ok(Some(h.finalize().to_vec()))
 }
 
 fn part_path(p: &Path) -> PathBuf {
@@ -345,6 +360,7 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
                 }
             }
             for f in &job.manifest.files {
+                checkpoint(&progress_plan)?;
                 let path = resolve_inside(dir, &f.name)?;
                 if f.directory {
                     fs::create_dir_all(&path)?;
@@ -366,7 +382,7 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
                 let size_ok = meta.as_ref().is_some_and(|m| m.len() == f.size);
                 // Anything else is judged by what is on disk. That `old` and the
                 // new version agree says nothing about a damaged file.
-                if untouched || (size_ok && f.sha.len() == 20 && sha1_file_with_buf(&path, &mut hash_buf).is_some_and(|h| h == f.sha)) {
+                if untouched || (size_ok && f.sha.len() == 20 && sha1_file_with_buf(&path, &mut hash_buf, &progress_plan)?.is_some_and(|h| h == f.sha)) {
                     report.skipped += 1;
                     progress_plan.disk_done.fetch_add(f.size, Ordering::Relaxed);
                     continue;
@@ -1030,6 +1046,50 @@ mod repair_tests {
         let progress = Arc::new(Progress::default());
         assert!(install(cdn, &dir, vec![job(&["a.bin"])], progress.clone()).await.is_err());
         assert_eq!(progress.download_total.load(Ordering::Relaxed), 4);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn cancel_and_pause_work_while_files_are_checked() {
+        let root = std::env::temp_dir().join(format!("depot-check-stop-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.bin"), b"good").unwrap();
+        let sha = Sha1::digest(b"good").to_vec();
+        let manifest = || Manifest {
+            depot: 1,
+            gid: 1,
+            files: vec![FileEntry {
+                name: "a.bin".into(),
+                size: 4,
+                sha: sha.clone(),
+                chunks: vec![Chunk { sha: sha.clone(), offset: 0, size: 4, compressed: 4 }],
+                directory: false,
+                executable: false,
+                link: None,
+            }],
+            ..Default::default()
+        };
+        let job = || DepotJob { depot: 1, manifest: manifest(), key: vec![0; 32], old: Some(manifest()), repair: true };
+        let cdn = Arc::new(Cdn::new(vec![]));
+
+        // Nothing needs repair, so only the check itself can notice these.
+        let cancelled = Arc::new(Progress::default());
+        cancelled.cancel.store(true, Ordering::Relaxed);
+        assert!(matches!(install(cdn.clone(), &root, vec![job()], cancelled.clone()).await, Err(Error::Cancelled)));
+        // Inside a big file too, not only between files.
+        assert!(matches!(sha1_file_with_buf(&root.join("a.bin"), &mut [0; 2], &cancelled), Err(Error::Cancelled)));
+
+        let progress = Arc::new(Progress::default());
+        progress.paused.store(true, Ordering::Relaxed);
+        let (p, dir, jobs) = (progress.clone(), root.clone(), vec![job()]);
+        let running = tokio::spawn(async move { install(cdn, &dir, jobs, p).await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!running.is_finished());
+        assert_eq!(progress.disk_done.load(Ordering::Relaxed), 0);
+        progress.paused.store(false, Ordering::Relaxed);
+        let report = tokio::time::timeout(Duration::from_secs(5), running).await.expect("resumes").unwrap().unwrap();
+        assert_eq!(report.skipped, 1);
         let _ = fs::remove_dir_all(&root);
     }
 }
