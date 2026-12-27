@@ -4128,13 +4128,16 @@ impl Library {
         for id in done {
             let Some(job) = self.uninstalling.remove(&id) else { continue };
             let name = job.name;
-            match job.result.lock().unwrap().take() {
+            let result = job.result.lock().unwrap().take();
+            // A game shortcut targets the App ID across all libraries.
+            let still_installed = has_game_manifest(&ctx.local.libraries, id);
+            let shortcut_removed = matches!(result, Some(Ok(_))) && !still_installed && crate::links::remove_desktop_shortcuts(id) > 0;
+            match result {
                 Some(Ok(Some(other))) => ctx.toast(t!("{name} was removed. Its folder stays because {other} uses it too", name = name, other = other)),
                 Some(Ok(None)) => {
-                    // A game shortcut targets the App ID across all libraries.
-                    if has_game_manifest(&ctx.local.libraries, id) {
+                    if still_installed {
                         ctx.toast(t!("Removed {name} from {path}", name = name, path = job.install_dir.display()));
-                    } else if crate::links::remove_desktop_shortcuts(id) > 0 {
+                    } else if shortcut_removed {
                         ctx.toast(t!("{name} was uninstalled and its desktop shortcut removed", name = name));
                     } else {
                         ctx.toast(t!("{name} was uninstalled", name = name));
