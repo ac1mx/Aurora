@@ -365,7 +365,8 @@ Place an optional `theme.rhai` next to `theme.toml` to paint custom ambient grad
 
 `theme.rhai` runs in a strictly sandboxed Rhai engine with no filesystem, network, process, or `eval` access (`print`/`debug` are no-ops):
 
-- **50,000** operations per hook call
+- **50,000** operations and **25 ms** per hook call. Hooks run for every frame, so stay well below. A hook that takes longer is stopped and draws nothing in that frame; after 5 such frames within a minute the script is disabled until the theme is reloaded.
+- `sleep` is not available, and `replace` refuses to build a string over the size limit.
 - **16** call stack levels
 - **8,192** byte max string size, **512** max array elements, **256** max map entries
 - Runtime errors disable the script gracefully and display the error in Settings without crashing Aurora.

@@ -6118,6 +6118,7 @@ dependencies = [
  "flate2",
  "libc",
  "libloading 0.8.9",
+ "plugins",
  "rhai",
  "serde",
  "serde_json",

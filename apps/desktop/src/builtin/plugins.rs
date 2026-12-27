@@ -6,7 +6,7 @@ use client::{Command, Event};
 use egui::{Align, Layout, Sense, Ui, vec2};
 use extensions::{Ctx, Extension, Manifest, PageSpec};
 use model::{AppId, PersonaState, SteamId, art};
-use plugins::{HostEvent, Permission, Plugin, Request, Snapshot, Widget};
+use plugins::{HostEvent, HostState, Permission, Plugin, Request, Snapshot, Widget};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use ui::{Theme, icons, widgets as w};
@@ -20,6 +20,12 @@ pub struct Plugins {
     list: Vec<Plugin>,
     broken: Vec<(PathBuf, String)>,
     enabled: BTreeMap<String, BTreeSet<Permission>>,
+    /// Suspended plugins and installed examples, saved in `data_dir`.
+    host: HostState,
+    /// `--safe-mode`: no plugin runs until Aurora is started without it.
+    safe_mode: bool,
+    /// Messages to show as soon as there's a context to show them with.
+    notices: Vec<String>,
     /// Plugin waiting for the user to approve its permissions.
     consent: Option<String>,
     show_logs: Option<String>,
@@ -50,6 +56,9 @@ impl Plugins {
             list: Vec::new(),
             broken: Vec::new(),
             enabled: BTreeMap::new(),
+            host: HostState::default(),
+            safe_mode: crate::links::safe_mode_requested(std::env::args().skip(1)),
+            notices: Vec::new(),
             consent: None,
             show_logs: None,
             seen: HashMap::new(),
@@ -64,6 +73,7 @@ impl Plugins {
         // First: it tells a new install by the folder that isn't there yet.
         plugins::install_examples(&self.dir, &self.data_dir);
         let _ = std::fs::create_dir_all(&self.dir);
+        self.host = HostState::load(&self.data_dir);
         self.list.clear();
         self.broken.clear();
         for r in plugins::discover(&self.dir) {
@@ -72,9 +82,51 @@ impl Plugins {
                 Err((path, e)) => self.broken.push((path, e.to_string())),
             }
         }
-        let ids: Vec<String> = self.enabled.keys().cloned().collect();
+        if self.safe_mode {
+            return;
+        }
+        let ids: Vec<String> = self.enabled.keys().filter(|id| !self.host.suspended.contains_key(*id)).cloned().collect();
         for id in ids {
             self.start(&id);
+        }
+    }
+
+    /// Remember plugins that were just stopped for hanging the app. Written
+    /// right away, so that the next launch doesn't start them either.
+    fn note_suspended(&mut self) {
+        let mut changed = false;
+        for p in self.list.iter().filter(|p| p.is_suspended()) {
+            let id = &p.manifest.id;
+            if !self.host.suspended.contains_key(id) {
+                self.host.suspended.insert(id.clone(), p.error.clone().unwrap_or_default());
+                self.notices.push(t!("{name} was suspended because it kept Aurora from responding. You can turn it on again in Settings, Plugins.", name = p.manifest.name));
+                changed = true;
+            }
+        }
+        if changed {
+            self.save_host_state();
+        }
+    }
+
+    /// Start a plugin the user turned on, also if it was suspended.
+    fn resume(&mut self, id: &str) {
+        if self.host.suspended.remove(id).is_some() {
+            self.save_host_state();
+        }
+        if !self.safe_mode {
+            self.start(id);
+        }
+    }
+
+    fn save_host_state(&self) {
+        if let Err(e) = self.host.save(&self.data_dir) {
+            tracing::warn!("save plugin host state: {e}");
+        }
+    }
+
+    fn show_notices(&mut self, ctx: &mut Ctx) {
+        for n in self.notices.drain(..) {
+            ctx.toast(n);
         }
     }
 
@@ -99,6 +151,7 @@ impl Plugins {
                 }
             }
         }
+        self.note_suspended();
     }
 
     fn persist(&self, p: &Plugin) {
@@ -166,6 +219,7 @@ impl Extension for Plugins {
 
     fn on_event(&mut self, event: &Event, ctx: &mut Ctx) {
         self.ensure_loaded();
+        self.show_notices(ctx);
         let mut host_events = Vec::new();
         match event {
             Event::LoggedIn { .. } => host_events.push(HostEvent::LoggedIn),
@@ -198,10 +252,10 @@ impl Extension for Plugins {
         let snap = snapshot(ctx);
         for p in self.list.iter_mut().filter(|p| p.is_running()) {
             p.set_snapshot(snap.clone());
-            for e in &host_events {
-                p.event(e);
-            }
+            p.events(&host_events);
         }
+        self.note_suspended();
+        self.show_notices(ctx);
         for p in &self.list {
             self.handle(p, ctx);
         }
@@ -240,6 +294,8 @@ impl Extension for Plugins {
         }
         let p = &self.list[idx];
         self.handle(p, ctx);
+        self.note_suspended();
+        self.show_notices(ctx);
     }
 
     fn settings(&mut self, ui: &mut Ui, ctx: &mut Ctx) -> bool {
@@ -263,12 +319,19 @@ impl Extension for Plugins {
             }
         });
         ui.label(w::text(self.dir.display().to_string(), 12.0, t.text_faint));
+        if self.safe_mode {
+            ui.add_space(6.0);
+            ui.label(w::text(format!("{}  {}", icons::WARNING, t!("Safe mode: no plugin is running. Turn off the one that causes trouble, then restart Aurora.")), 13.0, t.away));
+        }
         ui.add_space(10.0);
 
         let mut toggle_req: Option<(String, bool)> = None;
+        let mut resume_req: Option<String> = None;
         for p in &self.list {
             let m = &p.manifest;
-            let on = self.enabled.get(&m.id).is_some_and(|ap| permissions_approved(&m.permissions, ap));
+            let approved = self.enabled.get(&m.id).is_some_and(|ap| permissions_approved(&m.permissions, ap));
+            let suspended = self.host.suspended.get(&m.id).filter(|_| approved);
+            let on = approved && suspended.is_none();
             w::card(&t).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -299,9 +362,15 @@ impl Extension for Plugins {
                         w::pill(ui, perm.key(), fg, bg);
                     }
                 });
-                if let Some(e) = &p.error {
+                if let Some(e) = p.error.as_ref().or(suspended) {
                     ui.add_space(4.0);
                     ui.label(w::text(format!("{}  {e}", icons::WARNING), 12.5, t.danger));
+                }
+                if suspended.is_some() {
+                    ui.add(egui::Label::new(w::text(t!("Suspended because it kept Aurora from responding."), 12.5, t.text_dim)).wrap());
+                    if w::button(ui, &t, Some(icons::PLAY), t!("Turn on again"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                        resume_req = Some(m.id.clone());
+                    }
                 }
                 let logs = p.logs();
                 if !logs.is_empty() {
@@ -343,7 +412,11 @@ impl Extension for Plugins {
             }
             None => {}
         }
+        if let Some(id) = resume_req {
+            self.resume(&id);
+        }
         self.consent_dialog(ui, &t);
+        self.show_notices(ctx);
         true
     }
 
@@ -397,7 +470,7 @@ impl Plugins {
         match decision {
             Some(true) => {
                 self.enabled.insert(id.clone(), perms.into_iter().collect());
-                self.start(&id);
+                self.resume(&id);
                 self.consent = None;
             }
             Some(false) => self.consent = None,
@@ -473,6 +546,9 @@ mod tests {
             list: Vec::new(),
             broken: Vec::new(),
             enabled: BTreeMap::new(),
+            host: HostState::default(),
+            safe_mode: false,
+            notices: Vec::new(),
             consent: None,
             show_logs: None,
             seen: HashMap::new(),
@@ -528,5 +604,39 @@ mod tests {
         assert!(!p.is_running(), "escalated plugin must stop and require fresh consent");
         assert!(!host.enabled.contains_key("escalate"));
         assert_eq!(host.consent.as_deref(), Some("escalate"));
+    }
+
+    #[test]
+    fn suspended_plugin_is_not_started_by_the_next_launch_until_resumed() {
+        let mut host = temp_host();
+        let pdir = host.dir.join("hang");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(pdir.join("plugin.toml"), "id = \"hang\"\nname = \"Hang\"\n").unwrap();
+        std::fs::write(pdir.join("main.rhai"), "fn on_load() { let a = []; a.pad(19000, 1); loop { let b = a + []; } }").unwrap();
+        host.load("{\"hang\":[]}");
+        host.ensure_loaded();
+        assert!(host.host.suspended.contains_key("hang"));
+        assert_eq!(host.notices.len(), 1);
+
+        // Next launch: the preferences were not even saved.
+        let launch = |safe_mode: bool| {
+            let mut next = temp_host();
+            next.dir = host.dir.clone();
+            next.data_dir = host.data_dir.clone();
+            next.safe_mode = safe_mode;
+            next.load("{\"hang\":[]}");
+            next.ensure_loaded();
+            next
+        };
+        std::fs::write(pdir.join("main.rhai"), "fn on_load() { log(\"ran\"); }").unwrap();
+        let mut next = launch(false);
+        assert!(!next.list.iter().any(|p| p.is_running()));
+        assert!(next.notices.is_empty());
+        assert!(next.enabled.contains_key("hang"), "keeps its approval");
+
+        next.resume("hang");
+        assert!(next.list.iter().any(|p| p.is_running()));
+        assert!(launch(false).list.iter().any(|p| p.is_running()));
+        assert!(!launch(true).list.iter().any(|p| p.is_running()), "safe mode runs no plugin");
     }
 }
