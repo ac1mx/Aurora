@@ -34,6 +34,18 @@ pub struct InstallRequest {
     pub repair: bool,
 }
 
+impl InstallRequest {
+    /// This request replaces `old`, which hasn't finished: what only that one
+    /// said still holds. (A plain update doesn't ask for a repair or a build,
+    /// but doesn't call either off.)
+    pub(crate) fn carry_over(&mut self, old: &InstallRequest) {
+        self.repair |= old.repair;
+        if self.platform.is_empty() {
+            self.platform = old.platform.clone();
+        }
+    }
+}
+
 /// The build an install or update downloads: the one asked for, else the
 /// one on disk (a Linux install stays Linux), else Windows.
 pub fn platform_for<'a>(app: &OwnedApp, req: &'a InstallRequest, installed: &HashSet<u32>) -> &'a str {

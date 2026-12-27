@@ -625,8 +625,10 @@ struct Online {
     active: Option<(AppId, std::sync::Arc<depot::Progress>)>,
     /// The running download's request, kept so it can be saved and resumed.
     active_req: Option<crate::download::InstallRequest>,
-    /// Unfinished downloads from the last run were put back in the queue.
-    downloads_restored: bool,
+    /// Unfinished downloads from the last run that aren't back in the queue
+    /// (yet): they wait for the library from Steam, and for automatic
+    /// downloads to be on. Still part of the list on disk.
+    saved_downloads: Vec<SavedDownload<crate::download::InstallRequest>>,
     /// The library came from Steam this session (not just the saved copy
     /// shown at start-up). Installs wait for it: the saved depot info may be
     /// out of date.
@@ -790,7 +792,7 @@ async fn online(
         launched_dirs: HashMap::new(),
         queue: Default::default(),
         active_req: None,
-        downloads_restored: false,
+        saved_downloads: Vec::new(),
         apps_fresh: false,
         license_revision: 0,
         licenses: Vec::new(),
@@ -851,6 +853,7 @@ async fn online(
     let mut hb = tokio::time::interval(Duration::from_secs(info.heartbeat.clamp(5, 60) as u64));
     hb.tick().await;
     let mut update_tick = update_check_timer(st.update_check);
+    st.load_saved_downloads();
 
     if offline_start {
         match offline::load_account(me) {
@@ -1824,14 +1827,7 @@ async fn online(
                     if storage_busy(storage, req.app_id) {
                         sink(Event::DownloadFinished { app_id: req.app_id, result: Err("Wait for the file operation to finish before updating this game.".into()) });
                     } else {
-                        // A download being cancelled doesn't count: "Apply now" restarts it.
-                        let running = st.active.as_ref().is_some_and(|(a, p)| *a == req.app_id && !p.cancel.load(std::sync::atomic::Ordering::Relaxed));
-                        st.start_by_hand(req.app_id);
-                        if !running && !st.queue.iter().any(|q| q.app_id == req.app_id) {
-                            st.enqueue(req);
-                        }
-                        st.pump(sink, &dl_tx);
-                        st.save_downloads();
+                        st.install(req, sink, &dl_tx);
                     }
                 }
                 Some(Command::AutoInstall(req)) => {
@@ -2011,14 +2007,11 @@ async fn online(
                 let recheck = crate::depot_skips::stale_games(st.me, &st.apps);
                 sink(Event::AppsResolved { recheck });
                 // Installs queued while the saved library was showing go now.
+                // Downloads that were running or queued when the app closed
+                // carry on (files already on disk are checked and kept).
                 if !st.apps_fresh {
                     st.apps_fresh = true;
                     st.pump(sink, &dl_tx);
-                }
-                // Downloads that were running or queued when the app closed
-                // carry on (files already on disk are checked and kept).
-                if !st.downloads_restored {
-                    st.downloads_restored = true;
                     st.restore_downloads(sink, &dl_tx);
                 }
                 st.cache_dirty = true;
@@ -2033,7 +2026,9 @@ async fn online(
             }
             Some(()) = flush_rx.recv() => st.flush_cloud(sink),
             Some((app_id, result)) = dl_rx.recv() => {
-                if !st.back_to_queue(&result) {
+                // One that couldn't start says nothing about the running one.
+                let ran = st.active.as_ref().is_none_or(|(a, _)| *a == app_id);
+                if !(ran && st.back_to_queue(&result)) {
                     sink(Event::DownloadFinished { app_id, result });
                 }
                 st.pump(sink, &dl_tx);
@@ -2707,9 +2702,25 @@ impl Online {
     }
 
     /// Add to the queue: high priority games before the others.
-    fn enqueue(&mut self, req: crate::download::InstallRequest) {
+    fn enqueue(&mut self, mut req: crate::download::InstallRequest) {
+        // Left unfinished by the last run: this is the same download.
+        if let Some(i) = self.saved_downloads.iter().position(|d| d.req.app_id == req.app_id) {
+            req.carry_over(&self.saved_downloads.remove(i).req);
+        }
         let at = self.gate.queue_position(self.queue.iter().map(|q| q.app_id), req.app_id);
         self.queue.insert(at, req);
+    }
+
+    /// Queue a download the player asked for.
+    fn install(&mut self, req: crate::download::InstallRequest, sink: &Sink, done: &mpsc::UnboundedSender<(AppId, Result<String, String>)>) {
+        // A download being cancelled doesn't count: "Apply now" restarts it.
+        let running = self.active.as_ref().is_some_and(|(a, p)| *a == req.app_id && !p.cancel.load(std::sync::atomic::Ordering::Relaxed));
+        self.start_by_hand(req.app_id);
+        if !running && !self.queue.iter().any(|q| q.app_id == req.app_id) {
+            self.enqueue(req);
+        }
+        self.pump(sink, done);
+        self.save_downloads();
     }
 
     /// Queue an update found by itself, if it may start.
@@ -2734,6 +2745,7 @@ impl Online {
         let queued = self.queue.len();
         self.queue.retain(|q| q.app_id != app_id);
         let removed = self.queue.len() != queued;
+        self.saved_downloads.retain(|d| d.req.app_id != app_id);
         self.gate.auto.remove(&app_id);
         self.gate.keep_paused.remove(&app_id);
         if self.gate.first == Some(app_id) {
@@ -2983,8 +2995,13 @@ impl Online {
     }
 
     fn save_downloads(&self) {
-        let list: Vec<SavedDownload<&crate::download::InstallRequest>> =
-            self.active_req.iter().chain(self.queue.iter()).map(|req| SavedDownload { auto: self.gate.auto.contains(&req.app_id), req }).collect();
+        let list: Vec<SavedDownload<&crate::download::InstallRequest>> = self
+            .active_req
+            .iter()
+            .chain(self.queue.iter())
+            .map(|req| SavedDownload { auto: self.gate.auto.contains(&req.app_id), req })
+            .chain(self.saved_downloads.iter().map(|d| SavedDownload { auto: d.auto, req: &d.req }))
+            .collect();
         let path = self.downloads_path();
         if list.is_empty() {
             let _ = std::fs::remove_file(&path);
@@ -2995,7 +3012,17 @@ impl Online {
         }
     }
 
+    /// Read the list the last run left, before anything is written over it.
+    fn load_saved_downloads(&mut self) {
+        let Ok(text) = std::fs::read_to_string(self.downloads_path()) else { return };
+        self.saved_downloads = serde_json::from_str(&text).unwrap_or_default();
+    }
+
     fn restore_downloads(&mut self, sink: &Sink, done: &mpsc::UnboundedSender<(AppId, Result<String, String>)>) {
+        // The saved library may lack games Steam's has: wait for that one.
+        if !self.apps_fresh {
+            return;
+        }
         // With automatic downloads off, don't resume by ourselves on startup;
         // the saved list stays on disk and comes back when they're turned on
         // again (or the player starts the game).
@@ -3003,10 +3030,8 @@ impl Online {
             tracing::info!("automatic downloads are off; not resuming saved downloads");
             return;
         }
-        let Ok(text) = std::fs::read_to_string(self.downloads_path()) else { return };
-        let Ok(list) = serde_json::from_str::<Vec<SavedDownload<crate::download::InstallRequest>>>(&text) else { return };
         let hour = crate::update_policy::local_hour();
-        for SavedDownload { req, auto } in list {
+        for SavedDownload { req, auto } in std::mem::take(&mut self.saved_downloads) {
             // An automatic update that hadn't started is found again when
             // updates may start.
             if auto && !self.gate.may_auto_update(req.app_id, hour) {
@@ -5427,7 +5452,7 @@ mod reorder_tests {
             launched_dirs: HashMap::new(),
             queue: Default::default(),
             active_req: None,
-            downloads_restored: false,
+            saved_downloads: Vec::new(),
             apps_fresh: false,
             license_revision: 0,
             library_load: Default::default(),
@@ -5494,6 +5519,7 @@ mod reorder_tests {
             let seen = events.clone();
             let sink: crate::Sink = std::sync::Arc::new(move |e| seen.lock().unwrap().push(e));
             let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+            st.load_saved_downloads();
             Self { st, tx, events, sink, _conn: Box::new((rx, ipc_rx)) }
         }
         fn policy(&mut self, policy: crate::update_policy::DownloadPolicy) {
@@ -5693,6 +5719,70 @@ mod reorder_tests {
         let mut old = Downloads::new(me);
         old.st.restore_downloads(&old.sink.clone(), &old.tx.clone());
         assert_eq!(old.active().map(|a| a.0), Some(4));
+    }
+
+    /// What is in the file, to be there at the next start.
+    fn on_disk(d: &Downloads) -> Vec<model::AppId> {
+        let Ok(text) = std::fs::read_to_string(d.st.downloads_path()) else { return Vec::new() };
+        serde_json::from_str::<Vec<super::SavedDownload<crate::download::InstallRequest>>>(&text).unwrap().iter().map(|s| s.req.app_id).collect()
+    }
+
+    /// Signed in, showing the saved library, with these left from last time.
+    fn starting(me: model::SteamId, left: &[model::AppId]) -> Downloads {
+        let mut d = Downloads::new(me);
+        let list: Vec<_> = left.iter().map(|id| super::reorder_tests::request(*id)).collect();
+        std::fs::write(d.st.downloads_path(), serde_json::to_string(&list).unwrap()).unwrap();
+        d.st.load_saved_downloads();
+        d.st.apps_fresh = false;
+        d
+    }
+
+    fn install(d: &mut Downloads, app_id: model::AppId) {
+        d.st.install(super::reorder_tests::request(app_id), &d.sink, &d.tx);
+    }
+
+    /// The library arrives from Steam.
+    fn library_arrives(d: &mut Downloads) {
+        d.st.apps_fresh = true;
+        d.st.pump(&d.sink, &d.tx);
+        d.st.restore_downloads(&d.sink, &d.tx);
+    }
+
+    #[tokio::test]
+    async fn playing_a_game_right_after_sign_in_keeps_the_unfinished_downloads() {
+        let mut d = starting(9_000_000_010, &[1, 2]);
+        install(&mut d, 3);
+        d.st.download_first(3, &d.sink);
+        assert_eq!((d.active(), d.queue()), (None, vec![3]));
+        assert_eq!(on_disk(&d), [3, 1, 2], "also when Aurora is closed now");
+        library_arrives(&mut d);
+        assert_eq!((d.active().map(|a| a.0), d.queue()), (Some(3), vec![1, 2]));
+        assert_eq!(on_disk(&d), [3, 1, 2]);
+    }
+
+    #[tokio::test]
+    async fn a_download_cancelled_right_after_sign_in_doesnt_come_back() {
+        let mut d = starting(9_000_000_011, &[1, 2]);
+        // Started again: one download, not two.
+        install(&mut d, 2);
+        assert_eq!(on_disk(&d), [2, 1]);
+        d.st.cancel_download(1, &d.sink);
+        assert_eq!(on_disk(&d), [2]);
+        library_arrives(&mut d);
+        assert_eq!((d.active().map(|a| a.0), d.queue()), (Some(2), vec![]));
+    }
+
+    #[tokio::test]
+    async fn unfinished_downloads_wait_on_disk_while_automatic_ones_are_off() {
+        let mut d = starting(9_000_000_012, &[1, 2]);
+        d.st.auto_downloads = false;
+        install(&mut d, 3);
+        library_arrives(&mut d);
+        assert_eq!((d.active().map(|a| a.0), d.queue()), (Some(3), vec![]));
+        assert_eq!(on_disk(&d), [3, 1, 2]);
+        d.st.auto_downloads = true;
+        d.st.restore_downloads(&d.sink, &d.tx);
+        assert_eq!((d.active().map(|a| a.0), d.queue()), (Some(3), vec![1, 2]));
     }
 
     #[tokio::test]
