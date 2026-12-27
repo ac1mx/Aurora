@@ -157,6 +157,10 @@ struct AccountLists {
     base: Option<client::collections::Collections>,
 }
 
+/// Where `Saved::other_lists` keeps lists that wait for the first account to
+/// sign in, while the demo runs.
+const UNOWNED: u64 = 0;
+
 /// A launch held back because saves changed both here and in Steam Cloud.
 struct CloudHold {
     app: AppId,
@@ -204,7 +208,8 @@ struct Saved {
     /// Collections as Steam last had them, for the account they belong to:
     /// the base of the three-way merge at sign-in.
     collections_base: Option<(u64, client::collections::Collections)>,
-    /// The other accounts' favorites, hidden games and collections.
+    /// The other accounts' favorites, hidden games and collections (and
+    /// see [`UNOWNED`]).
     other_lists: BTreeMap<u64, AccountLists>,
     /// Each account's games marked as private that aren't on its Steam list.
     private_marks: BTreeMap<u64, client::PrivateMarks>,
@@ -556,12 +561,9 @@ impl Extension for Library {
                 self.pending_preferred_copy = None;
                 self.account = Some(*steam_id);
                 self.collections_loaded = false;
-                // The demo's made-up account mustn't take over lists that
-                // wait for the player's own.
-                if ctx.state.account != "demo" || self.lists_owner.is_some() {
-                    self.use_lists_of(*steam_id);
-                }
-                if ctx.state.account != "demo" {
+                let demo = ctx.state.account == "demo";
+                self.use_lists_of(*steam_id, demo);
+                if !demo {
                     self.claim_private_marks(*steam_id);
                 }
                 self.send_cloud_settings(ctx);
@@ -904,7 +906,7 @@ impl Extension for Library {
         client::launch_through_steam(self.through_steam);
         self.sync_controller_overrides();
         self.private_marks = saved.private_marks;
-        if let Some(owner) = self.lists_owner {
+        if let Some(owner) = self.lists_owner.filter(|_| !self.other_lists.contains_key(&UNOWNED)) {
             self.claim_private_marks(owner);
         }
         client::set_private_marks(self.private_marks.clone());
@@ -965,10 +967,19 @@ impl Library {
     }
 
     /// Show `account`'s favorites, hidden games and collections, putting away
-    /// those of the account that was here before.
-    fn use_lists_of(&mut self, account: u64) {
-        let Some(owner) = self.lists_owner.replace(account).filter(|o| *o != account) else { return };
-        let next = self.other_lists.remove(&account).unwrap_or_default();
+    /// those of the account that was here before. The demo's made-up account
+    /// gets none of what waits for the player's own, nor adds to it.
+    fn use_lists_of(&mut self, account: u64, demo: bool) {
+        let owner = match self.lists_owner.replace(account) {
+            Some(owner) if owner != account => owner,
+            None if demo => UNOWNED,
+            _ => return,
+        };
+        let mut next = self.other_lists.remove(&account);
+        if next.is_none() && !demo {
+            next = self.other_lists.remove(&UNOWNED);
+        }
+        let next = next.unwrap_or_default();
         let old = AccountLists {
             favorites: std::mem::replace(&mut self.favorites, next.favorites),
             hidden: std::mem::replace(&mut self.hidden, next.hidden),
@@ -6284,7 +6295,7 @@ mod themed_library_tests {
         }
     }
 
-    /// Sign `steam_id` in and return what
+    /// Sign `steam_id` in (1 is the demo's) and return what
     /// its library then uploads.
     fn sign_in(library: &mut Library, steam_id: u64, online: bool, remote: Option<Vec<model::SteamCollection>>) -> Vec<(u64, Vec<(String, client::collections::Entry)>, Vec<String>)> {
         let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
@@ -6292,7 +6303,8 @@ mod themed_library_tests {
         let (local, theme) = (local::LocalState::default(), Theme::default());
         let (mut registry, mut actions) = (extensions::Registry::default(), Vec::new());
         let mut state = client::State::default();
-        let mut events = vec![client::Event::LoggedIn { steam_id, account: steam_id.to_string() }];
+        let account = if steam_id == 1 { "demo".into() } else { steam_id.to_string() };
+        let mut events = vec![client::Event::LoggedIn { steam_id, account }];
         events.extend(remote.map(|list| client::Event::SteamCollections { steam_id, result: Ok(list) }));
         state.apply(&client::Event::Link(if online { client::Link::Online } else { client::Link::Offline }));
         for event in &events {
@@ -6353,6 +6365,32 @@ mod themed_library_tests {
         assert_eq!(lib.favorites, BTreeSet::from([1, 5]));
         assert_eq!(sent[0].1.iter().find(|(id, _)| id == "favorite").unwrap().1.games, BTreeSet::from([1, 5]));
         sign_in(&mut lib, 30, true, Some(vec![]));
+        assert!(lib.favorites.is_empty());
+    }
+
+    #[test]
+    fn nothing_from_the_demo_reaches_an_account() {
+        let restart = |lib: &Library| {
+            let mut again = Library::default();
+            again.load(&lib.save().unwrap());
+            again
+        };
+        // Nobody has signed in yet: the lists wait while the demo runs.
+        let mut lib = Library::default();
+        lib.load(r#"{"favorites":[1]}"#);
+        sign_in(&mut lib, 1, true, None);
+        assert!(lib.favorites.is_empty());
+        lib.favorites.insert(2);
+        lib.hidden.insert(3);
+        let mut lib = restart(&lib);
+        sign_in(&mut lib, 1, true, None);
+        assert_eq!(lib.favorites, BTreeSet::from([2]));
+        let mut lib = restart(&lib);
+        let sent = sign_in(&mut lib, 20, true, Some(vec![]));
+        assert_eq!((&lib.favorites, lib.hidden.len()), (&BTreeSet::from([1]), 0));
+        assert!(sent.iter().flat_map(|(_, save, _)| save).all(|(_, e)| e.games.iter().all(|g| *g == 1)), "{sent:?}");
+        // The next account doesn't get them again.
+        sign_in(&mut lib, 30, true, None);
         assert!(lib.favorites.is_empty());
     }
 

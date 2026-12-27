@@ -753,6 +753,8 @@ pub fn spawn(rt: &tokio::runtime::Handle, local: &local::LocalState, sink: clien
     rt.spawn(async move {
         let me = demo_profile.steam_id;
         let mut ordinal = 0;
+        // Only what was turned on in this run; none are sent at the start.
+        let mut private_apps = std::collections::BTreeSet::new();
         let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
         while let Some(cmd) = rx.recv().await {
             match cmd {
@@ -868,6 +870,14 @@ pub fn spawn(rt: &tokio::runtime::Handle, local: &local::LocalState, sink: clien
                     sink(Event::ProfileEdit(Ok(demo_edit.clone())));
                     sink(Event::ProfileSaved { what: model::ProfileSave::Theme, result: Ok(()) });
                 }
+                Command::SetAppPrivate { steam_id, app_id, private } => {
+                    if private {
+                        private_apps.insert(app_id);
+                    } else {
+                        private_apps.remove(&app_id);
+                    }
+                    sink(Event::PrivateApps { steam_id, apps: private_apps.clone() });
+                }
                 Command::DownloadPolicy(p) => sink(Event::UpdateWindow { open: p.window_open(client::update_policy::local_hour()) }),
                 _ => {}
             }
@@ -974,6 +984,12 @@ mod tests {
             let theme_events = recv_until(&mut rx, model::ProfileSave::Theme).await;
             assert!(theme_events.iter().any(|e| matches!(e, Event::Profile(p) if p.theme == "Cosmic")));
             assert!(theme_events.iter().any(|e| matches!(e, Event::ProfileEdit(Ok(pe)) if pe.theme == "Cosmic")));
+
+            for private in [true, false] {
+                client.send(client::Command::SetAppPrivate { steam_id: 1, app_id: 413150, private });
+                let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
+                assert!(matches!(ev, Event::PrivateApps { steam_id: 1, apps } if apps.contains(&413150) == private));
+            }
         });
     }
 }
