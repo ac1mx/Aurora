@@ -615,6 +615,8 @@
 "Remove from wishlist" = "Retirer de la liste de souhaits"
 "Your cart" = "Votre panier"
 "Your cart didn't load" = "Votre panier ne s'est pas chargé"
+"Couldn't load the names of these games: {error}" = "Impossible de charger les noms de ces jeux : {error}"
+"Package {id}" = "Lot {id}"
 "Your cart is empty" = "Votre panier est vide"
 "Add games from the store; it's the same cart as on Steam's website." = "Ajoutez des jeux depuis le Magasin ; c'est le même panier que sur le site de Steam."
 "Gift for {name}" = "Cadeau pour {name}"

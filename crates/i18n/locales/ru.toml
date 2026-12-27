@@ -669,6 +669,8 @@
 "Remove from wishlist" = "Убрать из желаемого"
 "Your cart" = "Ваша корзина"
 "Your cart didn't load" = "Ваша корзина не загрузилась"
+"Couldn't load the names of these games: {error}" = "Не удалось загрузить названия этих игр: {error}"
+"Package {id}" = "Пакет {id}"
 "Your cart is empty" = "Корзина пуста"
 "Add games from the store; it's the same cart as on Steam's website." = "Добавляйте игры из магазина — это та же корзина, что и на сайте Steam."
 "Gift for {name}" = "Подарок для {name}"

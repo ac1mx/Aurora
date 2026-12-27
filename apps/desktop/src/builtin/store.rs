@@ -179,6 +179,8 @@ pub struct Store {
     /// The wishlist or cart was asked for and hasn't been answered.
     wishlist_asked: bool,
     cart_asked: bool,
+    /// The wishlist or cart was just opened: ask again if it failed.
+    list_opened: bool,
     /// Big Picture's search, kept apart from the store page's own.
     tv_search: Option<(String, Shared<Vec<Item>>)>,
 }
@@ -271,6 +273,7 @@ impl Store {
             lists_requested: false,
             wishlist_asked: false,
             cart_asked: false,
+            list_opened: false,
             tv_search: None,
             search: None,
             view: View::Home,
@@ -383,9 +386,11 @@ impl Store {
             }
             View::Wishlist => {
                 self.wish_items.take_if(|(_, s)| has_failed(s));
+                self.list_opened = true;
             }
             View::Cart => {
                 self.cart_names.take_if(|(_, s)| has_failed(s));
+                self.list_opened = true;
             }
             View::Points => self.points_retry(),
             // These ask every time they open.
@@ -990,6 +995,19 @@ impl Extension for Store {
             self.cart_asked = true;
             ctx.send(client::Command::LoadWishlist);
             ctx.send(client::Command::LoadCart);
+        }
+        if std::mem::take(&mut self.list_opened) && ctx.state.steam_id != 0 {
+            match self.view {
+                View::Wishlist if ctx.state.wishlist_error.is_some() && !self.wishlist_asked => {
+                    self.wishlist_asked = true;
+                    ctx.send(client::Command::LoadWishlist);
+                }
+                View::Cart if ctx.state.cart_error.is_some() && !self.cart_asked => {
+                    self.cart_asked = true;
+                    ctx.send(client::Command::LoadCart);
+                }
+                _ => {}
+            }
         }
         if self.front.is_none() {
             let api = self.api.clone();
@@ -2556,7 +2574,7 @@ mod tests {
             let mut rig = Rig::new(0);
             let (mut store, _runtime) = store(&rig);
             signed_in(&mut store, &mut rig, 20);
-            store.open(view);
+            store.open(view.clone());
             rig.frame(|ui, ctx| store.page("store", ui, ctx));
             rig.sent();
             rig.event(&mut store, Event::WishlistFailed("no route".into()));
@@ -2569,7 +2587,42 @@ mod tests {
             rig.click("Try again", |ui, ctx| store.page("store", ui, ctx));
             assert!(matches!(&rig.sent()[..], [Command::LoadWishlist | Command::LoadCart]));
             assert!(rig.shows("Loading") && !rig.shows(title));
+            // Coming back to the page asks again too, once.
+            rig.event(&mut store, Event::WishlistFailed("no route".into()));
+            rig.event(&mut store, Event::CartFailed("no route".into()));
+            store.open(View::Home);
+            rig.frame(|ui, ctx| store.page("store", ui, ctx));
+            assert!(rig.sent().is_empty());
+            store.open(view.clone());
+            for _ in 0..3 {
+                rig.frame(|ui, ctx| store.page("store", ui, ctx));
+            }
+            let sent = rig.sent();
+            assert!(matches!((&view, &sent[..]), (View::Wishlist, [Command::LoadWishlist]) | (View::Cart, [Command::LoadCart])));
+            assert!(rig.shows("Loading") && !rig.shows(title));
         }
+    }
+
+    #[test]
+    fn a_cart_without_its_games_names_still_works() {
+        let mut rig = Rig::new(0);
+        let (mut store, _runtime) = store(&rig);
+        signed_in(&mut store, &mut rig, 20);
+        let line = |line_item_id, package_id| model::CartLine { line_item_id, package_id, ..Default::default() };
+        rig.event(&mut store, Event::Cart(vec![line(1, 7877), line(2, 7878)]));
+        store.open(View::Cart);
+        rig.frame(|ui, ctx| store.page("store", ui, ctx));
+        rig.sent();
+        store.cart_names = Some((vec![7877, 7878], slot(Load::Failed("no route".into()))));
+        for _ in 0..3 {
+            rig.frame(|ui, ctx| store.page("store", ui, ctx));
+        }
+        assert!(rig.shows("no route") && rig.shows("Package 7877") && rig.shows("Package 7878") && rig.shows("Continue to checkout"));
+        rig.click("Remove", |ui, ctx| store.page("store", ui, ctx));
+        assert!(matches!(&rig.sent()[..], [Command::CartRemove { line_item_id: 2 }]));
+        rig.click("Try again", |ui, ctx| store.page("store", ui, ctx));
+        assert!(loading(&store.cart_names.as_ref().unwrap().1));
+        assert!(rig.shows("Continue to checkout") && !rig.shows("no route"));
     }
 
     #[test]

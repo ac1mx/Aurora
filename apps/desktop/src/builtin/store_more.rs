@@ -904,11 +904,16 @@ impl Store {
             self.cart_names = Some((pkgs.clone(), slot));
         }
         let names = match self.cart_names.as_ref().and_then(|(_, s)| snapshot(s)) {
+            // The cart itself loaded: it can still be changed and paid for.
             Some(Err(e)) => {
-                if failed(ui, t, t!("Your cart didn't load"), &e) {
-                    self.cart_names = None;
-                }
-                return;
+                ui.horizontal(|ui| {
+                    ui.label(w::text(t!("Couldn't load the names of these games: {error}", error = i18n::tr_dyn(&e)), 12.5, t.danger));
+                    if w::button(ui, t, Some(icons::REFRESH), t!("Try again"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                        self.cart_names = None;
+                    }
+                });
+                ui.add_space(8.0);
+                lines.iter().map(|l| (l.package_id, t!("Package {id}", id = l.package_id).to_string(), String::new(), 0)).collect()
             }
             names => names.and_then(|r| r.ok()).unwrap_or_default(),
         };
