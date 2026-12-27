@@ -441,9 +441,6 @@ impl SteamApp {
         } else {
             let c = Client::spawn(rt.handle(), sink);
             client::set_startup_status(prefs.startup_status);
-            // Tell the session the setting before it signs in and would otherwise
-            // resume saved downloads on its own.
-            c.send(Command::SetAutoDownloads(prefs.auto_updates));
             c
         };
 
@@ -1675,9 +1672,6 @@ impl eframe::App for SteamApp {
             self.prefs.system_title_bar = f.system_title_bar;
             crate::chrome::set_system_frame(&ctx, f.system_title_bar);
             self.prefs.ask_account = f.ask_account;
-            if self.prefs.auto_updates != f.auto_updates {
-                self.client.send(Command::SetAutoDownloads(f.auto_updates));
-            }
             self.prefs.auto_updates = f.auto_updates;
             self.prefs.toast_messages = f.toast_messages;
             self.prefs.toast_notifications = f.toast_notifications;

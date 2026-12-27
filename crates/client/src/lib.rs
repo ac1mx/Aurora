@@ -359,9 +359,6 @@ pub enum Command {
     /// The player waits for this queued download: it goes before the running
     /// one, which carries on after it.
     DownloadFirst { app_id: AppId },
-    /// Whether downloads may resume by themselves on startup ("Automatic
-    /// updates"). Sent at launch and whenever the setting changes.
-    SetAutoDownloads(bool),
     /// Measure every download region from this PC.
     ProbeRegions,
     /// Download from this Steam region (`None` = automatic), or prefer one
@@ -567,7 +564,6 @@ impl std::fmt::Debug for Command {
             Command::CancelDownload { app_id } => f.debug_struct("CancelDownload").field("app_id", app_id).finish(),
             Command::ReorderDownloads(ids) => f.debug_tuple("ReorderDownloads").field(ids).finish(),
             Command::DownloadFirst { app_id } => f.debug_struct("DownloadFirst").field("app_id", app_id).finish(),
-            Command::SetAutoDownloads(on) => f.debug_tuple("SetAutoDownloads").field(on).finish(),
             Command::ProbeRegions => f.write_str("ProbeRegions"),
             Command::DownloadRegion { cell_id, host } => f.debug_struct("DownloadRegion").field("cell_id", cell_id).field("host", host).finish(),
             Command::DownloadLimits { limit_kbps, concurrency } => f.debug_struct("DownloadLimits").field("limit_kbps", limit_kbps).field("concurrency", concurrency).finish(),
@@ -900,9 +896,6 @@ impl Client {
     }
 
     pub fn send(&self, cmd: Command) {
-        if let Command::SetAutoDownloads(on) = cmd {
-            session::set_auto_downloads(on);
-        }
         let _ = self.tx.send(cmd);
     }
 }

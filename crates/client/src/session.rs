@@ -302,6 +302,8 @@ fn is_own_account_answer(e: &Event) -> bool {
             | Event::MyListings(_)
             | Event::DiscoveryQueue(_)
             | Event::StoreRecommendations(_)
+            // A last tick would leave a download that never ends.
+            | Event::Download(_)
             | Event::FollowedApps(_)
             | Event::AppFollowed { .. }
             | Event::AppIgnored { .. }
@@ -689,9 +691,6 @@ struct Online {
     unconnected_play: HashMap<AppId, (u64, bool)>,
     /// The running download was paused because the connection dropped.
     auto_paused: bool,
-    /// Automatic downloads are allowed (the "Automatic updates" setting). When
-    /// off, downloads aren't resumed by themselves on startup.
-    auto_downloads: bool,
     /// The update schedule and per-game download choices.
     gate: crate::update_policy::Gate,
     /// The offline cache needs writing; when it was last written.
@@ -838,7 +837,6 @@ async fn online(
         persona_state: starting_status(startup_status(), store::find(&account.account_name).and_then(|a| a.persona_state)),
         unconnected_play: HashMap::new(),
         auto_paused: false,
-        auto_downloads: AUTO_DOWNLOADS.load(std::sync::atomic::Ordering::Relaxed),
         gate: Default::default(),
         cache_dirty: false,
         cache_saved: std::time::Instant::now(),
@@ -1863,14 +1861,6 @@ async fn online(
                     st.start_by_hand(app_id);
                     st.with_progress(app_id, |p| p.paused.store(false, std::sync::atomic::Ordering::Relaxed));
                 }
-                Some(Command::SetAutoDownloads(on)) => {
-                    st.auto_downloads = on;
-                    // Turned back on: pick up anything saved and get it going
-                    // (restore_downloads skips anything already in flight).
-                    if on {
-                        st.restore_downloads(sink, &dl_tx);
-                    }
-                }
                 Some(Command::CancelDownload { app_id }) => st.cancel_download(app_id, sink),
                 Some(Command::DownloadFirst { app_id }) => st.download_first(app_id, sink),
                 Some(Command::ReorderDownloads(order)) => {
@@ -2238,14 +2228,6 @@ pub fn set_startup_status(s: Option<PersonaState>) {
 
 fn startup_status() -> Option<PersonaState> {
     *STARTUP_STATUS.lock().unwrap()
-}
-
-/// The "Automatic updates" setting, for sessions that start later: a command
-/// sent before the sign-in is dropped.
-static AUTO_DOWNLOADS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-
-pub(crate) fn set_auto_downloads(on: bool) {
-    AUTO_DOWNLOADS.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 fn starting_status(setting: Option<PersonaState>, last: Option<PersonaState>) -> PersonaState {
@@ -3076,13 +3058,6 @@ impl Online {
     fn restore_downloads(&mut self, sink: &Sink, done: &mpsc::UnboundedSender<(AppId, Result<String, String>)>) {
         // The saved library may lack games Steam's has: wait for that one.
         if !self.apps_fresh {
-            return;
-        }
-        // With automatic downloads off, don't resume by ourselves on startup;
-        // the saved list stays on disk and comes back when they're turned on
-        // again (or the player starts the game).
-        if !self.auto_downloads {
-            tracing::info!("automatic downloads are off; not resuming saved downloads");
             return;
         }
         let hour = crate::update_policy::local_hour();
@@ -5597,7 +5572,6 @@ mod reorder_tests {
             persona_state: model::PersonaState::Online,
             unconnected_play: HashMap::new(),
             auto_paused: false,
-            auto_downloads: true,
             gate: Default::default(),
             cache_dirty: false,
             cache_saved: std::time::Instant::now(),
@@ -5917,16 +5891,14 @@ mod reorder_tests {
     }
 
     #[tokio::test]
-    async fn unfinished_downloads_wait_on_disk_while_automatic_ones_are_off() {
-        let mut d = starting(9_000_000_012, &[1, 2]);
-        d.st.auto_downloads = false;
-        install(&mut d, 3);
+    async fn only_the_players_downloads_resume_while_automatic_updates_are_off() {
+        let mut d = starting(9_000_000_012, &[1, 2, 4]);
+        // Waiting for a time it may start (rc15 didn't mark any).
+        d.st.saved_downloads[2].auto = true;
+        d.policy(crate::update_policy::DownloadPolicy { auto_updates: false, ..Default::default() });
         library_arrives(&mut d);
-        assert_eq!((d.active().map(|a| a.0), d.queue()), (Some(3), vec![]));
-        assert_eq!(on_disk(&d), [3, 1, 2]);
-        d.st.auto_downloads = true;
-        d.st.restore_downloads(&d.sink, &d.tx);
-        assert_eq!((d.active().map(|a| a.0), d.queue()), (Some(3), vec![1, 2]));
+        assert_eq!((d.active().map(|a| a.0), d.queue()), (Some(1), vec![2]));
+        assert_eq!(on_disk(&d), [1, 2]);
     }
 
     fn changed(app_id: model::AppId, change: impl FnOnce(&mut crate::download::InstallRequest)) -> crate::download::InstallRequest {
