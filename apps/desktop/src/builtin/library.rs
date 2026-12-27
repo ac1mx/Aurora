@@ -575,6 +575,14 @@ impl Extension for Library {
                 } else if report.downloaded > 0 {
                     ctx.toast(t!("{name}: newer saves downloaded from Steam Cloud", name = name));
                 }
+                if !report.look_only {
+                    if held_launch.is_none() && !report.conflicts.is_empty() {
+                        ctx.toast(t!("{name}: your saves here and in Steam Cloud both changed. Choose which to keep under “Cloud saves” in the game's properties.", name = name));
+                    }
+                    if let Some(path) = report.blocked.first() {
+                        ctx.toast(t!("Steam Cloud can't sync {path}: it's a link or can't be read. Saves in it stay on this PC only.", path = path));
+                    }
+                }
                 if let Some((_, e)) = report.errors.first() {
                     ctx.toast(t!("Steam Cloud: {error}", error = i18n::tr_dyn(e)));
                 }

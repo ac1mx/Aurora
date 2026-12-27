@@ -282,6 +282,11 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
             width,
         );
         y += 34.0 * s;
+        if let Some(path) = report.as_ref().and_then(|r| r.blocked.first()) {
+            let note = t!("Steam Cloud can't sync {path}: it's a link or can't be read. Saves in it stay on this PC only.", path = path);
+            paint::line(ui.painter(), pos2(left + 4.0 * s, y), Align2::LEFT_TOP, &note, w::font(18.0 * s), f.t.away, width);
+            y += 34.0 * s;
+        }
 
         if let Some(g) = &installed {
             let cloud_locked = syncing || op_busy;
