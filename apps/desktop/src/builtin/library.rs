@@ -4423,7 +4423,8 @@ fn has_game_manifest(libraries: &[PathBuf], id: AppId) -> bool {
     libraries.iter().any(|lib| lib.join("steamapps").join(&manifest).try_exists().unwrap_or(true))
 }
 
-/// Is the game queued, or being downloaded or updated (not just verified)?
+/// Is the game known to be queued, or being downloaded or updated (not just
+/// verified)? Not for sure: a download that just began doesn't show yet.
 fn download_pending(ctx: &Ctx, id: AppId) -> bool {
     ctx.state.download_queue.contains(&id)
         || ctx.state.downloads.get(&id).is_some_and(|d| !d.verifying() && !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed))
@@ -7135,7 +7136,7 @@ impl Library {
         if self.uninstalling.contains_key(&id) || self.uninstall_blocked(ctx, id).is_some() {
             return false;
         }
-        let waits = download_pending(ctx, id);
+        let pending = download_pending(ctx, id);
         self.launch_after_update.remove(&id);
         self.shortcut_after_install.remove(&id);
         // Also when nothing shows: one left from the last run may still wait
@@ -7149,12 +7150,12 @@ impl Library {
             result: Arc::new(Mutex::new(None)),
         };
         self.uninstalling.insert(id, job);
-        if waits {
-            ctx.toast(t!("Stopping the download…"));
-        } else {
+        // Wait even when no download shows: one that just left the queue is
+        // only reported half a second later. Signed out, nobody answers.
+        if ctx.state.phase != client::state::Phase::LoggedIn {
             self.delete_files(id);
-            ctx.toast(t!("Uninstalling…"));
         }
+        ctx.toast(if pending { t!("Stopping the download…") } else { t!("Uninstalling…") });
         true
     }
 

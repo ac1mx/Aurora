@@ -489,10 +489,38 @@ fn uninstalling_waits_until_the_engine_let_go_of_the_download() {
     assert_eq!(w.toasts, ["Stopping the download…"], "not \"ready to play\"");
     // The engine answers the cancel too.
     w.send(Event::DownloadRemoved { app_id: 20 });
-    // No download that the app knows of: no waiting.
+    // No download that the app knows of: the engine has the last word.
+    w.toasts.clear();
     assert!(w.uninstall(30));
+    assert_eq!(w.toasts, ["Uninstalling…"]);
     assert_eq!(cancels(&w.sent()), 1, "one from the last run mustn't come back");
+    assert!(!w.deleted(30));
+    w.send(Event::DownloadRemoved { app_id: 30 });
     assert!(w.deleted(30));
+}
+
+#[test]
+fn uninstalling_waits_for_a_download_that_only_just_began() {
+    let mut w = World::new("uninstall-began", &[10]);
+    w.check(&[(10, 6)]);
+    w.send(Event::DownloadQueue(vec![10]));
+    // Out of the queue and running, but its first progress isn't here yet.
+    w.send(Event::DownloadQueue(vec![]));
+    w.toasts.clear();
+    assert!(w.uninstall(10));
+    assert_eq!(cancels(&w.sent()), 1);
+    assert!(!w.deleted(10));
+    w.send(Event::DownloadFinished { app_id: 10, result: Err("cancelled".into()) });
+    assert!(w.deleted(10));
+    assert_eq!(w.toasts, ["Uninstalling…"], "not \"Download failed\"");
+}
+
+#[test]
+fn uninstalling_while_signed_out_doesnt_wait_for_an_answer() {
+    let mut w = World::new("uninstall-signed-out", &[10]);
+    w.send(Event::LoggedOut { reason: String::new() });
+    assert!(w.uninstall(10));
+    assert!(w.deleted(10));
 }
 
 #[test]
