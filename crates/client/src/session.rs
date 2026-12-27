@@ -705,6 +705,20 @@ struct Online {
     prefix_setups: std::collections::HashSet<AppId>,
 }
 
+/// The session is over: its download stops too, with its files kept for the
+/// next sign-in (the saved list has it).
+impl Drop for Online {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if let Some((_, p)) = &self.active
+            && !p.cancel.load(Relaxed)
+        {
+            p.keep.store(true, Relaxed);
+            p.cancel.store(true, Relaxed);
+        }
+    }
+}
+
 /// Seconds before reconnect attempt `n` (1, 2, …), like Steam: quick at
 /// first, then at most once a minute.
 fn backoff(attempt: u32) -> u32 {
@@ -824,7 +838,7 @@ async fn online(
         persona_state: starting_status(startup_status(), store::find(&account.account_name).and_then(|a| a.persona_state)),
         unconnected_play: HashMap::new(),
         auto_paused: false,
-        auto_downloads: true,
+        auto_downloads: AUTO_DOWNLOADS.load(std::sync::atomic::Ordering::Relaxed),
         gate: Default::default(),
         cache_dirty: false,
         cache_saved: std::time::Instant::now(),
@@ -2224,6 +2238,14 @@ pub fn set_startup_status(s: Option<PersonaState>) {
 
 fn startup_status() -> Option<PersonaState> {
     *STARTUP_STATUS.lock().unwrap()
+}
+
+/// The "Automatic updates" setting, for sessions that start later: a command
+/// sent before the sign-in is dropped.
+static AUTO_DOWNLOADS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub(crate) fn set_auto_downloads(on: bool) {
+    AUTO_DOWNLOADS.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 fn starting_status(setting: Option<PersonaState>, last: Option<PersonaState>) -> PersonaState {
@@ -5993,6 +6015,23 @@ mod reorder_tests {
         assert!(!d.ended());
         assert_eq!((d.active().map(|a| a.0), d.queue()), (Some(4), vec![]));
         std::fs::remove_dir_all(library).unwrap();
+    }
+
+    #[tokio::test]
+    async fn signing_out_stops_the_download_and_keeps_its_files() {
+        use std::sync::atomic::Ordering::Relaxed;
+        for cancelled in [false, true] {
+            let mut d = Downloads::new(9_000_000_017);
+            d.add(1);
+            let p = d.st.active.as_ref().unwrap().1.clone();
+            if cancelled {
+                d.st.cancel_download(1, &d.sink);
+            }
+            assert_eq!(on_disk(&d).is_empty(), cancelled);
+            drop(d);
+            assert!(p.cancel.load(Relaxed));
+            assert_eq!(p.keep.load(Relaxed), !cancelled, "one the player cancelled is still cleaned up");
+        }
     }
 
     #[tokio::test]

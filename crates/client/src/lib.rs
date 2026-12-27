@@ -900,6 +900,9 @@ impl Client {
     }
 
     pub fn send(&self, cmd: Command) {
+        if let Command::SetAutoDownloads(on) = cmd {
+            session::set_auto_downloads(on);
+        }
         let _ = self.tx.send(cmd);
     }
 }

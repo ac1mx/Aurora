@@ -867,7 +867,7 @@ impl Library {
             let (icon, color) = if r.healthy() { (icons::CHECK, t.play) } else { (icons::WARNING, t.away) };
             ui.label(w::text_semibold(format!("{icon}  {}", t!("Last check: {ok} of {total} files OK", ok = r.ok, total = r.files)), 14.0, color));
             if !r.healthy() && w::button(ui, t, Some(icons::DOWNLOAD), t!("Repair now"), w::Kind::Primary, w::Size::Sm).clicked() {
-                self.queue_install(ctx, app, Some(g.library.clone()));
+                self.queue_download(ctx, app, Some(g.library.clone()), String::new(), true);
             }
         }
         ui.add_space(14.0);
