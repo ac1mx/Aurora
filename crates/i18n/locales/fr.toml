@@ -1290,6 +1290,8 @@
 "Remove Aurora from this PC?" = "Supprimer Aurora de ce PC ?"
 "Installed games stay where they are." = "Les jeux installés restent où ils sont."
 "Also delete my settings, saved sign-ins and caches" = "Supprimer aussi mes paramètres, connexions enregistrées et caches"
+"Installed games and local saves are kept." = "Les jeux installés et les sauvegardes locales sont conservés."
+"Your installed games and saves were kept in {path}" = "Les jeux installés et les sauvegardes ont été conservés dans {path}"
 "INSTALL LOCATION" = "EMPLACEMENT D'INSTALLATION"
 "Desktop shortcut" = "Raccourci sur le bureau"
 "Start menu shortcut" = "Raccourci dans le menu Démarrer"

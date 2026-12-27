@@ -49,6 +49,9 @@ pub struct Progress {
     pub file: String,
     /// What happened so far, for "Show details" (like Steam's setup).
     pub log: Vec<String>,
+    /// Uninstalling with "delete my settings": folders with games or saves,
+    /// which stayed.
+    pub kept: Vec<PathBuf>,
     /// Bytes unpacked / total (the updater shows "x of y KB").
     pub bytes: (u64, u64),
     pub done: bool,
@@ -177,7 +180,8 @@ pub fn install(opts: &Options, p: &Shared, wait: Duration) -> Result<(), String>
     Ok(())
 }
 
-/// Remove the app. `data`: also delete settings, saved sign-ins and caches.
+/// Remove the app. `data`: also delete settings, saved sign-ins and caches
+/// (never installed games or local saves).
 pub fn uninstall(dir: &Path, data: bool, p: &Shared) -> Result<(), String> {
     set(p, |g| g.file = i18n::tr_dyn("Waiting for Aurora to close…"));
     wait_unlocked(&dir.join(APP_EXE), Duration::from_secs(20))?;
@@ -206,9 +210,16 @@ pub fn uninstall(dir: &Path, data: bool, p: &Shared) -> Result<(), String> {
             g.fraction = 0.7;
             g.file = i18n::tr_dyn("Removing your settings…");
         });
+        let mut kept = Vec::new();
         for d in data_dirs() {
-            let _ = std::fs::remove_dir_all(d);
+            if remove_data(&d, &mut kept) {
+                log(p, format!("Delete folder: {}", d.display()));
+            }
         }
+        for k in &kept {
+            log(p, format!("Keep games and saves: {}", k.display()));
+        }
+        set(p, |g| g.kept = kept);
     }
     // This program can't delete itself while running: a short-lived helper
     // removes uninstall.exe and deletes `dir` ONLY if it is now empty.
@@ -368,6 +379,59 @@ fn data_dirs() -> Vec<PathBuf> {
     // %APPDATA%\SteamInRust and %LOCALAPPDATA%\SteamInRust (the program
     // itself is in %LOCALAPPDATA%\Programs, a different folder).
     ["APPDATA", "LOCALAPPDATA"].iter().filter_map(|v| std::env::var_os(v)).map(|b| PathBuf::from(b).join("SteamInRust")).collect()
+}
+
+/// Folders inside the app's data that hold games or saves, by the names Steam
+/// gives them. Without a Steam install Aurora keeps a library of its own in
+/// its data folder (`local::own_root`), and `cloud-backups` has the saves a
+/// sync replaced.
+const USER_CONTENT: &[&str] = &["steamapps", "userdata", "cloud-backups"];
+
+/// Delete a data folder except for games and saves, which are added to
+/// `kept`. True when nothing of it is left. Links are removed, not followed.
+fn remove_data(dir: &Path, kept: &mut Vec<PathBuf>) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(dir) else { return false };
+    if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+    for e in entries.flatten() {
+        let path = e.path();
+        let Ok(m) = std::fs::symlink_metadata(&path) else { continue };
+        let link = is_symlink_or_reparse(&m);
+        let name = e.file_name();
+        if USER_CONTENT.iter().any(|n| name.eq_ignore_ascii_case(n)) && (link || holds_files(&path)) {
+            kept.push(path);
+        } else if name.eq_ignore_ascii_case("depotcache") && holds_files(&dir.join("steamapps")) {
+            // Needed to verify the games that stay.
+        } else if !link && m.is_dir() {
+            remove_data(&path, kept);
+        } else if std::fs::remove_file(&path).is_err() {
+            // A folder link, or a read-only file.
+            if std::fs::remove_dir(&path).is_err() && !link {
+                let mut perms = m.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                let _ = std::fs::set_permissions(&path, perms);
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+    // Only goes when it's empty by now.
+    std::fs::remove_dir(dir).is_ok()
+}
+
+/// Any file in here? What can't be read counts as one.
+fn holds_files(path: &Path) -> bool {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) => return e.kind() != std::io::ErrorKind::NotFound,
+    };
+    if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir(path) else { return true };
+    entries.into_iter().any(|e| e.map_or(true, |e| holds_files(&e.path())))
 }
 
 /// Write `data` to `path` safely without following or truncating pre-existing
@@ -1015,6 +1079,48 @@ mod tests {
         });
         assert!(result.unwrap_err().contains("restore failed"));
         assert_eq!(std::fs::read(exe.with_extension("probe")).unwrap(), b"working");
+    }
+
+    #[test]
+    fn deleting_settings_keeps_installed_games_and_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("SteamInRust");
+        let put = |rel: &str| {
+            let p = app.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"x").unwrap();
+            p
+        };
+        let stay = [
+            "SteamInRust/data/Steam/steamapps/appmanifest_1145360.acf",
+            "SteamInRust/data/Steam/steamapps/common/Hades/hades.exe",
+            "SteamInRust/data/Steam/userdata/1/1145360/remote/save.sav",
+            "SteamInRust/data/Steam/depotcache/1_2.manifest",
+            "SteamInRust/config/cloud-backups/10/1/a.sav",
+        ]
+        .map(put);
+        let gone = ["SteamInRust/config/accounts.json", "SteamInRust/data/app.ron", "SteamInRust/cache/images/a.png", "SteamInRust/data/Steam/config/config.vdf"].map(put);
+        let mut perms = std::fs::metadata(&gone[0]).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&gone[0], perms).unwrap();
+
+        let mut kept = Vec::new();
+        assert!(!remove_data(&app, &mut kept));
+        for f in &stay {
+            assert!(f.is_file(), "{} was deleted", f.display());
+        }
+        for f in &gone {
+            assert!(!f.exists(), "{} stayed", f.display());
+        }
+        assert!(!app.join("SteamInRust/cache").exists());
+        assert_eq!(kept.len(), 3, "{kept:?}");
+
+        // No games: an empty library folder isn't worth keeping.
+        let empty = dir.path().join("empty");
+        std::fs::create_dir_all(empty.join("data/Steam/steamapps")).unwrap();
+        let mut kept = Vec::new();
+        assert!(remove_data(&empty, &mut kept));
+        assert!(!empty.exists() && kept.is_empty());
     }
 
     #[cfg(windows)]

@@ -1389,6 +1389,8 @@
 "Remove Aurora from this PC?" = "Удалить Aurora с этого компьютера?"
 "Installed games stay where they are." = "Установленные игры останутся на месте."
 "Also delete my settings, saved sign-ins and caches" = "Также удалить мои настройки, сохранённые входы и кэш"
+"Installed games and local saves are kept." = "Установленные игры и локальные сохранения остаются."
+"Your installed games and saves were kept in {path}" = "Установленные игры и сохранения остались в {path}"
 "INSTALL LOCATION" = "ПАПКА УСТАНОВКИ"
 "Desktop shortcut" = "Ярлык на рабочем столе"
 "Start menu shortcut" = "Ярлык в меню «Пуск»"
