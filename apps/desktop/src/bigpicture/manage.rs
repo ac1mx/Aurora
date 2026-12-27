@@ -689,12 +689,14 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                 220.0 * s,
                 Some(icons::TRASH),
                 t!("Uninstall"),
-                if op_busy { Kind::Muted } else { Kind::Danger },
+                if snap.uninstall_blocked.is_some() { Kind::Muted } else { Kind::Danger },
                 None,
             );
             if cancel.activated {
                 bp.manage.confirm_uninstall = false;
-            } else if confirm.activated && !op_busy {
+            } else if confirm.activated && let Some(why) = snap.uninstall_blocked {
+                f.actions.push(extensions::Action::Toast(why.into()));
+            } else if confirm.activated {
                 let ctx = ui.ctx().clone();
                 let started = with_library(f.app, f.actions, |lib, cx| {
                     lib.start_uninstall_bg(cx, ctx, g.clone(), name.clone())
@@ -706,7 +708,27 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                 }
             }
             y = panel.bottom() + 20.0 * s;
+        } else if snap.uninstall_waits {
+            paint::line(ui.painter(), pos2(left, y), Align2::LEFT_TOP, t!("Stopping the download before uninstalling…"), w::font(18.0 * s), f.t.text_dim, width);
+            y += 34.0 * s;
+            let (_, keep) = button(
+                bp,
+                ui,
+                f,
+                Id::unique(("bp-manage-uninst-keep", id)),
+                pos2(left, y),
+                260.0 * s,
+                Some(icons::X),
+                t!("Keep the game"),
+                Kind::Secondary,
+                None,
+            );
+            if keep.activated {
+                with_library(f.app, f.actions, |lib, cx| lib.cancel_uninstall(cx, id));
+            }
+            y += 90.0 * s;
         } else {
+            let blocked = snap.uninstalling || snap.uninstall_blocked.is_some();
             let label = if running {
                 t!("Close the game first.")
             } else if snap.uninstalling {
@@ -723,10 +745,12 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                 260.0 * s,
                 Some(icons::TRASH),
                 label,
-                if op_busy { Kind::Muted } else { Kind::Danger },
+                if blocked { Kind::Muted } else { Kind::Danger },
                 None,
             );
-            if hit.activated && !op_busy {
+            if hit.activated && let Some(why) = snap.uninstall_blocked {
+                f.actions.push(extensions::Action::Toast(why.into()));
+            } else if hit.activated && !blocked {
                 bp.manage.confirm_uninstall = true;
                 bp.focus.current = Some(Id::unique(("bp-manage-uninst-cancel", id)));
             }

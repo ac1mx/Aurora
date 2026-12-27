@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct InstallRequest {
     pub app_id: AppId,
     /// Library folder (the one that contains `steamapps`).
@@ -32,6 +32,18 @@ pub struct InstallRequest {
     /// verify). An update leaves unchanged files that are still there alone.
     #[serde(default)]
     pub repair: bool,
+}
+
+impl InstallRequest {
+    /// This request replaces `old`, which hasn't finished: what only that one
+    /// said still holds. (A plain update doesn't ask for a repair or a build,
+    /// but doesn't call either off.)
+    pub(crate) fn carry_over(&mut self, old: &InstallRequest) {
+        self.repair |= old.repair;
+        if self.platform.is_empty() {
+            self.platform = old.platform.clone();
+        }
+    }
 }
 
 /// The build an install or update downloads: the one asked for, else the

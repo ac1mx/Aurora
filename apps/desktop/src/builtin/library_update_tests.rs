@@ -398,3 +398,199 @@ fn the_pause_notice_follows_each_games_choice() {
     // The engine does the pausing; nothing left to resume from here.
     assert!(!w.sent().iter().any(|c| matches!(c, Command::PauseDownload { .. } | Command::ResumeDownload { .. })));
 }
+
+#[test]
+fn applying_a_choice_to_a_running_download_doesnt_cancel_it_first() {
+    let mut w = World::new("apply", &[10]);
+    w.check(&[(10, 6)]);
+    w.downloading(10, DownloadPhase::Downloading);
+    w.sent();
+    w.settings(10, |s| drop(s.disabled_dlc.insert(11)));
+    let root = w.root.clone();
+    w.call(|lib, cx| lib.apply_game_changes(cx, 10, root));
+    // The engine restarts it by itself; a cancel would forget a repair.
+    assert!(matches!(&w.sent()[..], [Command::Install(r)] if r.skip_dlc == [11]));
+}
+
+#[test]
+fn a_game_the_account_doesnt_have_just_starts() {
+    let mut w = World::new("not-owned", &[10, 20]);
+    w.local.games[0].state = InstallState::UpdateRequired;
+    w.send(Event::UpdateWindow { open: true });
+    w.check(&[(20, 5)]);
+    assert!(w.auto().is_empty());
+    assert_eq!(w.call(|lib, cx| lib.main_action(cx, 10)), MainAction::Play);
+    assert!(w.call(|lib, cx| lib.games_needing_update(cx)).is_empty());
+    w.call(|lib, cx| lib.run_main_action(cx, 10));
+    let sent = w.sent();
+    assert_eq!(launched(&sent), [10], "the first time");
+    assert!(!sent.iter().any(|c| matches!(c, Command::Install(_))));
+    // In the library after all: the update is offered.
+    w.check(&[(10, 5), (20, 5)]);
+    assert_eq!(w.auto(), [10]);
+}
+
+impl World {
+    /// The player confirms the uninstall. Was anything started?
+    fn uninstall(&mut self, id: AppId) -> bool {
+        let g = self.local.games.iter().find(|g| g.app_id == id).unwrap().clone();
+        std::fs::create_dir_all(&g.install_dir).unwrap();
+        std::fs::write(g.install_dir.join("game.bin"), "x").unwrap();
+        let name = g.name.clone();
+        self.call(|lib, cx| lib.start_uninstall_bg(cx, egui::Context::default(), g, name))
+    }
+
+    /// Deleted, once a deletion had the time to run.
+    fn deleted(&mut self, id: AppId) -> bool {
+        let gone = |w: &Self| !w.root.join(format!("steamapps/appmanifest_{id}.acf")).exists();
+        for _ in 0..200 {
+            if !self.call(|lib, _| lib.uninstalling.get(&id).is_some_and(|j| j.waiting.is_none() && j.result.lock().unwrap().is_none())) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(gone(self), !self.root.join(format!("steamapps/common/{id}")).exists());
+        gone(self)
+    }
+}
+
+fn cancels(commands: &[Command]) -> usize {
+    commands.iter().filter(|c| matches!(c, Command::CancelDownload { .. })).count()
+}
+
+#[test]
+fn uninstalling_waits_until_the_engine_let_go_of_the_download() {
+    let mut w = World::new("uninstall", &[10, 20, 30]);
+    w.check(&[(10, 6), (20, 6), (30, 5)]);
+    w.send(Event::DownloadQueue(vec![10, 20]));
+    w.sent();
+    // Queued.
+    assert!(w.uninstall(10));
+    assert_eq!(cancels(&w.sent()), 1);
+    assert_eq!(w.toasts, ["Stopping the download…"]);
+    assert_eq!(w.call(|lib, cx| lib.main_action(cx, 10)), MainAction::Uninstalling);
+    assert!(!w.uninstall(10), "once");
+    // The queue without it isn't the answer: it may be running now.
+    w.send(Event::DownloadQueue(vec![20]));
+    assert!(!w.deleted(10));
+    w.send(Event::DownloadRemoved { app_id: 10 });
+    assert!(w.deleted(10));
+    // Running, with the player waiting to play it.
+    w.send(Event::DownloadQueue(vec![]));
+    w.downloading(20, DownloadPhase::Downloading);
+    w.call(|lib, cx| lib.launch_or_notice(cx, 20, PathBuf::new(), Default::default()));
+    w.toasts.clear();
+    assert!(w.uninstall(20));
+    assert!(!w.deleted(20));
+    // It was done at that very moment.
+    w.send(Event::DownloadFinished { app_id: 20, result: Ok(String::new()) });
+    assert!(w.deleted(20));
+    assert!(launched(&w.sent()).is_empty());
+    assert_eq!(w.toasts, ["Stopping the download…"], "not \"ready to play\"");
+    // The engine answers the cancel too.
+    w.send(Event::DownloadRemoved { app_id: 20 });
+    // No download that the app knows of: the engine has the last word.
+    w.toasts.clear();
+    assert!(w.uninstall(30));
+    assert_eq!(w.toasts, ["Uninstalling…"]);
+    assert_eq!(cancels(&w.sent()), 1, "one from the last run mustn't come back");
+    assert!(!w.deleted(30));
+    w.send(Event::DownloadRemoved { app_id: 30 });
+    assert!(w.deleted(30));
+}
+
+#[test]
+fn uninstalling_waits_for_a_download_that_only_just_began() {
+    let mut w = World::new("uninstall-began", &[10]);
+    w.check(&[(10, 6)]);
+    w.send(Event::DownloadQueue(vec![10]));
+    // Out of the queue and running, but its first progress isn't here yet.
+    w.send(Event::DownloadQueue(vec![]));
+    w.toasts.clear();
+    assert!(w.uninstall(10));
+    assert_eq!(cancels(&w.sent()), 1);
+    assert!(!w.deleted(10));
+    w.send(Event::DownloadFinished { app_id: 10, result: Err("cancelled".into()) });
+    assert!(w.deleted(10));
+    assert_eq!(w.toasts, ["Uninstalling…"], "not \"Download failed\"");
+}
+
+#[test]
+fn uninstalling_while_signed_out_doesnt_wait_for_an_answer() {
+    let mut w = World::new("uninstall-signed-out", &[10]);
+    w.send(Event::LoggedOut { reason: String::new() });
+    assert!(w.uninstall(10));
+    assert!(w.deleted(10));
+}
+
+#[test]
+fn a_waiting_uninstall_ends_with_the_session_or_the_players_mind() {
+    let mut w = World::new("uninstall-off", &[10]);
+    w.check(&[(10, 6)]);
+    let start = |w: &mut World| {
+        w.downloading(10, DownloadPhase::Downloading);
+        assert!(w.uninstall(10));
+        w.sent();
+        w.toasts.clear();
+    };
+    // Play doesn't start what is about to be deleted.
+    start(&mut w);
+    w.call(|lib, cx| lib.launch_or_notice(cx, 10, PathBuf::new(), Default::default()));
+    assert!(w.sent().is_empty());
+    assert_eq!(w.toasts, ["Game 10 is being uninstalled."]);
+    // Offline for a moment: the engine still answers.
+    w.send(Event::Link(Link::Offline));
+    assert!(w.call(|lib, _| lib.uninstall_waits(10)));
+    w.send(Event::Link(Link::Online));
+    // Kept.
+    w.call(|lib, cx| lib.cancel_uninstall(cx, 10));
+    w.send(Event::DownloadFinished { app_id: 10, result: Err("cancelled".into()) });
+    assert!(!w.deleted(10));
+    // Updated after all.
+    start(&mut w);
+    let root = w.root.clone();
+    w.call(|lib, cx| lib.queue_update_game(cx, 10, root));
+    assert!(matches!(&w.sent()[..], [Command::Install(_)]));
+    w.send(Event::DownloadFinished { app_id: 10, result: Ok(String::new()) });
+    assert!(!w.deleted(10));
+    // Signed out.
+    start(&mut w);
+    w.send(Event::LoggedOut { reason: String::new() });
+    assert_eq!(w.toasts, ["Game 10 stays installed. Only its download was cancelled."]);
+    w.send(Event::LoggedIn { steam_id: 2, account: "other".into() });
+    w.send(Event::DownloadRemoved { app_id: 10 });
+    assert!(!w.deleted(10));
+}
+
+#[test]
+fn a_game_whose_files_are_in_use_isnt_uninstalled() {
+    let mut w = World::new("uninstall-busy", &[10]);
+    let blocked = |w: &mut World| {
+        let why = w.call(|lib, cx| lib.uninstall_blocked(cx, 10));
+        assert_eq!(!w.uninstall(10), why.is_some());
+        why.is_some()
+    };
+    w.send(Event::MoveProgress { app_id: 10, done_bytes: 1, total_bytes: 2 });
+    assert!(blocked(&mut w));
+    w.state.moving.clear();
+    w.send(Event::BackupProgress { app_id: 10, done_bytes: 1, total_bytes: 2 });
+    assert!(blocked(&mut w));
+    w.state.backing_up.clear();
+    w.downloading(10, DownloadPhase::Verifying);
+    assert!(blocked(&mut w));
+    w.state.downloads.clear();
+    w.send(Event::CloudSyncing { app_id: 10 });
+    assert!(blocked(&mut w));
+    w.state.cloud_syncing.clear();
+    w.send(Event::GameStarted { app_id: 10 });
+    assert!(blocked(&mut w));
+    assert!(w.sent().iter().all(|c| !matches!(c, Command::CancelDownload { .. })));
+    w.send(Event::GameStopped { app_id: 10 });
+    // Began while the download was being stopped.
+    w.downloading(10, DownloadPhase::Downloading);
+    assert!(w.uninstall(10));
+    w.send(Event::GameStarted { app_id: 10 });
+    w.send(Event::DownloadFinished { app_id: 10, result: Err("cancelled".into()) });
+    assert!(!w.deleted(10));
+    assert!(!w.call(|lib, _| lib.uninstalling.contains_key(&10)));
+}

@@ -878,6 +878,7 @@ pub fn spawn(rt: &tokio::runtime::Handle, local: &local::LocalState, sink: clien
                     }
                     sink(Event::PrivateApps { steam_id, apps: private_apps.clone() });
                 }
+                Command::CancelDownload { app_id } => sink(Event::DownloadFinished { app_id, result: Err("cancelled".into()) }),
                 Command::DownloadPolicy(p) => sink(Event::UpdateWindow { open: p.window_open(client::update_policy::local_hour()) }),
                 _ => {}
             }
