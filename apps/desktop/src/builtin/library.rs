@@ -474,6 +474,10 @@ impl Extension for Library {
                         }
                         ctx.act(extensions::Action::ReloadLocal);
                     }
+                    Err(e) if e.starts_with(local::manage::NO_PREFIX_LINKS) => {
+                        let path = &e[local::manage::NO_PREFIX_LINKS.len()..];
+                        ctx.toast(t!("That drive's file system can't hold this game's Proton prefix (its Windows saves and settings), so nothing was moved. Choose another drive, or first move this folder away if you don't need it: {path}", path = path));
+                    }
                     Err(e) => match e.strip_suffix(local::manage::SHARED_FOLDER) {
                         Some(other) => ctx.toast(t!("{other} is installed in the same folder and would stop working. Uninstall it first, or leave this game where it is.", other = other)),
                         None => ctx.toast(i18n::tr_dyn(e)),

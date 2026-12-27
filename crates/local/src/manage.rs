@@ -227,6 +227,10 @@ pub fn verify(steam_root: &Path, game: &InstalledGame, progress: &Progress) -> V
 /// shared folder away from it (so a UI can translate it).
 pub const SHARED_FOLDER: &str = " is installed in the same folder and would stop working. Uninstall it first, or leave this game where it is.";
 
+/// Start of the error for a move to a drive without symbolic links (exFAT),
+/// which a Proton prefix needs. The prefix's folder follows.
+pub const NO_PREFIX_LINKS: &str = "That drive's file system can't hold this game's Proton prefix (its Windows saves and settings), so nothing was moved. Choose another drive, or first move this folder away if you don't need it: ";
+
 /// Another game installed in the same folder (Half-Life and Counter-Strike
 /// share `common/Half-Life`): its name. Reads the library's manifests.
 pub fn shares_folder_with(game: &InstalledGame) -> Option<String> {
@@ -1208,6 +1212,9 @@ struct PrefixMove {
     /// A prefix already at `dst`, from an earlier stay there, gets this name.
     aside: Option<PathBuf>,
     bytes: u64,
+    /// It is a link or has links in it (one that was only created, as for
+    /// native games in the Steam Linux Runtime, has none).
+    has_links: bool,
 }
 
 impl PrefixMove {
@@ -1243,8 +1250,26 @@ impl PrefixMove {
             let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
             (0..).map(|n| dst_compat.join(format!("{}.old-{}", game.app_id, now + n))).find(|p| fs::symlink_metadata(p).is_err()).expect("endless")
         });
-        let bytes = if link.is_some() { 0 } else { prefix_size(&src)? };
-        Ok(Some(Self { src, dst, link, aside, bytes }))
+        let (bytes, has_links) = if link.is_some() { (0, true) } else { prefix_size(&src)? };
+        Ok(Some(Self { src, dst, link, aside, bytes, has_links }))
+    }
+
+    /// Fail now rather than after copying the whole game when `dst`'s file
+    /// system has no links, or not with a name like Wine's `c:`.
+    fn check_links(&self, symlink: impl Fn(&Path, &Path) -> std::io::Result<()>) -> Result<(), String> {
+        if !self.has_links {
+            return Ok(());
+        }
+        let probe = self.dst.with_file_name(format!(".aurora-move-probe-{}", next_temp_tag()));
+        fs::create_dir(&probe).map_err(|e| format!("could not create {}: {e}", probe.display()))?;
+        let link = probe.join("c:");
+        let made = symlink(Path::new("../drive_c"), &link);
+        let _ = fs::remove_file(&link);
+        let _ = fs::remove_dir(&probe);
+        made.map_err(|e| {
+            tracing::warn!("no links in {}: {e}", self.dst.display());
+            format!("{NO_PREFIX_LINKS}{}", self.src.display())
+        })
     }
 
     fn can_rename(&self) -> bool {
@@ -1309,14 +1334,22 @@ fn symlink(target: &Path, link: &Path) -> std::io::Result<()> {
     }
 }
 
-fn prefix_size(dir: &Path) -> Result<u64, String> {
-    let mut total = 0u64;
+/// Bytes in its files, and whether it has links.
+fn prefix_size(dir: &Path) -> Result<(u64, bool), String> {
+    let (mut total, mut links) = (0u64, false);
     for e in fs::read_dir(dir).map_err(|e| format!("could not read {}: {e}", dir.display()))? {
         let e = e.map_err(|e| format!("could not read {}: {e}", dir.display()))?;
         let m = e.metadata().map_err(|err| format!("could not inspect {}: {err}", e.path().display()))?;
-        total += if m.is_dir() { prefix_size(&e.path())? } else if m.is_file() { m.len() } else { 0 };
+        links |= m.file_type().is_symlink();
+        if m.is_dir() {
+            let (size, inner) = prefix_size(&e.path())?;
+            total += size;
+            links |= inner;
+        } else if m.is_file() {
+            total += m.len();
+        }
     }
-    Ok(total)
+    Ok((total, links))
 }
 
 /// Copy a prefix: files checked by hash, links as links, permissions and
@@ -1343,7 +1376,11 @@ fn copy_prefix(src: &Path, dst: &Path, progress: &Progress, buf: &mut [u8]) -> R
             }
         }
     }
-    fs::set_permissions(dst, meta.permissions()).map_err(|e| format!("could not set permissions on {}: {e}", dst.display()))
+    match fs::set_permissions(dst, meta.permissions()) {
+        // Our own new folder: only a file system without permissions says no.
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Ok(()),
+        r => r.map_err(|e| format!("could not set permissions on {}: {e}", dst.display())),
+    }
 }
 
 /// Move an installed game (plus its manifest, any workshop content and its
@@ -1481,10 +1518,20 @@ fn move_game_impl(game: &InstalledGame, dst_library: &Path, progress: &Progress,
     {
         return Err(format!("Not enough free space in destination library (need {total_bytes} bytes, {avail} available)."));
     }
+    if let Some(p) = &prefix {
+        p.check_links(symlink)?;
+    }
 
     let staged = StagedInstall::new(&targets, "move", game.app_id, src.ws_content.is_some(), src.ws_acf.is_some());
     let stage_prefix = targets.dst_steamapps.join("compatdata").join(format!(".aurora-move-pfx-{}-{}", game.app_id, next_temp_tag()));
     let stage_res = (|| -> Result<(), String> {
+        // First: it is small, and the part a file system may not be able to hold.
+        if let Some(p) = &prefix
+            && p.link.is_none()
+        {
+            copy_prefix(&p.src, &stage_prefix, progress, &mut vec![0u8; IO_BUF_BYTES])?;
+        }
+
         fs::create_dir(&staged.stage_game).map_err(|e| format!("could not create staging dir {}: {e}", staged.stage_game.display()))?;
         copy_walked_tree(&game.install_dir, &staged.stage_game, &src.game_tree, progress)?;
 
@@ -1498,11 +1545,6 @@ fn move_game_impl(game: &InstalledGame, dst_library: &Path, progress: &Progress,
         }
         write_bytes_new_verified(&staged.stage_manifest, &src.manifest_bytes)?;
         progress.done_bytes.fetch_add(src.manifest_bytes.len() as u64, Ordering::Relaxed);
-        if let Some(p) = &prefix
-            && p.link.is_none()
-        {
-            copy_prefix(&p.src, &stage_prefix, progress, &mut vec![0u8; IO_BUF_BYTES])?;
-        }
 
         if progress.cancel.load(Ordering::Relaxed) {
             return Err("Operation cancelled.".into());
@@ -2644,6 +2686,29 @@ mod tests {
             }
             let _ = fs::remove_dir_all(&root);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_drive_without_links_is_noticed_before_copying() {
+        let root = temp_root("prefix-nolinks");
+        let (lib1, lib2) = (root.join("lib1"), root.join("lib2"));
+        let compat = lib2.join("steamapps/compatdata");
+        fs::create_dir_all(&compat).unwrap();
+        let game = make_test_game(&lib1, 620, "Portal 2", "Portal 2", false);
+        let no_links = |_: &Path, _: &Path| Err(std::io::ErrorKind::PermissionDenied.into());
+
+        // Created for a native game, never used by Wine: fits anywhere.
+        let old = lib1.join("steamapps/compatdata/620");
+        fs::create_dir_all(&old).unwrap();
+        PrefixMove::find(&game, &lib2.join("steamapps")).unwrap().unwrap().check_links(no_links).unwrap();
+
+        make_prefix(&lib1, 620, "current");
+        let prefix = PrefixMove::find(&game, &lib2.join("steamapps")).unwrap().unwrap();
+        assert_eq!(prefix.check_links(no_links).unwrap_err(), format!("{NO_PREFIX_LINKS}{}", old.display()));
+        prefix.check_links(symlink).unwrap();
+        assert_eq!(fs::read_dir(&compat).unwrap().count(), 0, "the probe is gone");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[cfg(unix)]

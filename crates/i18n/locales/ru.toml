@@ -2149,6 +2149,7 @@
 "{name} moved to {path}" = "{name} перемещена в {path}"
 "{name} already had a Proton prefix there. It was kept as {path}" = "У {name} там уже был префикс Proton. Он сохранён как {path}"
 "{other} is installed in the same folder and would stop working. Uninstall it first, or leave this game where it is." = "{other} установлена в той же папке и перестанет работать. Сначала удалите её или оставьте эту игру на месте."
+"That drive's file system can't hold this game's Proton prefix (its Windows saves and settings), so nothing was moved. Choose another drive, or first move this folder away if you don't need it: {path}" = "Файловая система этого диска не может хранить префикс Proton этой игры (её сохранения и настройки Windows), поэтому ничего не перемещено. Выберите другой диск или сначала уберите эту папку, если она не нужна: {path}"
 "{name} backed up to {path}" = "Резервная копия {name} сохранена в {path}"
 "{name} restored to {path}" = "{name} восстановлена в {path}"
 "Moving… {pct}%" = "Перемещение… {pct}%"

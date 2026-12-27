@@ -2040,6 +2040,7 @@
 "{name} moved to {path}" = "{name} déplacé vers {path}"
 "{name} already had a Proton prefix there. It was kept as {path}" = "{name} avait déjà un préfixe Proton à cet endroit. Il a été conservé sous {path}"
 "{other} is installed in the same folder and would stop working. Uninstall it first, or leave this game where it is." = "{other} est installé dans le même dossier et ne fonctionnerait plus. Désinstallez-le d'abord ou laissez ce jeu où il est."
+"That drive's file system can't hold this game's Proton prefix (its Windows saves and settings), so nothing was moved. Choose another drive, or first move this folder away if you don't need it: {path}" = "Le système de fichiers de ce disque ne peut pas contenir le préfixe Proton de ce jeu (ses sauvegardes et réglages Windows) : rien n'a été déplacé. Choisissez un autre disque ou, si vous n'en avez pas besoin, déplacez d'abord ce dossier ailleurs : {path}"
 "{name} backed up to {path}" = "{name} sauvegardé dans {path}"
 "{name} restored to {path}" = "{name} restauré dans {path}"
 "Moving… {pct}%" = "Déplacement… {pct} %"
