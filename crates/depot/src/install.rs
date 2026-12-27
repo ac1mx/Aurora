@@ -45,6 +45,8 @@ pub struct Progress {
     pub files_done: AtomicUsize,
     pub paused: AtomicBool,
     pub cancel: AtomicBool,
+    /// Cancelled only to carry on later: unfinished files stay.
+    pub keep: AtomicBool,
     /// The download ended (done, failed or cancelled): progress updates stop.
     pub ended: AtomicBool,
     /// Bytes actually written to disk (not files found already complete),

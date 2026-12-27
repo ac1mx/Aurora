@@ -477,8 +477,9 @@ pub async fn run(
     installed.extend(kept.iter().copied());
     // A new install creates its folder; an update writes into the game's.
     let fresh = !dir.exists();
-    let report = match depot::install(cdn, &dir, jobs, progress).await {
+    let report = match depot::install(cdn, &dir, jobs, progress.clone()).await {
         Ok(r) => r,
+        Err(depot::Error::Cancelled) if progress.keep.load(Ordering::Relaxed) => return Err(depot::Error::Cancelled.to_string()),
         Err(depot::Error::Cancelled) => {
             // Unfinished files are reserved at full size: give the space back.
             remove_unfinished(&req, &dir, fresh);

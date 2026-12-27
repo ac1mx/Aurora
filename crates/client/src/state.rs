@@ -108,6 +108,9 @@ pub struct State {
     pub achievement_list: crate::read_cache::ReadCache<AppId, Result<Vec<model::Achievement>, String>, 64>,
     pub downloads: HashMap<AppId, model::DownloadStatus>,
     pub download_queue: Vec<AppId>,
+    /// The update schedule lets automatic updates start now (`None`: not
+    /// signed in, or not known yet).
+    pub update_window: Option<bool>,
     pub wishlist: Option<Vec<(AppId, u64)>>,
     pub cart: Option<Vec<model::CartLine>>,
     pub license_count: usize,
@@ -786,7 +789,14 @@ impl State {
             Event::Download(d) => {
                 self.downloads.insert(d.app_id, d.clone());
             }
-            Event::DownloadQueue(q) => self.download_queue = q.clone(),
+            Event::DownloadQueue(q) => {
+                // One that went back to the queue isn't running any more.
+                self.downloads.retain(|id, d| {
+                    d.verifying() || matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed) || !q.contains(id)
+                });
+                self.download_queue = q.clone();
+            }
+            Event::UpdateWindow { open } => self.update_window = Some(*open),
             Event::VerifyFinished { app_id, .. } => {
                 if self.downloads.get(app_id).is_some_and(|d| d.verifying()) {
                     self.downloads.remove(app_id);
@@ -1077,6 +1087,24 @@ fn merge_group(dst: &mut ChatGroup, prev: &ChatGroup, summary_only: bool) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod download_tests {
+    use super::*;
+    use model::{DownloadPhase, DownloadStatus};
+
+    #[test]
+    fn a_download_back_in_the_queue_isnt_running() {
+        let mut s = State::default();
+        for (app_id, phase) in [(1, DownloadPhase::Downloading), (2, DownloadPhase::Failed), (3, DownloadPhase::Downloading)] {
+            s.apply(&Event::Download(DownloadStatus { app_id, phase, ..Default::default() }));
+        }
+        s.apply(&Event::DownloadQueue(vec![1, 2]));
+        assert!(!s.downloads.contains_key(&1));
+        assert!(s.downloads.contains_key(&2), "its error is still shown");
+        assert!(s.downloads.contains_key(&3));
     }
 }
 

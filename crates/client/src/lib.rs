@@ -59,6 +59,7 @@ mod pics;
 mod session;
 pub mod state;
 pub mod store;
+pub mod update_policy;
 
 pub use auth::Guard;
 pub use input_config::{
@@ -333,6 +334,14 @@ pub enum Command {
     ActivateKey { key: String },
     /// Install or update a game (queued; one download runs at a time).
     Install(download::InstallRequest),
+    /// An update found by itself: starts only when the [`DownloadPolicy`]
+    /// lets automatic updates start, and is dropped otherwise.
+    ///
+    /// [`DownloadPolicy`]: update_policy::DownloadPolicy
+    AutoInstall(download::InstallRequest),
+    /// The schedule and per-game download choices. Answered with
+    /// [`Event::UpdateWindow`]; sent after sign-in and when they change.
+    DownloadPolicy(update_policy::DownloadPolicy),
     PauseDownload { app_id: AppId },
     ResumeDownload { app_id: AppId },
     CancelDownload { app_id: AppId },
@@ -538,6 +547,8 @@ impl std::fmt::Debug for Command {
             Command::CheckAchievementUnlocks { app_id, .. } => f.debug_struct("CheckAchievementUnlocks").field("app_id", app_id).finish(),
             Command::ActivateKey { .. } => f.debug_struct("ActivateKey").field("key", &"[REDACTED]").finish(),
             Command::Install(req) => f.debug_tuple("Install").field(req).finish(),
+            Command::AutoInstall(req) => f.debug_tuple("AutoInstall").field(req).finish(),
+            Command::DownloadPolicy(p) => f.debug_tuple("DownloadPolicy").field(p).finish(),
             Command::PauseDownload { app_id } => f.debug_struct("PauseDownload").field("app_id", app_id).finish(),
             Command::ResumeDownload { app_id } => f.debug_struct("ResumeDownload").field("app_id", app_id).finish(),
             Command::CancelDownload { app_id } => f.debug_struct("CancelDownload").field("app_id", app_id).finish(),
@@ -765,6 +776,9 @@ pub enum Event {
     /// Download regions, fastest first.
     Regions(Vec<model::DownloadRegion>),
     DownloadQueue(Vec<AppId>),
+    /// Automatic updates may start now, or have to wait for the update
+    /// schedule. Sent for every new policy and when the hour changes it.
+    UpdateWindow { open: bool },
     DownloadFinished { app_id: AppId, result: Result<String, String> },
     WorkshopUnsubscribed { file_id: u64, result: Result<(), String> },
     WorkshopResults { request_id: u64, total: u64, items: Vec<model::WorkshopEntry> },
