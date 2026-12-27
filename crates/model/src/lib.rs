@@ -2188,13 +2188,14 @@ mod store_country_tests {
 /// The Steam currency a country's store is priced in: the reverse of
 /// [`currency_country`], for accounts without a wallet. `None` = not certain.
 pub fn country_currency(country: &str) -> Option<i32> {
-    const EURO: [&str; 21] = ["at", "be", "bg", "cy", "de", "ee", "es", "fi", "fr", "gr", "hr", "ie", "it", "lt", "lu", "lv", "mt", "nl", "pt", "si", "sk"];
+    const EURO: [&str; 26] =
+        ["at", "be", "bg", "cy", "cz", "de", "dk", "ee", "es", "fi", "fr", "gr", "hr", "hu", "ie", "it", "lt", "lu", "lv", "mt", "nl", "pt", "ro", "se", "si", "sk"];
     let country = country.to_ascii_lowercase();
     if EURO.contains(&country.as_str()) {
         return Some(3);
     }
     // Steam prices these stores in dollars.
-    if matches!(country.as_str(), "tr" | "ar") {
+    if matches!(country.as_str(), "tr" | "ar" | "by") {
         return Some(1);
     }
     (1..=41).find(|code| currency_country(*code) == Some(country.as_str()))
@@ -2243,6 +2244,7 @@ fn price_steps_suit_the_currency() {
         assert_eq!(format_money(500, code).starts_with('$'), code == 1, "currency {code}");
     }
     assert_eq!((country_currency("NL"), country_currency("kz"), country_currency("us"), country_currency("tr")), (Some(3), Some(37), Some(1), Some(1)));
+    assert_eq!((country_currency("se"), country_currency("by"), country_currency("no")), (Some(3), Some(1), Some(9)));
 }
 
 /// What a price's decimals start with in this currency.
