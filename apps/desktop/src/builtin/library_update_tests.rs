@@ -411,3 +411,21 @@ fn applying_a_choice_to_a_running_download_doesnt_cancel_it_first() {
     // The engine restarts it by itself; a cancel would forget a repair.
     assert!(matches!(&w.sent()[..], [Command::Install(r)] if r.skip_dlc == [11]));
 }
+
+#[test]
+fn a_game_the_account_doesnt_have_just_starts() {
+    let mut w = World::new("not-owned", &[10, 20]);
+    w.local.games[0].state = InstallState::UpdateRequired;
+    w.send(Event::UpdateWindow { open: true });
+    w.check(&[(20, 5)]);
+    assert!(w.auto().is_empty());
+    assert_eq!(w.call(|lib, cx| lib.main_action(cx, 10)), MainAction::Play);
+    assert!(w.call(|lib, cx| lib.games_needing_update(cx)).is_empty());
+    w.call(|lib, cx| lib.run_main_action(cx, 10));
+    let sent = w.sent();
+    assert_eq!(launched(&sent), [10], "the first time");
+    assert!(!sent.iter().any(|c| matches!(c, Command::Install(_))));
+    // In the library after all: the update is offered.
+    w.check(&[(10, 5), (20, 5)]);
+    assert_eq!(w.auto(), [10]);
+}

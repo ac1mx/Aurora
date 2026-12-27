@@ -4134,6 +4134,11 @@ impl Library {
     /// newer build that changes none of this account's content isn't one.
     /// (Cached: it reads the game's manifest from disk.)
     fn needs_update(&mut self, ctx: &Ctx, g: &InstalledGame) -> bool {
+        // The engine can't update a game this account's library doesn't have
+        // (another account's, or one family sharing no longer lends).
+        if ctx.state.apps.as_ref().is_some_and(|a| !a.contains_key(&g.app_id)) {
+            return false;
+        }
         // An update Aurora can't download mustn't stand in the way of playing.
         if !Self::branch_available(ctx, g.app_id, &self.branch_for(g.app_id, Some(g))) {
             return false;
