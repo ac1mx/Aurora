@@ -592,6 +592,9 @@ fn validate_parsed_image_url(url: &reqwest::Url) -> Result<(), String> {
     };
     let clean = host.trim_end_matches('.');
     let unbracketed = clean.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(clean);
+    if video::proxy::configured().is_proxy_host(unbracketed) {
+        return Err("blocked an image from the proxy itself".into());
+    }
     if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
         if !is_public_ip(ip) {
             return Err("blocked non-public IP address".into());

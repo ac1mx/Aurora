@@ -3,7 +3,8 @@
 //! These downloads refuse servers with a non-public address. Behind a proxy
 //! the connection ends at the proxy, usually on this PC or the local network,
 //! so its own address must pass those checks. Nothing else does: image and
-//! media URLs are still validated, and other names still resolve as before.
+//! media URLs are still validated and can't name the proxy themselves, and
+//! other names still resolve as before.
 
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
@@ -57,6 +58,13 @@ impl Proxies {
         }))
     }
 
+    /// Whether `host`, from a picture or media URL, is a configured proxy.
+    /// Those are refused: its name resolves only to connect to the proxy.
+    pub fn is_proxy_host(&self, host: &str) -> bool {
+        let host = host.trim_end_matches('.');
+        self.endpoints.iter().any(|(h, _)| h.trim_end_matches('.').eq_ignore_ascii_case(host))
+    }
+
     /// Whether a connection to `addr` is one to a configured proxy.
     pub fn contains(&self, addr: SocketAddr) -> bool {
         self.endpoints.iter().any(|(h, p)| *p == addr.port() && h.parse::<IpAddr>().is_ok_and(|ip| ip == addr.ip()))
@@ -93,6 +101,17 @@ mod tests {
         assert!(p.contains(SocketAddr::new(addrs[0].ip(), 7890)));
         assert!(!p.contains(SocketAddr::new(addrs[0].ip(), 443)));
         assert!(p.resolve("example.com").is_none());
+    }
+
+    #[test]
+    fn a_proxy_is_no_place_for_pictures() {
+        let p = proxies(&["http://Proxy.corp:3128", "http://other.corp.:80"]);
+        for yes in ["proxy.corp", "PROXY.corp", "proxy.corp.", "other.corp", "other.corp."] {
+            assert!(p.is_proxy_host(yes), "{yes}");
+        }
+        for no in ["corp", "a.proxy.corp", "cdn.akamai.steamstatic.com"] {
+            assert!(!p.is_proxy_host(no), "{no}");
+        }
     }
 
     #[test]
