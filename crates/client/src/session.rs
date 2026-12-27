@@ -2763,9 +2763,7 @@ impl Online {
     }
 
     fn cancel_download(&mut self, app_id: AppId, sink: &Sink) {
-        let queued = self.queue.len();
         self.queue.retain(|q| q.app_id != app_id);
-        let removed = self.queue.len() != queued;
         self.saved_downloads.retain(|d| d.req.app_id != app_id);
         self.gate.auto.remove(&app_id);
         self.gate.keep_paused.remove(&app_id);
@@ -2782,7 +2780,8 @@ impl Online {
         }
         self.save_downloads();
         sink(Event::DownloadQueue(self.queue.iter().map(|q| q.app_id).collect()));
-        if removed && !running {
+        // Also when it wasn't queued any more: an uninstall waits for this.
+        if !running {
             sink(Event::DownloadRemoved { app_id });
         }
     }
@@ -2930,7 +2929,18 @@ impl Online {
             sink(Event::DownloadQueue(self.queue.iter().map(|q| q.app_id).collect()));
             return;
         }
-        let next = self.next_download().and_then(|i| self.queue.remove(i));
+        let next = loop {
+            let Some(req) = self.next_download().and_then(|i| self.queue.remove(i)) else { break None };
+            // Uninstalled or moved while its automatic update waited: that
+            // mustn't bring it back.
+            if self.gate.auto.contains(&req.app_id) && !still_installed(&req) {
+                tracing::info!("{} isn't installed there any more; not updating it", req.app_id);
+                self.gate.auto.remove(&req.app_id);
+                sink(Event::AutoInstallRefused { app_id: req.app_id });
+                continue;
+            }
+            break Some(req);
+        };
         sink(Event::DownloadQueue(self.queue.iter().map(|q| q.app_id).collect()));
         let Some(req) = next else { return };
         let app_id = req.app_id;
@@ -5313,6 +5323,11 @@ fn validate_support_ticket_url(url: &str) -> Result<reqwest::Url, String> {
     crate::market::validate_steam_url(url, "help.steampowered.com").map_err(|_| "not a Steam Support link".to_string())
 }
 
+/// Is the game this request updates (still) in that library?
+fn still_installed(req: &crate::download::InstallRequest) -> bool {
+    req.library.join("steamapps").join(format!("appmanifest_{}.acf", req.app_id)).try_exists().unwrap_or(true)
+}
+
 /// An unfinished download in `downloads-<account>.json`.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SavedDownload<R> {
@@ -5671,9 +5686,11 @@ mod reorder_tests {
         let mut d = Downloads::new(9_000_000_009);
         d.policy(crate::update_policy::DownloadPolicy { auto_updates: true, while_playing: true, ..Default::default() });
         d.st.running.insert(1, 0);
+        let library = library_with("refused", 3);
         for (id, in_storage) in [(1, false), (2, true), (3, false), (3, false)] {
-            d.st.auto_install(super::reorder_tests::request(id), in_storage, &d.sink, &d.tx);
+            d.st.auto_install(changed(id, |r| r.library = library.clone()), in_storage, &d.sink, &d.tx);
         }
+        std::fs::remove_dir_all(library).unwrap();
         let refused: Vec<_> = d.events.lock().unwrap().iter().filter_map(|e| if let crate::Event::AutoInstallRefused { app_id } = e { Some(*app_id) } else { None }).collect();
         assert_eq!(refused, [1, 2], "not the one already on its way");
         assert_eq!((d.active().map(|a| a.0), d.queue()), (Some(3), vec![]));
@@ -5864,6 +5881,49 @@ mod reorder_tests {
         d.st.install(changed(1, |r| r.branch = "legacy".into()), &d.sink, &d.tx);
         assert!(!d.st.back_to_queue(&Ok(String::new())));
         assert_eq!(d.queue(), [1, 2]);
+    }
+
+    /// A library folder with this game installed.
+    fn library_with(name: &str, app_id: model::AppId) -> std::path::PathBuf {
+        let library = std::env::temp_dir().join(format!("aurora-queue-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(library.join("steamapps")).unwrap();
+        std::fs::write(library.join(format!("steamapps/appmanifest_{app_id}.acf")), "").unwrap();
+        library
+    }
+
+    #[tokio::test]
+    async fn an_automatic_update_doesnt_bring_back_an_uninstalled_game() {
+        let mut d = Downloads::new(9_000_000_015);
+        d.policy(crate::update_policy::DownloadPolicy { auto_updates: true, ..Default::default() });
+        let library = library_with("uninstalled", 2);
+        d.add(1);
+        for id in [2, 3] {
+            std::fs::write(library.join(format!("steamapps/appmanifest_{id}.acf")), "").unwrap();
+            d.st.auto_install(changed(id, |r| r.library = library.clone()), false, &d.sink, &d.tx);
+        }
+        // A new install has no manifest yet, and isn't affected.
+        d.st.install(changed(4, |r| r.library = library.clone()), &d.sink, &d.tx);
+        assert_eq!(d.queue(), [2, 3, 4]);
+        std::fs::remove_file(library.join("steamapps/appmanifest_2.acf")).unwrap();
+        assert!(!d.ended());
+        assert_eq!((d.active().map(|a| a.0), d.queue()), (Some(3), vec![4]));
+        assert!(d.events.lock().unwrap().iter().any(|e| matches!(e, crate::Event::AutoInstallRefused { app_id: 2 })));
+        assert!(!d.ended());
+        assert_eq!((d.active().map(|a| a.0), d.queue()), (Some(4), vec![]));
+        std::fs::remove_dir_all(library).unwrap();
+    }
+
+    #[tokio::test]
+    async fn every_cancel_is_answered() {
+        // An uninstall waits for the answer, whatever the engine knew.
+        let mut d = starting(9_000_000_016, &[1]);
+        d.st.link = crate::Link::Offline;
+        for id in [1, 5] {
+            d.st.cancel_download(id, &d.sink);
+        }
+        let removed = d.events.lock().unwrap().iter().filter(|e| matches!(e, crate::Event::DownloadRemoved { app_id: 1 | 5 })).count();
+        assert_eq!(removed, 2);
+        assert!(on_disk(&d).is_empty(), "not resumed at the next sign-in either");
     }
 
     #[tokio::test]

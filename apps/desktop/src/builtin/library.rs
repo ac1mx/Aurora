@@ -563,6 +563,12 @@ impl Extension for Library {
             }
             client::Event::LoggedOut { .. } => {
                 self.launch_after_update.clear();
+                // Nobody answers the ones still waiting, and the next account
+                // didn't ask for them.
+                let waiting: Vec<AppId> = self.uninstalling.iter().filter(|(_, j)| j.waiting.is_some()).map(|(id, _)| *id).collect();
+                for id in waiting {
+                    self.cancel_uninstall(ctx, id);
+                }
                 self.family_loading = false;
                 self.preferred_copy = None;
                 self.pending_preferred_copy = None;
@@ -601,6 +607,7 @@ impl Extension for Library {
                 self.auto_tried.insert(*app_id, build);
                 self.update_failed.insert(*app_id, build);
                 self.launch_after_update.remove(app_id);
+                self.download_gone(ctx, *app_id);
             }
             // Tried again when a game closes or at the next check.
             client::Event::AutoInstallRefused { app_id } => {
@@ -676,6 +683,8 @@ impl Extension for Library {
                 ids.remove(app_id);
             }
             {
+                // Stopped, or done just before that, to be uninstalled.
+                let unwanted = self.uninstall_waits(*app_id);
                 self.seen_finished.insert(*app_id);
                 let launch = self.launch_after_update.remove(app_id);
                 match result {
@@ -684,6 +693,7 @@ impl Extension for Library {
                         ctx.act(extensions::Action::ReloadLocal);
                         self.shortcut_for_finished(ctx, *app_id);
                         match launch {
+                            _ if unwanted => {}
                             // Not on top of another game started meanwhile.
                             Some((dir, args)) if ctx.state.playing.is_none() && ctx.state.launching.is_none() => {
                                 self.start_or_notice(ctx, *app_id, dir, args);
@@ -695,9 +705,12 @@ impl Extension for Library {
                         let build = self.newest_build(ctx, *app_id);
                         self.auto_tried.insert(*app_id, build);
                         self.update_failed.insert(*app_id, build);
-                        ctx.toast(t!("Download failed: {error}", error = e));
+                        if !unwanted {
+                            ctx.toast(t!("Download failed: {error}", error = e));
+                        }
                     }
                 }
+                self.download_gone(ctx, *app_id);
             }
         }
     }
@@ -1519,7 +1532,12 @@ impl Library {
     /// A game about to start that has an update waiting is updated first and
     /// starts by itself afterwards. False: start it now. (Not connected,
     /// or this update failed or was cancelled before: it starts as it is.)
+    /// One being uninstalled doesn't start at all.
     pub(crate) fn update_before_launch(&mut self, ctx: &mut Ctx, id: AppId, install_dir: &std::path::Path, args: &client::LaunchArgs) -> bool {
+        if let Some(job) = self.uninstalling.get(&id) {
+            ctx.toast(t!("{name} is being uninstalled.", name = job.name));
+            return true;
+        }
         if ctx.state.link != client::Link::Online || ctx.state.apps.is_none() || ctx.state.playing == Some(id) {
             return false;
         }
@@ -3052,16 +3070,22 @@ impl Library {
                     // Theme panels can set this to zero.
                     ui.spacing_mut().item_spacing.x = 8.0;
                     let playing = ctx.state.playing == Some(id);
-                    if let Some(d) = &download {
+                    if let Some(job) = self.uninstalling.get(&id) {
+                        let p = job.progress.fraction();
+                        if job.waiting.is_some() {
+                            uninstall_bar(ui, t, t!("Stopping the download…").to_string(), p);
+                            if w::icon_button(ui, t, icons::X, t!("Cancel"), false, 0).clicked() {
+                                self.cancel_uninstall(ctx, id);
+                            }
+                        } else {
+                            uninstall_bar(ui, t, t!("Uninstalling… {pct}%", pct = (p.clamp(0.0, 1.0) * 100.0).round() as u32), p);
+                        }
+                    } else if let Some(d) = &download {
                         self.download_bar(ui, t, ctx, id, d);
                     } else if queued {
                         ui.add_enabled_ui(false, |ui| w::button(ui, t, Some(icons::CLOCK), t!("Queued"), w::Kind::Secondary, w::Size::Lg));
                     } else {
                         match &installed {
-                            Some(_) if self.uninstalling.contains_key(&id) => {
-                                let p = self.uninstalling[&id].progress.fraction();
-                                uninstall_bar(ui, t, p);
-                            }
                             Some(_) if ctx.state.moving.contains_key(&id) => {
                                 let p = ctx.state.moving[&id].fraction();
                                 busy_bar(ui, t, t!("Moving… {pct}%", pct = (p * 100.0).round() as u32), p);
@@ -3491,6 +3515,15 @@ impl Library {
         if let Some(why) = Self::branch_refusal(ctx, id, &request.branch) {
             ctx.toast(why);
             return;
+        }
+        match self.uninstalling.get(&id) {
+            // Changed their mind before anything was deleted.
+            Some(job) if job.waiting.is_some() => drop(self.uninstalling.remove(&id)),
+            Some(job) => {
+                ctx.toast(t!("{name} is being uninstalled.", name = job.name));
+                return;
+            }
+            None => {}
         }
         // Removed from the queue again, it doesn't come back by itself.
         self.auto_tried.insert(id, self.newest_build(ctx, id));
@@ -4060,6 +4093,9 @@ impl Library {
     /// What the game's main button does right now (the library page and Big
     /// Picture show the same thing).
     pub(crate) fn main_action(&mut self, ctx: &Ctx, id: AppId) -> MainAction {
+        if self.uninstalling.contains_key(&id) {
+            return MainAction::Uninstalling;
+        }
         if let Some(progress) = ctx.state.moving.get(&id) {
             return MainAction::Moving(progress.fraction());
         }
@@ -4077,7 +4113,6 @@ impl Library {
         }
         let installed = ctx.local.games.iter().find(|g| g.app_id == id).cloned();
         match installed {
-            Some(_) if self.uninstalling.contains_key(&id) => MainAction::Uninstalling,
             Some(_) if ctx.state.playing == Some(id) => MainAction::Running,
             Some(_) if ctx.state.launching == Some(id) => MainAction::Preparing,
             Some(g) if self.offers_update(ctx, &g) => MainAction::Update,
@@ -4337,7 +4372,7 @@ impl Library {
             return true;
         }
         let mut close = false;
-        let running = ctx.state.playing == Some(id);
+        let blocked = self.uninstall_blocked(ctx, id);
         let response = ui::widgets::modal(ui.ctx(), egui::Id::unique(("uninstall", id))).show(ui.ctx(), |ui| {
             ui.set_width(460.0);
             ui.label(w::text(icons::TRASH, 28.0, t.danger));
@@ -4352,23 +4387,18 @@ impl Library {
                 ui.add_space(4.0);
                 ui.add(egui::Label::new(w::text(t!("Saves kept inside the game folder are deleted too. Steam Cloud saves aren't affected."), 12.5, t.text_faint)).wrap());
             }
-            if running {
-                ui.label(w::text(format!("{}  {}", icons::WARNING, t!("Close the game first.")), 13.0, t.away));
+            if let Some(why) = blocked {
+                ui.label(w::text(format!("{}  {why}", icons::WARNING), 13.0, t.away));
+            } else if download_pending(ctx, id) {
+                ui.add(egui::Label::new(w::text(t!("Its download is cancelled first."), 13.0, t.text_dim)).wrap());
             }
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                let go = ui.add_enabled_ui(!running, |ui| w::button(ui, t, Some(icons::TRASH), t!("Uninstall"), w::Kind::Danger, w::Size::Md)).inner.clicked();
+                let go = ui.add_enabled_ui(blocked.is_none(), |ui| w::button(ui, t, Some(icons::TRASH), t!("Uninstall"), w::Kind::Danger, w::Size::Md)).inner.clicked();
                 if go {
                     // Deleting a big game takes a while: do it in the
                     // background, with progress on the game's button.
-                    let job = Uninstalling { name: name.to_string(), install_dir: g.install_dir.clone(), progress: Arc::new(Progress::default()), result: Arc::new(Mutex::new(None)) };
-                    let (game, progress, result, egui_ctx) = (g.clone(), job.progress.clone(), job.result.clone(), ui.ctx().clone());
-                    std::thread::spawn(move || {
-                        let r = local::manage::uninstall_with(&game, &progress);
-                        *result.lock().unwrap() = Some(r);
-                        egui_ctx.request_repaint();
-                    });
-                    self.uninstalling.insert(id, job);
+                    self.start_uninstall_bg(ctx, ui.ctx().clone(), g.clone(), name.to_string());
                     close = true;
                 }
                 if w::button(ui, t, None, t!("Cancel"), w::Kind::Secondary, w::Size::Md).clicked() {
@@ -4393,8 +4423,17 @@ fn has_game_manifest(libraries: &[PathBuf], id: AppId) -> bool {
     libraries.iter().any(|lib| lib.join("steamapps").join(&manifest).try_exists().unwrap_or(true))
 }
 
+/// Is the game queued, or being downloaded or updated (not just verified)?
+fn download_pending(ctx: &Ctx, id: AppId) -> bool {
+    ctx.state.download_queue.contains(&id)
+        || ctx.state.downloads.get(&id).is_some_and(|d| !d.verifying() && !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed))
+}
+
 /// A game being uninstalled in the background.
 struct Uninstalling {
+    /// Nothing is deleted yet: the engine has to let go of the game's
+    /// download first, or it would write what is being deleted.
+    waiting: Option<(InstalledGame, egui::Context)>,
     name: String,
     install_dir: PathBuf,
     progress: Arc<Progress>,
@@ -4403,6 +4442,63 @@ struct Uninstalling {
 }
 
 impl Library {
+    /// Why the game can't be uninstalled now. (A download doesn't stand in
+    /// the way: it is cancelled.)
+    pub(crate) fn uninstall_blocked(&self, ctx: &Ctx, id: AppId) -> Option<&'static str> {
+        if ctx.state.playing == Some(id) {
+            Some(t!("Close the game first."))
+        } else if ctx.state.moving.contains_key(&id)
+            || ctx.state.backing_up.contains_key(&id)
+            || ctx.state.restoring.as_ref().is_some_and(|r| r.app_id == id)
+            || ctx.state.downloads.get(&id).is_some_and(|d| d.verifying())
+        {
+            Some(t!("Its files are being moved, backed up or verified. Wait until that's done."))
+        } else if ctx.state.cloud_syncing.contains(&id) {
+            Some(t!("Its saves are syncing with Steam Cloud. Wait until that's done."))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn uninstall_waits(&self, id: AppId) -> bool {
+        self.uninstalling.get(&id).is_some_and(|j| j.waiting.is_some())
+    }
+
+    /// Keep a game whose uninstall still waits for its download to stop.
+    pub(crate) fn cancel_uninstall(&mut self, ctx: &mut Ctx, id: AppId) {
+        if self.uninstall_waits(id)
+            && let Some(job) = self.uninstalling.remove(&id)
+        {
+            ctx.toast(t!("{name} stays installed. Only its download was cancelled.", name = job.name));
+        }
+    }
+
+    /// The engine has nothing to do with the game any more: delete it, if
+    /// that is what was waited for.
+    fn download_gone(&mut self, ctx: &mut Ctx, id: AppId) {
+        if !self.uninstall_waits(id) {
+            return;
+        }
+        // Something else began meanwhile.
+        if let Some(why) = self.uninstall_blocked(ctx, id) {
+            self.cancel_uninstall(ctx, id);
+            ctx.toast(why);
+            return;
+        }
+        self.delete_files(id);
+    }
+
+    fn delete_files(&mut self, id: AppId) {
+        let Some(job) = self.uninstalling.get_mut(&id) else { return };
+        let Some((game, egui_ctx)) = job.waiting.take() else { return };
+        let (progress, result) = (job.progress.clone(), job.result.clone());
+        std::thread::spawn(move || {
+            let r = local::manage::uninstall_with(&game, &progress);
+            *result.lock().unwrap() = Some(r);
+            egui_ctx.request_repaint_of(egui::ViewportId::ROOT);
+        });
+    }
+
     /// Report uninstalls that ended, and refresh the installed games.
     fn finish_uninstalls(&mut self, ctx: &mut Ctx) {
         let done: Vec<AppId> = self.uninstalling.iter().filter(|(_, j)| j.result.lock().unwrap().is_some()).map(|(id, _)| *id).collect();
@@ -4461,8 +4557,7 @@ fn busy_bar(ui: &mut Ui, t: &Theme, label: String, fraction: f32) {
     ui.painter().galley(pos2(x + spinner + 10.0, rect.center().y - galley.size().y / 2.0), galley, Color32::WHITE);
 }
 
-fn uninstall_bar(ui: &mut Ui, t: &Theme, fraction: f32) {
-    let label = t!("Uninstalling… {pct}%", pct = (fraction.clamp(0.0, 1.0) * 100.0).round() as u32);
+fn uninstall_bar(ui: &mut Ui, t: &Theme, label: String, fraction: f32) {
     let galley = ui.painter().layout_no_wrap(format!("{}  {label}", icons::TRASH), w::font_semibold(16.0), t.danger);
     let (rect, _) = ui.allocate_exact_size(vec2((galley.size().x + 48.0).max(220.0), 48.0), Sense::hover());
     let r = t.corner_small();
@@ -6880,6 +6975,8 @@ impl Library {
             disabled_dlc: s.map(|g| g.disabled_dlc.clone()).unwrap_or_default(),
             enabled_dlc: s.map(|g| g.enabled_dlc.clone()).unwrap_or_default(),
             uninstalling: self.uninstalling.contains_key(&id),
+            uninstall_waits: self.uninstall_waits(id),
+            uninstall_blocked: self.uninstall_blocked(ctx, id),
             verify_report,
         }
     }
@@ -7035,23 +7132,29 @@ impl Library {
 
     pub(crate) fn start_uninstall_bg(&mut self, ctx: &mut Ctx, egui_ctx: egui::Context, g: InstalledGame, name: String) -> bool {
         let id = g.app_id;
-        if self.is_app_busy(ctx, id) {
+        if self.uninstalling.contains_key(&id) || self.uninstall_blocked(ctx, id).is_some() {
             return false;
         }
+        let waits = download_pending(ctx, id);
+        self.launch_after_update.remove(&id);
+        self.shortcut_after_install.remove(&id);
+        // Also when nothing shows: one left from the last run may still wait
+        // for the connection. (See `download_gone` for the answer.)
+        ctx.send(Command::CancelDownload { app_id: id });
         let job = Uninstalling {
-            name: name.clone(),
-            install_dir: g.install_dir.clone(),
+            waiting: Some((g.clone(), egui_ctx)),
+            name,
+            install_dir: g.install_dir,
             progress: Arc::new(Progress::default()),
             result: Arc::new(Mutex::new(None)),
         };
-        let (progress, result) = (job.progress.clone(), job.result.clone());
-        std::thread::spawn(move || {
-            let r = local::manage::uninstall_with(&g, &progress);
-            *result.lock().unwrap() = Some(r);
-            egui_ctx.request_repaint_of(egui::ViewportId::ROOT);
-        });
         self.uninstalling.insert(id, job);
-        ctx.toast(t!("Uninstalling…"));
+        if waits {
+            ctx.toast(t!("Stopping the download…"));
+        } else {
+            self.delete_files(id);
+            ctx.toast(t!("Uninstalling…"));
+        }
         true
     }
 
@@ -7092,5 +7195,7 @@ pub(crate) struct GameManageSnapshot {
     pub disabled_dlc: BTreeSet<AppId>,
     pub enabled_dlc: BTreeSet<AppId>,
     pub uninstalling: bool,
+    pub uninstall_waits: bool,
+    pub uninstall_blocked: Option<&'static str>,
     pub verify_report: Option<(usize, usize, bool)>,
 }

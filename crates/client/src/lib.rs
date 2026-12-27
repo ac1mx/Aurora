@@ -350,6 +350,8 @@ pub enum Command {
     DownloadPolicy(update_policy::DownloadPolicy),
     PauseDownload { app_id: AppId },
     ResumeDownload { app_id: AppId },
+    /// Always answered: with [`Event::DownloadFinished`] once a running
+    /// download has stopped writing, else with [`Event::DownloadRemoved`].
     CancelDownload { app_id: AppId },
     /// Put the queued downloads in this order (games left out keep their
     /// place after the ones listed). The running download isn't touched.
@@ -794,7 +796,7 @@ pub enum Event {
     /// that was running ends with [`Event::DownloadFinished`].)
     DownloadRemoved { app_id: AppId },
     /// This automatic update can't start now: its game is running, being
-    /// verified, or having its files moved or backed up.
+    /// verified, having its files moved or backed up, or not there any more.
     AutoInstallRefused { app_id: AppId },
     /// Automatic updates may start now, or have to wait for the update
     /// schedule. Sent for every new policy and when the hour changes it.
