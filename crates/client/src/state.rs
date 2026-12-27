@@ -226,6 +226,7 @@ impl State {
                     self.apps = None;
                     self.family = None;
                     self.family_action = None;
+                    self.private_apps = None;
                 }
                 self.phase = Phase::LoggedIn;
                 self.steam_id = *steam_id;
@@ -852,7 +853,11 @@ impl State {
             }
             Event::WishlistFailed(e) => self.wishlist_error = Some(e.clone()),
             Event::CartFailed(e) => self.cart_error = Some(e.clone()),
-            Event::PrivateApps(p) => self.private_apps = Some(p.clone()),
+            Event::PrivateApps { steam_id, apps } => {
+                if *steam_id == self.steam_id {
+                    self.private_apps = Some(apps.clone());
+                }
+            }
             Event::Unhandled { .. } => {}
             Event::LaunchMode { app_id, mode } => {
                 self.launch_modes.insert(*app_id, mode.clone());
@@ -1144,10 +1149,15 @@ mod family_tests {
         state.apply(&Event::LoggedIn { steam_id: 20, account: "first".into() });
         state.apply(&snapshot(20));
         assert!(state.family.is_some());
+        let private = |steam_id| Event::PrivateApps { steam_id, apps: [730].into() };
+        state.apply(&private(20));
+        assert!(state.private_apps.is_some());
 
         state.apply(&Event::LoggedIn { steam_id: 30, account: "second".into() });
         state.apply(&snapshot(20));
         assert!(state.family.is_none());
+        state.apply(&private(20));
+        assert!(state.private_apps.is_none());
         state.apply(&snapshot(30));
         assert!(state.family.is_some());
     }

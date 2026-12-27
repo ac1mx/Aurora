@@ -1187,44 +1187,80 @@ impl Library {
             }
         });
         let confirmed = ctx.state.private_apps.as_ref().is_some_and(|p| p.contains(&app));
-        let marked = self.games.get(&app).is_some_and(|s| s.private);
+        let marks = self.account.and_then(|a| self.private_marks.get(&a));
+        let waiting = !confirmed && marks.is_some_and(|m| m.waiting.contains(&app));
+        let local = !confirmed && marks.is_some_and(|m| m.local.contains(&app));
         let changing = self.private_changing.get(&app).copied();
-        let mut private = changing.unwrap_or(marked || confirmed);
+        let mut private = changing.unwrap_or(waiting || local || confirmed);
         // Steam keeps the list, so taking a game off it needs a connection.
         let enabled = changing.is_none() && (ctx.state.online() || !confirmed);
         section(ui, t, t!("Mark as private"), t!("Friends don't see you play this game or that you own it. This is Steam's own setting, so it applies to your account everywhere."), |ui| {
-            let toggled = ui.add_enabled_ui(enabled, |ui| ui.add(crate::builtin::settings::toggle(&mut private)).changed()).inner;
-            if toggled {
+            let mut changed = ui.add_enabled_ui(enabled, |ui| ui.add(crate::builtin::settings::toggle(&mut private)).changed()).inner;
+            let note = if changing.is_some() {
+                None
+            } else if waiting {
+                Some(t!("Steam hasn't confirmed this yet. Until it does, Aurora doesn't tell Steam that you're playing."))
+            } else if local {
+                Some(t!("This mark is from an older version of Aurora and Steam doesn't know about it. Aurora doesn't tell Steam that you're playing, but friends still see that you own the game and what you achieve in it, and it can't start through Steam."))
+            } else if confirmed && !ctx.state.online() {
+                Some(t!("You can turn this off once you're online."))
+            } else if ctx.state.private_apps.is_none() {
+                Some(t!("Aurora doesn't have your private games from Steam yet, so the game may already be one of them."))
+            } else {
+                None
+            };
+            if let Some(note) = note {
+                ui.add(egui::Label::new(w::text(note, 12.5, t.text_faint)).wrap());
+            }
+            if local && changing.is_none() {
+                ui.add_space(4.0);
+                if w::button(ui, t, None, t!("Mark it on Steam"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                    (private, changed) = (true, true);
+                }
+            }
+            if changed {
                 self.set_private(ctx, app, private);
-            } else if marked && !confirmed && changing.is_none() {
-                ui.label(w::text(t!("Steam hasn't confirmed this yet. Until it does, Aurora doesn't tell Steam that you're playing."), 12.5, t.text_faint));
             }
         });
     }
 
     pub(super) fn set_private(&mut self, ctx: &mut Ctx, app: AppId, private: bool) {
-        self.settings_mut(app).private = private;
-        self.sync_private_apps();
+        let Some(steam_id) = self.account else { return };
+        let marks = self.private_marks.entry(steam_id).or_default();
+        marks.local.remove(&app);
+        if private {
+            marks.waiting.insert(app);
+        } else {
+            marks.waiting.remove(&app);
+        }
+        client::set_private_marks(self.private_marks.clone());
         if ctx.state.online() {
             self.private_changing.insert(app, private);
         }
-        ctx.send(Command::SetAppPrivate { app_id: app, private });
+        ctx.send(Command::SetAppPrivate { steam_id, app_id: app, private });
     }
 
-    pub(super) fn sync_private_apps(&self) {
-        client::set_private_apps(self.games.iter().filter(|(_, s)| s.private).map(|(id, _)| *id).collect());
-    }
-
-    /// Steam sent the account's private games: those no longer need the mark
-    /// kept here, so turning one off in Steam later isn't undone by Aurora.
-    pub(super) fn private_apps_arrived(&mut self, list: &std::collections::BTreeSet<AppId>) {
-        self.private_changing.clear();
-        for app in list {
-            if let Some(s) = self.games.get_mut(app) {
-                s.private = false;
-            }
+    /// Marks from rc15 or older, saved without saying whose they are, are
+    /// `account`'s. They aren't sent to Steam: the switch only hid what you
+    /// play back then, and didn't change the account.
+    pub(super) fn claim_private_marks(&mut self, account: u64) {
+        let old: Vec<AppId> = self.games.iter_mut().filter_map(|(id, s)| std::mem::take(&mut s.private).then_some(*id)).collect();
+        if !old.is_empty() {
+            let marks = self.private_marks.entry(account).or_default();
+            marks.local.extend(old.into_iter().filter(|id| !marks.waiting.contains(id)));
+            client::set_private_marks(self.private_marks.clone());
         }
-        self.sync_private_apps();
+    }
+
+    /// Steam sent an account's private games: those no longer need the mark
+    /// kept here, so turning one off in Steam later isn't undone by Aurora.
+    pub(super) fn private_apps_arrived(&mut self, account: u64, list: &std::collections::BTreeSet<AppId>) {
+        self.private_changing.clear();
+        if let Some(marks) = self.private_marks.get_mut(&account) {
+            marks.waiting.retain(|id| !list.contains(id));
+            marks.local.retain(|id| !list.contains(id));
+        }
+        client::set_private_marks(self.private_marks.clone());
     }
 
     fn tab_custom(&mut self, ui: &mut Ui, t: &Theme, app: AppId, non_steam: bool) {
@@ -1458,19 +1494,167 @@ fn install_custom_art(src: &std::path::Path, app: AppId, kind: &str) -> Result<(
 #[cfg(test)]
 mod private_tests {
     use super::*;
+    use extensions::Extension as _;
+
+    fn rig(state: &client::State, tx: tokio::sync::mpsc::UnboundedSender<Command>, run: impl FnOnce(&mut Ctx)) {
+        let (client, local, theme) = (client::Client::from_sender(tx), local::LocalState::default(), Theme::default());
+        let (mut registry, mut actions) = (extensions::Registry::default(), Vec::new());
+        run(&mut Ctx::new(state, &local, &theme, 1.0, &client, &mut registry, &mut actions));
+    }
+
+    /// Sign in, as the app does it: the state first, then the library.
+    fn sign_in(lib: &mut Library, steam_id: u64, account: &str) -> client::State {
+        let mut state = client::State::default();
+        let event = client::Event::LoggedIn { steam_id, account: account.into() };
+        state.apply(&client::Event::Link(client::Link::Online));
+        state.apply(&event);
+        rig(&state, tokio::sync::mpsc::unbounded_channel().0, |ctx| lib.on_event(&event, ctx));
+        state
+    }
+
+    fn restart(lib: &Library) -> Library {
+        let mut again = Library::default();
+        again.load(&lib.save().unwrap());
+        again
+    }
 
     #[test]
-    fn a_private_mark_is_kept_until_steam_has_it() {
+    fn a_private_mark_belongs_to_its_account() {
         let mut lib = Library::default();
-        lib.settings_mut(730).private = true;
-        lib.settings_mut(440).private = true;
-        lib.private_changing.insert(730, true);
-        // Steam has one of them: that mark is Steam's now, the other waits.
-        lib.private_apps_arrived(&[730, 570].into());
-        assert!(!lib.games[&730].private);
-        assert!(lib.games[&440].private);
+        let state = sign_in(&mut lib, 20, "alice");
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        rig(&state, tx, |ctx| {
+            lib.set_private(ctx, 730, true);
+            lib.set_private(ctx, 440, true);
+        });
+        assert!(matches!(commands.try_recv(), Ok(Command::SetAppPrivate { steam_id: 20, app_id: 730, private: true })));
+
+        // Bob signs in first after a restart, and has the game on his list.
+        let mut lib = restart(&lib);
+        sign_in(&mut lib, 30, "bob");
+        lib.private_apps_arrived(30, &[730, 440].into());
+        assert!(lib.private_marks.get(&30).is_none_or(|m| *m == Default::default()));
+        assert_eq!(lib.private_marks[&20].waiting, [440, 730].into());
+        let state = sign_in(&mut lib, 30, "bob");
+        rig(&state, tokio::sync::mpsc::unbounded_channel().0, |ctx| lib.set_private(ctx, 570, true));
+
+        // Back to Alice: Steam has one of hers, the other still waits.
+        let mut lib = restart(&lib);
+        sign_in(&mut lib, 20, "alice");
+        lib.private_apps_arrived(20, &[730, 570].into());
+        assert_eq!(lib.private_marks[&20].waiting, [440].into());
+        assert_eq!(lib.private_marks[&30].waiting, [570].into(), "Bob's is still his");
         assert!(lib.private_changing.is_empty());
-        assert!(!lib.games.contains_key(&570), "no settings made up for other games");
-        client::set_private_apps(Default::default());
+    }
+
+    #[test]
+    fn marks_from_rc15_stay_local_until_the_switch_is_used() {
+        // Whoever the lists belong to, whoever signs in first.
+        let mut lib = Library::default();
+        lib.load(r#"{"games":{"730":{"private":true,"notes":"n"}},"collections_base":[20,{}]}"#);
+        sign_in(&mut lib, 30, "bob");
+        let mut lib = restart(&lib);
+        assert_eq!(lib.private_marks, [(20, client::PrivateMarks { waiting: Default::default(), local: [730].into() })].into());
+        assert_eq!(lib.games[&730].notes, "n");
+
+        // No owner known: the first real account, not the demo.
+        let mut lib2 = Library::default();
+        lib2.load(r#"{"games":{"730":{"private":true}}}"#);
+        sign_in(&mut lib2, 1, "demo");
+        assert!(lib2.private_marks.is_empty());
+        let mut lib2 = restart(&lib2);
+        sign_in(&mut lib2, 30, "bob");
+        sign_in(&mut lib2, 20, "alice");
+        assert_eq!(lib2.private_marks.keys().collect::<Vec<_>>(), [&30]);
+        assert_eq!(lib2.private_marks[&30].local, [730].into());
+
+        // Using the switch: on makes it Steam's, off drops it.
+        let state = sign_in(&mut lib, 20, "alice");
+        rig(&state, tokio::sync::mpsc::unbounded_channel().0, |ctx| {
+            lib.set_private(ctx, 730, true);
+            assert_eq!(lib.private_marks[&20], client::PrivateMarks { waiting: [730].into(), local: Default::default() });
+            lib.set_private(ctx, 730, false);
+            assert_eq!(lib.private_marks[&20], Default::default());
+        });
+    }
+
+    #[test]
+    fn damaged_private_marks_cost_only_themselves() {
+        let mut lib = Library::default();
+        lib.load(r#"{"private_marks":{"20":{"waiting":[730,"?"],"local":[440]},"30":{"waiting":7,"local":[570]}},"favorites":[1]}"#);
+        assert_eq!(lib.private_marks[&20], client::PrivateMarks { waiting: [730].into(), local: [440].into() });
+        assert_eq!(lib.private_marks[&30].local, [570].into());
+        assert_eq!(lib.favorites, [1].into());
+    }
+
+    /// Every state of the switch leaves a way on, and says what it means.
+    #[test]
+    fn the_private_switch_works_in_every_state() {
+        let egui = egui::Context::default();
+        let theme = Theme::default();
+        let (waits, local_only) = ("hasn't confirmed", "older version");
+        for (list, marks, online, usable, note) in [
+            (Some(vec![]), None, true, true, None),
+            (Some(vec![730]), None, true, true, None),
+            (Some(vec![730]), None, false, false, Some("once you're online")),
+            (None, None, false, true, Some("doesn't have your private games")),
+            (Some(vec![]), Some(false), true, true, Some(waits)),
+            (Some(vec![]), Some(true), true, true, Some(local_only)),
+            (None, Some(true), false, true, Some(local_only)),
+        ] {
+            let case = format!("{list:?} {marks:?} {online}");
+            let mut lib = Library::default();
+            let mut state = sign_in(&mut lib, 20, "alice");
+            state.apply(&client::Event::Link(if online { client::Link::Online } else { client::Link::Offline }));
+            if let Some(list) = list {
+                state.apply(&client::Event::PrivateApps { steam_id: 20, apps: list.into_iter().collect() });
+            }
+            if let Some(local) = marks {
+                let m = lib.private_marks.entry(20).or_default();
+                if local { &mut m.local } else { &mut m.waiting }.insert(730);
+            }
+            let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+            rig(&state, tx, |ctx| {
+                let mut texts = Vec::new();
+                let mut switch = None;
+                // Draw, find the second switch, then click it.
+                for step in 0..4 {
+                    let mut input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(700.0, 600.0))), ..Default::default() };
+                    if let (Some(pos), true) = (switch, step > 0) {
+                        input.events.push(egui::Event::PointerMoved(pos));
+                        if step > 1 {
+                            input.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: step == 2, modifiers: Default::default() });
+                        }
+                    }
+                    let mut out = egui.run_ui(input, |ui| lib.tab_privacy(ui, &theme, ctx, 730));
+                    if step == 0 {
+                        for s in &out.shapes {
+                            collect(&s.shape, &mut texts);
+                        }
+                        let (_, body) = texts.iter().find(|(t, _)| t.contains("Steam's own setting")).expect("the text over the switch");
+                        switch = Some(egui::pos2(body.left() + 8.0, body.bottom() + 6.0 + ui_spacing(&egui) + 10.0));
+                    }
+                    out.textures_delta.clear();
+                }
+                let all = texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join(" ").replace('\n', " ");
+                match note {
+                    Some(n) => assert!(all.contains(n), "{case}: {all}"),
+                    None => assert!(![waits, local_only, "once you're online", "doesn't have"].iter().any(|n| all.contains(n)), "{case}: {all}"),
+                }
+            });
+            assert_eq!(matches!(commands.try_recv(), Ok(Command::SetAppPrivate { steam_id: 20, app_id: 730, .. })), usable, "{case}");
+        }
+    }
+
+    fn ui_spacing(ctx: &egui::Context) -> f32 {
+        ctx.global_style().spacing.item_spacing.y
+    }
+
+    fn collect(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+        match shape {
+            egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.visual_bounding_rect())),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+            _ => {}
+        }
     }
 }

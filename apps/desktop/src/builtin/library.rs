@@ -49,7 +49,8 @@ struct GameSettings {
     controller: u8,
     #[serde(default = "yes")]
     overlay_on: bool,
-    /// Marked as private, until Steam's own list has it.
+    /// Marked as private in rc15 or older, until it's known whose mark it is
+    /// (see `Saved::private_marks`).
     private: bool,
     /// Download language ("" = interface language).
     language: String,
@@ -205,6 +206,8 @@ struct Saved {
     collections_base: Option<(u64, client::collections::Collections)>,
     /// The other accounts' favorites, hidden games and collections.
     other_lists: BTreeMap<u64, AccountLists>,
+    /// Each account's games marked as private that aren't on its Steam list.
+    private_marks: BTreeMap<u64, client::PrivateMarks>,
     /// Linux: start every game through the official Steam client.
     through_steam: bool,
     /// Kept across restarts so a shortcut still appears if the app was
@@ -366,6 +369,8 @@ pub struct Library {
     /// See `Saved::lists_owner` and `Saved::other_lists`.
     lists_owner: Option<u64>,
     other_lists: BTreeMap<u64, AccountLists>,
+    /// See `Saved::private_marks`.
+    private_marks: BTreeMap<u64, client::PrivateMarks>,
     /// Signed-in account (collections belong to it).
     account: Option<u64>,
     /// Steam's collections were read this session, so changes can go up.
@@ -499,7 +504,7 @@ impl Extension for Library {
                 self.verify_finished(ctx, *app_id, result);
                 self.auto_update(ctx);
             }
-            client::Event::PrivateApps(list) => self.private_apps_arrived(list),
+            client::Event::PrivateApps { steam_id, apps } => self.private_apps_arrived(*steam_id, apps),
             client::Event::Link(_) => self.private_changing.clear(),
             client::Event::MoveFinished { app_id, result } => {
                 let name = ctx
@@ -555,6 +560,9 @@ impl Extension for Library {
                 // wait for the player's own.
                 if ctx.state.account != "demo" || self.lists_owner.is_some() {
                     self.use_lists_of(*steam_id);
+                }
+                if ctx.state.account != "demo" {
+                    self.claim_private_marks(*steam_id);
                 }
                 self.send_cloud_settings(ctx);
                 ctx.send(Command::LoadSteamCollections);
@@ -851,6 +859,7 @@ impl Extension for Library {
             sidebar_grouping: self.sidebar_grouping,
             collections_base: self.collections_base.clone(),
             other_lists: self.other_lists.clone(),
+            private_marks: self.private_marks.clone(),
             through_steam: self.through_steam,
             pending_shortcuts: self.shortcut_after_install.clone(),
         })
@@ -894,7 +903,11 @@ impl Extension for Library {
         self.through_steam = saved.through_steam;
         client::launch_through_steam(self.through_steam);
         self.sync_controller_overrides();
-        self.sync_private_apps();
+        self.private_marks = saved.private_marks;
+        if let Some(owner) = self.lists_owner {
+            self.claim_private_marks(owner);
+        }
+        client::set_private_marks(self.private_marks.clone());
         client::set_app_launch_entries(self.games.iter().filter(|(_, s)| !s.launch_entry.is_empty()).map(|(id, s)| (*id, s.launch_entry.clone())).collect());
         self.sync_overlay_overrides();
         self.sync_launch_routes();
