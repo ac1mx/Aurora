@@ -331,7 +331,7 @@ pub struct SteamApp {
     pub library_layout: SharedLibraryLayout,
     resolved_snapshot: Option<themes::ResolvedTheme>,
     /// Why the saved theme isn't shown, told once signed in.
-    theme_notice: Option<String>,
+    theme_notice: Option<fn() -> &'static str>,
     synced_revision: u64,
     preferences_revision: Option<u64>,
     applied_fonts_key: Option<String>,
@@ -365,16 +365,18 @@ impl SteamApp {
             Err(e) => tracing::warn!("sync bundled themes: {e}"),
         }
         theme_manager.scan();
-        let mut theme_notice = None;
+        // Translated when shown: the language isn't set yet, and can still be
+        // picked before signing in.
+        let mut theme_notice: Option<fn() -> &'static str> = None;
         if crate::links::safe_mode_requested(std::env::args().skip(1)) {
             // Turned off for good: the next normal start must work too.
             prefs.active_theme_id = None;
-            theme_notice = Some(i18n::t!("Safe mode: the default look is on and no plugin is running.").to_string());
+            theme_notice = Some(|| i18n::t!("Safe mode: the default look is on and no plugin is running."));
         }
         if let Some(id) = prefs.active_theme_id.as_deref() {
             if let Err(e) = theme_manager.restore(id) {
                 tracing::warn!("activate theme '{id}': {e}");
-                theme_notice = Some(i18n::t!("Your theme has an error, so Aurora started with the default look. See Settings, Appearance.").to_string());
+                theme_notice = Some(|| i18n::t!("Your theme has an error, so Aurora started with the default look. See Settings, Appearance."));
             }
         }
         let last_error = theme_manager.active_error.clone();
@@ -1310,7 +1312,7 @@ impl SteamApp {
                 self.bigpicture.enter_requested(ctx, deck_preview, windowed);
             } else if raw == crate::links::SAFE_MODE {
                 actions.push(Action::ActivateTheme(None));
-                self.theme_notice = Some(i18n::t!("Aurora is back to its default look. To also stop plugins, quit it first and start it with --safe-mode.").to_string());
+                self.theme_notice = Some(|| i18n::t!("Aurora is back to its default look. To also stop plugins, quit it first and start it with --safe-mode."));
             } else {
                 remaining.push(raw);
             }
@@ -1774,7 +1776,7 @@ impl eframe::App for SteamApp {
 
         let signed_in = self.state.phase == Phase::LoggedIn;
         if signed_in && let Some(notice) = self.theme_notice.take() {
-            self.toast(ctx.input(|i| i.time), i18n::t!("Appearance"), notice);
+            self.toast(ctx.input(|i| i.time), i18n::t!("Appearance"), notice());
         }
         let deck_window = big_picture && self.bigpicture.is_deck_preview() && self.bigpicture.is_windowed();
         let mode = if deck_window {
