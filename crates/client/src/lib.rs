@@ -24,6 +24,7 @@ pub mod shaders;
 mod installscript;
 pub mod market;
 pub mod profile_edit;
+mod privacy;
 pub mod social;
 pub mod showcases;
 pub mod profile_page;
@@ -79,6 +80,7 @@ pub use pads::{
     trigger_touchpad_haptic, trigger_test_rumble, virtual_pad_available, virtual_pad_backend, virtual_pad_hint,
 };
 pub use launch::{LaunchArgs, LaunchMode, LaunchRoute, STEAM_DRM, acknowledge_anti_cheat, app_launch_route, app_overlay_enabled, mode as launch_mode, mode_cached as launch_mode_cached, mode_peek as launch_mode_peek, overlay_enabled, proton_builds, proton_override, app_proton, app_protons, default_proton, launch_entries, launch_entry_key, native_build, set_app_launch_entries, set_app_launch_entry, NATIVE, DEFAULT_PROTON, non_steam_compat_data, non_steam_uses_proton, safe_connect_args, set_app_launch_route, set_app_launch_routes, set_app_overlay, set_app_proton, set_app_protons, set_anti_cheat_acknowledged, set_overlay_disabled_apps, set_overlay_enabled, set_overlay_hotkeys, set_prefer_official as launch_through_steam, set_proton_override, set_steam_setting, steam_setting, steam_settings_locked, SteamSetting, apply_steam_prefs, gameplay_downloads, set_gameplay_downloads, spawn_non_steam};
+pub use privacy::set_private_apps;
 pub use state::State;
 pub use store::SavedAccount;
 pub use session::set_startup_status;
@@ -396,6 +398,8 @@ pub enum Command {
     DownloadControllerLayout { key: LayoutRequest, id: u64 },
     /// The game's own Workshop tag groups (for filters).
     LoadWorkshopTags { app_id: AppId, language: String },
+    /// Put the game on (or take it off) the account's list of private games.
+    SetAppPrivate { app_id: AppId, private: bool },
     LoadWishlist,
     WishlistAdd { app_id: AppId },
     WishlistRemove { app_id: AppId },
@@ -581,6 +585,7 @@ impl std::fmt::Debug for Command {
             Command::QueryControllerLayouts { key, .. } => f.debug_tuple("QueryControllerLayouts").field(key).finish(),
             Command::DownloadControllerLayout { key, id } => f.debug_tuple("DownloadControllerLayout").field(key).field(id).finish(),
             Command::LoadWorkshopTags { app_id, language } => f.debug_struct("LoadWorkshopTags").field("app_id", app_id).field("language", language).finish(),
+            Command::SetAppPrivate { app_id, private } => f.debug_struct("SetAppPrivate").field("app_id", app_id).field("private", private).finish(),
             Command::LoadWishlist => f.write_str("LoadWishlist"),
             Command::WishlistAdd { app_id } => f.debug_struct("WishlistAdd").field("app_id", app_id).finish(),
             Command::WishlistRemove { app_id } => f.debug_struct("WishlistRemove").field("app_id", app_id).finish(),
@@ -819,6 +824,8 @@ pub enum Event {
     WorkshopTags { app_id: AppId, result: Result<Vec<model::WorkshopTagCategory>, String> },
     /// (app id, date added)
     Wishlist(Vec<(AppId, u64)>),
+    /// The account's private games, as Steam has them.
+    PrivateApps(std::collections::BTreeSet<AppId>),
     /// A wishlist add/remove is in flight.
     WishlistChanging { app_id: AppId, add: bool },
     Cart(Vec<model::CartLine>),

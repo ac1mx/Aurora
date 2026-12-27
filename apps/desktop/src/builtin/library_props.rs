@@ -223,7 +223,7 @@ impl Library {
                         PropTab::Controller => self.tab_controller(ui, t, ctx, app_id),
                         PropTab::Dlc => self.tab_dlc(ui, t, ctx, app_id, installed.as_ref(), owned.as_ref()),
                         PropTab::Workshop => self.tab_workshop(ui, t, ctx, app_id, installed.as_ref()),
-                        PropTab::Privacy => self.tab_privacy(ui, t, app_id),
+                        PropTab::Privacy => self.tab_privacy(ui, t, ctx, app_id),
                         PropTab::Customization => self.tab_custom(ui, t, app_id, custom.is_some()),
                     }
                 });
@@ -1175,7 +1175,7 @@ impl Library {
         }
     }
 
-    fn tab_privacy(&mut self, ui: &mut Ui, t: &Theme, app: AppId) {
+    fn tab_privacy(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, app: AppId) {
         let mut hidden = self.hidden.contains(&app);
         section(ui, t, t!("Hide in library"), t!("Hidden games only show when you turn on “Show hidden games”."), |ui| {
             if ui.add(crate::builtin::settings::toggle(&mut hidden)).changed() {
@@ -1186,10 +1186,45 @@ impl Library {
                 }
             }
         });
-        let s = self.settings_mut(app);
-        section(ui, t, t!("Mark as private"), t!("Don't show this game as “now playing” in your status while you play."), |ui| {
-            ui.add(crate::builtin::settings::toggle(&mut s.private));
+        let confirmed = ctx.state.private_apps.as_ref().is_some_and(|p| p.contains(&app));
+        let marked = self.games.get(&app).is_some_and(|s| s.private);
+        let changing = self.private_changing.get(&app).copied();
+        let mut private = changing.unwrap_or(marked || confirmed);
+        // Steam keeps the list, so taking a game off it needs a connection.
+        let enabled = changing.is_none() && (ctx.state.online() || !confirmed);
+        section(ui, t, t!("Mark as private"), t!("Friends don't see you play this game or that you own it. This is Steam's own setting, so it applies to your account everywhere."), |ui| {
+            let toggled = ui.add_enabled_ui(enabled, |ui| ui.add(crate::builtin::settings::toggle(&mut private)).changed()).inner;
+            if toggled {
+                self.set_private(ctx, app, private);
+            } else if marked && !confirmed && changing.is_none() {
+                ui.label(w::text(t!("Steam hasn't confirmed this yet. Until it does, Aurora doesn't tell Steam that you're playing."), 12.5, t.text_faint));
+            }
         });
+    }
+
+    pub(super) fn set_private(&mut self, ctx: &mut Ctx, app: AppId, private: bool) {
+        self.settings_mut(app).private = private;
+        self.sync_private_apps();
+        if ctx.state.online() {
+            self.private_changing.insert(app, private);
+        }
+        ctx.send(Command::SetAppPrivate { app_id: app, private });
+    }
+
+    pub(super) fn sync_private_apps(&self) {
+        client::set_private_apps(self.games.iter().filter(|(_, s)| s.private).map(|(id, _)| *id).collect());
+    }
+
+    /// Steam sent the account's private games: those no longer need the mark
+    /// kept here, so turning one off in Steam later isn't undone by Aurora.
+    pub(super) fn private_apps_arrived(&mut self, list: &std::collections::BTreeSet<AppId>) {
+        self.private_changing.clear();
+        for app in list {
+            if let Some(s) = self.games.get_mut(app) {
+                s.private = false;
+            }
+        }
+        self.sync_private_apps();
     }
 
     fn tab_custom(&mut self, ui: &mut Ui, t: &Theme, app: AppId, non_steam: bool) {
@@ -1418,4 +1453,24 @@ fn install_custom_art(src: &std::path::Path, app: AppId, kind: &str) -> Result<(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod private_tests {
+    use super::*;
+
+    #[test]
+    fn a_private_mark_is_kept_until_steam_has_it() {
+        let mut lib = Library::default();
+        lib.settings_mut(730).private = true;
+        lib.settings_mut(440).private = true;
+        lib.private_changing.insert(730, true);
+        // Steam has one of them: that mark is Steam's now, the other waits.
+        lib.private_apps_arrived(&[730, 570].into());
+        assert!(!lib.games[&730].private);
+        assert!(lib.games[&440].private);
+        assert!(lib.private_changing.is_empty());
+        assert!(!lib.games.contains_key(&570), "no settings made up for other games");
+        client::set_private_apps(Default::default());
+    }
 }

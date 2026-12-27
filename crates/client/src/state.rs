@@ -112,6 +112,8 @@ pub struct State {
     /// signed in, or not known yet).
     pub update_window: Option<bool>,
     pub wishlist: Option<Vec<(AppId, u64)>>,
+    /// Games marked private on the account (`None` until Steam sent them).
+    pub private_apps: Option<std::collections::BTreeSet<AppId>>,
     pub cart: Option<Vec<model::CartLine>>,
     /// Why the wishlist or cart didn't load, until it does.
     pub wishlist_error: Option<String>,
@@ -850,6 +852,7 @@ impl State {
             }
             Event::WishlistFailed(e) => self.wishlist_error = Some(e.clone()),
             Event::CartFailed(e) => self.cart_error = Some(e.clone()),
+            Event::PrivateApps(p) => self.private_apps = Some(p.clone()),
             Event::Unhandled { .. } => {}
             Event::LaunchMode { app_id, mode } => {
                 self.launch_modes.insert(*app_id, mode.clone());

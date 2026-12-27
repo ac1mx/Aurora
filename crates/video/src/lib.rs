@@ -16,6 +16,7 @@
 pub mod hls;
 pub mod live;
 pub mod mp4;
+pub mod proxy;
 pub mod widget;
 mod yuv;
 
@@ -761,7 +762,7 @@ impl reqwest::dns::Resolve for PublicDnsResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_string();
         Box::pin(async move {
-            let addrs = tokio::task::spawn_blocking(move || resolve_public_addrs(&host))
+            let addrs = tokio::task::spawn_blocking(move || proxy::configured().resolve(&host).unwrap_or_else(|| resolve_public_addrs(&host)))
                 .await
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
                 .map_err(|e| Box::new(std::io::Error::new(std::io::ErrorKind::PermissionDenied, e)) as Box<dyn std::error::Error + Send + Sync>)?;
@@ -777,7 +778,7 @@ impl reqwest::dns::Resolve for TrustedSteamCdnDnsResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_string();
         Box::pin(async move {
-            let addrs = tokio::task::spawn_blocking(move || resolve_trusted_cdn_addrs(&host))
+            let addrs = tokio::task::spawn_blocking(move || proxy::configured().resolve(&host).unwrap_or_else(|| resolve_trusted_cdn_addrs(&host)))
                 .await
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
                 .map_err(|e| Box::new(std::io::Error::new(std::io::ErrorKind::PermissionDenied, e)) as Box<dyn std::error::Error + Send + Sync>)?;
@@ -902,7 +903,7 @@ async fn fetch(
         match req.send().await.and_then(|r| r.error_for_status()) {
             Ok(mut r) => {
                 if enforce_public_ip
-                    && r.remote_addr().is_some_and(|a| {
+                    && r.remote_addr().filter(|a| !proxy::configured().contains(*a)).is_some_and(|a| {
                         if is_trusted_https_steam_cdn_url(r.url()) {
                             !is_allowed_trusted_cdn_ip(a.ip())
                         } else {
