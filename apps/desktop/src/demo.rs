@@ -868,6 +868,7 @@ pub fn spawn(rt: &tokio::runtime::Handle, local: &local::LocalState, sink: clien
                     sink(Event::ProfileEdit(Ok(demo_edit.clone())));
                     sink(Event::ProfileSaved { what: model::ProfileSave::Theme, result: Ok(()) });
                 }
+                Command::DownloadPolicy(p) => sink(Event::UpdateWindow { open: p.window_open(client::update_policy::local_hour()) }),
                 _ => {}
             }
         }

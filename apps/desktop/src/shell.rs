@@ -1395,10 +1395,13 @@ fn friend_row(app: &mut SteamApp, ui: &mut Ui, t: &Theme, p: &Persona, actions: 
             ui.separator();
             if let Some(args) = persona.join_args() {
                 if ui.button(format!("{}  {}", icons::PLAY, t!("Join game"))).on_hover_text(&args).clicked() {
-                    match app.local.games.iter().find(|g| g.app_id == game) {
-                        Some(g) => {
-                            app.client.send(Command::Launch { app_id: game, install_dir: g.install_dir.clone(), args: client::LaunchArgs::connect(args) });
-                            actions.push(Action::Toast(t!("Joining {name} in {game}…", name = persona.display_name(), game = game_name)));
+                    match app.local.games.iter().find(|g| g.app_id == game).map(|g| g.install_dir.clone()) {
+                        Some(install_dir) => {
+                            let args = client::LaunchArgs::connect(args);
+                            if !app.update_before_launch(game, &install_dir, &args, actions) {
+                                app.client.send(Command::Launch { app_id: game, install_dir, args });
+                                actions.push(Action::Toast(t!("Joining {name} in {game}…", name = persona.display_name(), game = game_name)));
+                            }
                         }
                         None => actions.push(Action::Toast(t!("Install {game} to join {name}.", game = game_name, name = persona.display_name()))),
                     }
@@ -1627,9 +1630,15 @@ pub fn friend_dialogs(app: &mut SteamApp, ctx: &egui::Context) {
                 });
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if let Some(g) = app.local.games.iter().find(|g| g.app_id == *game) {
+                    if let Some(install_dir) = app.local.games.iter().find(|g| g.app_id == *game).map(|g| g.install_dir.clone()) {
                         if w::button(ui, &t, Some(icons::PLAY), t!("Join"), w::Kind::Primary, w::Size::Sm).clicked() {
-                            app.client.send(Command::Launch { app_id: *game, install_dir: g.install_dir.clone(), args: client::LaunchArgs::connect(format!("+connect {addr}")) });
+                            let args = client::LaunchArgs::connect(format!("+connect {addr}"));
+                            let mut toasts = Vec::new();
+                            if app.update_before_launch(*game, &install_dir, &args, &mut toasts) {
+                                app.apply_actions(ctx, toasts);
+                            } else {
+                                app.client.send(Command::Launch { app_id: *game, install_dir, args });
+                            }
                             close = true;
                         }
                     }

@@ -2,6 +2,7 @@
 //! The transfer engine itself (depot downloader) plugs in here next; until
 //! then the queue shows what Steam has marked as needing an update.
 
+use client::update_policy::DownloadPolicy;
 use egui::{Align, Layout, Rect, Sense, Ui, vec2};
 use extensions::{Ctx, Extension, Manifest, PageSpec};
 use i18n::t;
@@ -65,8 +66,8 @@ pub struct Downloads {
     /// Last limits sent to the engine.
     sent: Option<(u64, u32)>,
     sent_update_check: Option<u32>,
-    /// Downloads we paused because a game started.
-    auto_paused: Vec<model::AppId>,
+    /// Last schedule and per-game choices sent to the engine, which follows them.
+    policy: Option<DownloadPolicy>,
     /// Network and disk speed (bytes/s), one sample a second, for the graph.
     history: std::collections::VecDeque<(u64, u64)>,
     last_sample: Option<std::time::Instant>,
@@ -86,7 +87,7 @@ fn running(state: &client::State) -> impl Iterator<Item = &model::DownloadStatus
 
 impl Downloads {
     pub fn new(flags: super::settings::SharedFlags) -> Self {
-        Self { flags, regions: None, probing: false, region_sent: false, settings: Default::default(), sent: None, sent_update_check: None, auto_paused: Vec::new(), history: Default::default(), last_sample: None, dragging: None, pending_order: None }
+        Self { flags, regions: None, probing: false, region_sent: false, settings: Default::default(), sent: None, sent_update_check: None, policy: None, history: Default::default(), last_sample: None, dragging: None, pending_order: None }
     }
 
     /// Record the current speeds once a second while anything runs; the
@@ -134,26 +135,21 @@ impl Extension for Downloads {
                 self.regions = Some(list.clone());
                 self.probing = false;
             }
-            client::Event::GameStarted { .. } if !self.settings.while_playing => {
-                for (id, d) in &ctx.state.downloads {
-                    if matches!(d.phase, model::DownloadPhase::Downloading | model::DownloadPhase::Checking) && !d.paused {
-                        ctx.send(client::Command::PauseDownload { app_id: *id });
-                        self.auto_paused.push(*id);
-                    }
-                }
-                if !self.auto_paused.is_empty() {
+            // The engine pauses it, and carries on when the game closes.
+            client::Event::GameStarted { .. } => {
+                if running(ctx.state).any(|d| !d.verifying() && !d.paused && self.waits_for_game(ctx.state, d.app_id)) {
                     ctx.toast(t!("Downloads paused while you play"));
-                }
-            }
-            client::Event::GameStopped { .. } => {
-                for id in self.auto_paused.drain(..) {
-                    ctx.send(client::Command::ResumeDownload { app_id: id });
                 }
             }
             client::Event::Download(_) => self.sample(ctx),
             _ => {}
         }
         self.sync_limits(ctx);
+        self.sync_policy(ctx);
+    }
+
+    fn tick(&mut self, ctx: &mut Ctx) {
+        self.sync_policy(ctx);
     }
 
     fn page(&mut self, _page: &str, ui: &mut Ui, ctx: &mut Ctx) {
@@ -202,7 +198,12 @@ impl Extension for Downloads {
                     ui.add_space(8.0);
                 }
                 for g in &queue {
-                    row(ui, &t, ctx, g.app_id, &g.name, &if g.state == InstallState::Downloading { t!("Downloading").to_string() } else { t!("Update required").to_string() }, &ui::bytes(g.size_on_disk), true);
+                    let status = if g.state == InstallState::Downloading {
+                        t!("Downloading").to_string()
+                    } else {
+                        self.update_note(ctx.state, g.app_id).unwrap_or_else(|| t!("Update required").to_string())
+                    };
+                    row(ui, &t, ctx, g.app_id, &g.name, &status, &ui::bytes(g.size_on_disk), true);
                 }
                 ui.add_space(20.0);
 
@@ -281,6 +282,46 @@ impl Downloads {
         self.sent = None;
         self.sent_update_check = None;
         self.region_sent = false;
+        self.policy = None;
+    }
+
+    /// Tell the engine the schedule and the per-game choices when they change
+    /// (here, in a game's Properties or in Big Picture).
+    fn sync_policy(&mut self, ctx: &mut Ctx) {
+        if ctx.state.phase != client::state::Phase::LoggedIn {
+            return;
+        }
+        let games = ctx.with_ext::<super::library::Library, _>("library", |lib, _| lib.download_choices()).unwrap_or_default();
+        let s = &self.settings;
+        let want = DownloadPolicy {
+            auto_updates: self.flags.lock().unwrap().auto_updates,
+            window: s.schedule.then_some((s.schedule_from, s.schedule_to)),
+            while_playing: s.while_playing,
+            ..games
+        };
+        if self.policy.as_ref() != Some(&want) {
+            ctx.send(client::Command::DownloadPolicy(want.clone()));
+            self.policy = Some(want);
+        }
+    }
+
+    /// Does this download wait until the player closes the game?
+    pub(crate) fn waits_for_game(&self, state: &client::State, id: model::AppId) -> bool {
+        state.playing.is_some_and(|game| self.policy.as_ref().is_some_and(|p| p.waits_for_game(id, game == id)))
+    }
+
+    /// Why an update that is available hasn't been queued by itself.
+    pub(crate) fn update_note(&self, state: &client::State, id: model::AppId) -> Option<String> {
+        let p = self.policy.as_ref()?;
+        if p.on_launch.contains(&id) {
+            return Some(t!("Updates when you launch it").to_string());
+        }
+        match p.window {
+            Some((from, _)) if p.auto_updates && state.update_window == Some(false) => {
+                Some(t!("Waiting for the update schedule: starts at {time}", time = format!("{from:02}:00")))
+            }
+            _ => None,
+        }
     }
 
     fn sync_limits(&mut self, ctx: &Ctx) {
@@ -426,10 +467,15 @@ impl Downloads {
                 let (r, _) = ui.allocate_exact_size(vec2(92.0, 43.0), Sense::hover());
                 w::image_or_skeleton(ui, t, r, &art::header(id), t.corner_small());
                 ui.label(w::text_medium(name, 14.0, t.text));
-                ui.label(w::text(t!("Queued · #{n}", n = i + 1), 12.5, t.text_faint));
+                let waits = self.waits_for_game(ctx.state, id);
+                let status = if waits { t!("Waiting until you stop playing").to_string() } else { t!("Queued · #{n}", n = i + 1) };
+                ui.label(w::text(status, 12.5, t.text_faint));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if w::icon_button(ui, t, ui::icons::X, t!("Remove from queue"), false, 0).clicked() {
                         ctx.send(client::Command::CancelDownload { app_id: id });
+                    }
+                    if waits && running.is_empty() && w::icon_button(ui, t, icons::PLAY, t!("Resume"), false, 0).clicked() {
+                        ctx.send(client::Command::ResumeDownload { app_id: id });
                     }
                     let mut order = queue.clone();
                     if ui.add_enabled_ui(i + 1 < n, |ui| w::icon_button(ui, t, icons::CARET_DOWN, t!("Move down"), false, 0)).inner.clicked() {

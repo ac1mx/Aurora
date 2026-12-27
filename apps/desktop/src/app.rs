@@ -836,8 +836,14 @@ impl SteamApp {
                         // A second copy would just fight the first one.
                         self.toast(now, i18n::tr("The game is already running"), i18n::tr("Join from the game's own menu."));
                     } else if let Some(g) = self.local.games.iter().find(|g| g.app_id == app_id) {
-                        self.launch_popup = Some(crate::launch_popup::LaunchPopup::new(app_id, g.name.clone(), now));
-                        self.client.send(Command::Launch { app_id, install_dir: g.install_dir.clone(), args: client::LaunchArgs::connect(connect) });
+                        let (name, install_dir, args) = (g.name.clone(), g.install_dir.clone(), client::LaunchArgs::connect(connect));
+                        let mut toasts = Vec::new();
+                        if self.update_before_launch(app_id, &install_dir, &args, &mut toasts) {
+                            self.apply_actions(ctx, toasts);
+                        } else {
+                            self.launch_popup = Some(crate::launch_popup::LaunchPopup::new(app_id, name, now));
+                            self.client.send(Command::Launch { app_id, install_dir, args });
+                        }
                     } else {
                         self.navigate("library".into(), Some(format!("install:{app_id}")));
                     }
@@ -1125,6 +1131,18 @@ impl SteamApp {
         }
     }
 
+    /// Install a waiting update before a game started from outside the
+    /// library (a shortcut, an invite). True: the library starts it afterwards.
+    pub(crate) fn update_before_launch(&mut self, app_id: model::AppId, install_dir: &std::path::Path, args: &client::LaunchArgs, actions: &mut Vec<Action>) -> bool {
+        let env = Env {
+            state: &self.state, local: &self.local, theme: &self.prefs.theme,
+            zoom: self.prefs.zoom, client: &self.client, actions,
+        };
+        self.registry
+            .with_ext::<crate::builtin::library::Library, _>("library", env, |lib, cx| lib.update_before_launch(cx, app_id, install_dir, args))
+            .unwrap_or(false)
+    }
+
     fn show_window(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame, token: Option<String>) {
         self.tray.activate_window(frame, token);
         self.hidden = false;
@@ -1248,7 +1266,12 @@ impl SteamApp {
                         zoom: self.prefs.zoom, client: &self.client, actions,
                     };
                     let args = self.registry.with_ext::<crate::builtin::library::Library, _>("library", env, |lib, _| lib.launch_args_for(id)).unwrap_or_default();
-                    self.client.send(Command::Launch { app_id: id, install_dir: g.install_dir.clone(), args });
+                    let install_dir = g.install_dir.clone();
+                    if self.update_before_launch(id, &install_dir, &args, actions) {
+                        self.launch_popup = None;
+                    } else {
+                        self.client.send(Command::Launch { app_id: id, install_dir, args });
+                    }
                 }
                 None => actions.push(nav("library", Some(format!("install:{id}")))),
             },
