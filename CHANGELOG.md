@@ -1,5 +1,40 @@
 # Changelog
 
+## [1.0.0-rc16](https://github.com/ac1mx/Aurora/compare/v1.0.0-rc15...v1.0.0-rc16) (2026-12-27)
+
+### Your data
+
+* Favorites, hidden games and collections stay with their Steam account. Lists that earlier versions already mixed between accounts can't be separated.
+* A damaged settings file no longer resets everything. Aurora keeps what it can read, saves a copy of the old file and tells you.
+* Aurora never replaces cloud saves with those of a game that was started without them, and it reports save folders it can't sync.
+* Uninstalling Aurora with "delete my settings" keeps your installed games and saves.
+* Uninstalling or moving a game leaves files alone when another game shares its folder. Moving a game takes its Proton prefix along.
+
+### Downloads and updates
+
+* The update schedule, background download and priority settings now work, and games update by themselves when a new build comes out.
+* Updates and repairs stay on the version or beta you have installed. Repairs, including Repair now in Properties, find damaged files even when their size is right.
+* Pause, cancel and speed limit changes take effect at once, and a low speed limit no longer stalls a download.
+* Play updates a game first when an update is waiting. You can choose to start it without the update.
+* Signing out stops the running download and keeps its files. It carries on at the next sign-in.
+* Uninstalling a game that is queued or downloading works and stays done, and a new choice for a queued game is no longer ignored.
+
+### Friends, store and profile
+
+* "Mark as private" now hides a game from friends, using Steam's own private games setting. A game you marked in an earlier version and that starts through Steam asks you to choose again in Properties > Privacy.
+* Typing "@" or "%" followed by accented or non-English letters no longer closes Aurora.
+* The sell dialog reads "1,234" as 1234, not 1.23. It refuses prices it can't read with certainty.
+* Editing a review starts from the review you wrote, and closing asks before it drops a draft.
+* Store pages that fail to load say why and offer Try again. Search shows the same discount as Steam, and price limits use the currency Steam charges you in.
+* Signing in with another account starts every page afresh.
+* Artwork and trailers load through a proxy on your own computer.
+
+### Themes, plugins and games
+
+* A broken theme no longer locks you out of Aurora. Start it with `--safe-mode` to get the default look without plugins.
+* Plugins and theme scripts that hang are stopped, and example plugins you delete stay deleted.
+* Stopping a game on Linux only signals that game's own processes.
+
 ## [1.0.0-rc15](https://github.com/ac1mx/Aurora/compare/v1.0.0-rc14...v1.0.0-rc15) (2026-12-26)
 
 ### Library and launching
