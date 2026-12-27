@@ -231,6 +231,7 @@
 "Open plugins folder" = "Открыть папку плагинов"
 "Reload" = "Перезагрузить"
 "Plugins reloaded" = "Плагины перезагружены"
+"Restore example plugins" = "Вернуть примеры плагинов"
 "by {author}" = "автор: {author}"
 "No permissions" = "Без разрешений"
 "Hide log" = "Скрыть журнал"

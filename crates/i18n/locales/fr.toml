@@ -216,6 +216,7 @@
 "Open plugins folder" = "Ouvrir le dossier des plugins"
 "Reload" = "Recharger"
 "Plugins reloaded" = "Plugins rechargés"
+"Restore example plugins" = "Restaurer les plugins d'exemple"
 "by {author}" = "par {author}"
 "No permissions" = "Aucune autorisation"
 "Hide log" = "Masquer le journal"

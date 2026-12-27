@@ -40,6 +40,10 @@
 //! `"separator"`, `#{type: "row", items: [...]}`, `#{type: "progress", value: 0.5}`,
 //! `#{type: "game", app_id: 440}` (a game card).
 
+mod host_state;
+
+pub use host_state::HostState;
+
 use rhai::{AST, Array, Dynamic, Engine, EvalAltResult, ImmutableString, Map, Scope};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -709,18 +713,54 @@ pub const EXAMPLES: &[(&str, &str, &str)] = &[
     ("backlog", include_str!("../examples/backlog/plugin.toml"), include_str!("../examples/backlog/main.rhai")),
 ];
 
-/// Copy the bundled examples into `dir` if they aren't there yet.
-pub fn install_examples(dir: &Path) {
+/// Copy the bundled examples into `dir`, each only once: an example the user
+/// deleted doesn't come back, and a folder already there is left alone.
+pub fn install_examples(dir: &Path, data_dir: &Path) {
+    let mut state = match HostState::read(data_dir) {
+        Some(state) => state,
+        // Versions before this record put every example back at each launch, so
+        // one that is missing from an existing folder has just been deleted.
+        None if dir.is_dir() => HostState { seeded_examples: EXAMPLES.iter().map(|e| e.0.to_string()).collect(), ..Default::default() },
+        None => HostState::default(),
+    };
     for (id, manifest, script) in EXAMPLES {
-        let d = dir.join(id);
-        if d.exists() {
-            continue;
-        }
-        if std::fs::create_dir_all(&d).is_ok() {
-            let _ = std::fs::write(d.join("plugin.toml"), manifest);
-            let _ = std::fs::write(d.join("main.rhai"), script);
+        let there = std::fs::symlink_metadata(dir.join(id)).is_ok();
+        if !state.seeded_examples.contains(*id) && (there || write_example(dir, id, manifest, script)) {
+            state.seeded_examples.insert(id.to_string());
         }
     }
+    if HostState::read(data_dir).as_ref() != Some(&state)
+        && let Err(e) = state.save(data_dir)
+    {
+        tracing::warn!("save plugin host state: {e}");
+    }
+}
+
+/// Whether the user deleted a bundled example.
+pub fn examples_missing(dir: &Path) -> bool {
+    EXAMPLES.iter().any(|(id, ..)| std::fs::symlink_metadata(dir.join(id)).is_err())
+}
+
+/// Put deleted examples back, on request.
+pub fn restore_examples(dir: &Path) {
+    for (id, manifest, script) in EXAMPLES {
+        if std::fs::symlink_metadata(dir.join(id)).is_err() {
+            write_example(dir, id, manifest, script);
+        }
+    }
+}
+
+fn write_example(dir: &Path, id: &str, manifest: &str, script: &str) -> bool {
+    let d = dir.join(id);
+    let written = std::fs::create_dir_all(&d)
+        .and_then(|()| std::fs::write(d.join("plugin.toml"), manifest))
+        .and_then(|()| std::fs::write(d.join("main.rhai"), script));
+    if let Err(e) = &written {
+        tracing::warn!("install example plugin '{id}': {e}");
+        // Created above: don't leave half of it for the next launch to skip.
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    written.is_ok()
 }
 
 #[cfg(test)]
@@ -919,5 +959,35 @@ mod tests {
         let mut p = plugin(PAGE, "fn page() { [1, 1.0, 0, 7].map(|v| #{type: \"progress\", value: v}) }");
         p.start(&BTreeSet::new(), Default::default());
         assert_eq!(p.page(), [1.0, 1.0, 0.0, 1.0].map(Widget::Progress));
+    }
+
+    #[test]
+    fn deleted_examples_stay_deleted() {
+        let base = std::env::temp_dir().join(format!("sir-plugin-examples-{}", rand_id()));
+        let (dir, data) = (base.join("plugins"), base.join("plugin-data"));
+        let ids = || {
+            let mut v: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+            v.sort();
+            v
+        };
+        // First run: all of them.
+        install_examples(&dir, &data);
+        assert_eq!(ids(), ["backlog", "friend-alerts"]);
+        // Deleted: gone for good. The other one is not overwritten.
+        std::fs::remove_dir_all(dir.join("friend-alerts")).unwrap();
+        std::fs::write(dir.join("backlog/main.rhai"), "// mine").unwrap();
+        install_examples(&dir, &data);
+        assert_eq!(ids(), ["backlog"]);
+        assert_eq!(std::fs::read_to_string(dir.join("backlog/main.rhai")).unwrap(), "// mine");
+        // Upgrade from a version without the record.
+        std::fs::remove_dir_all(&data).unwrap();
+        install_examples(&dir, &data);
+        assert_eq!(ids(), ["backlog"]);
+        // Only the user's request brings them back.
+        assert!(examples_missing(&dir));
+        restore_examples(&dir);
+        assert_eq!(ids(), ["backlog", "friend-alerts"]);
+        assert_eq!(std::fs::read_to_string(dir.join("backlog/main.rhai")).unwrap(), "// mine");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

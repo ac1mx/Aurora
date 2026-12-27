@@ -61,8 +61,9 @@ impl Plugins {
             return;
         }
         self.loaded = true;
+        // First: it tells a new install by the folder that isn't there yet.
+        plugins::install_examples(&self.dir, &self.data_dir);
         let _ = std::fs::create_dir_all(&self.dir);
-        plugins::install_examples(&self.dir);
         self.list.clear();
         self.broken.clear();
         for r in plugins::discover(&self.dir) {
@@ -252,6 +253,13 @@ impl Extension for Plugins {
                 self.loaded = false;
                 self.ensure_loaded();
                 ctx.toast(t!("Plugins reloaded"));
+            }
+            if plugins::examples_missing(&self.dir)
+                && w::button(ui, &t, Some(icons::DOWNLOAD), t!("Restore example plugins"), w::Kind::Ghost, w::Size::Sm).clicked()
+            {
+                plugins::restore_examples(&self.dir);
+                self.loaded = false;
+                self.ensure_loaded();
             }
         });
         ui.label(w::text(self.dir.display().to_string(), 12.0, t.text_faint));
