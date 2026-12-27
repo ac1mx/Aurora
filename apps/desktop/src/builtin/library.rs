@@ -3350,9 +3350,8 @@ impl Library {
     /// what changed (after a failed verify).
     fn queue_download(&mut self, ctx: &mut Ctx, id: AppId, library: Option<std::path::PathBuf>, platform: String, repair: bool) {
         let request = self.install_request(ctx, id, library, platform, repair);
-        if !Self::branch_available(ctx, id, &request.branch) {
-            let name = ctx.state.app_name(id).unwrap_or_default().to_string();
-            ctx.toast(t!("{name}: version {branch} needs a code, and Aurora can't download it yet. Use Steam for it, or pick another one in Properties, Versions & betas.", name = name, branch = request.branch));
+        if let Some(why) = Self::branch_refusal(ctx, id, &request.branch) {
+            ctx.toast(why);
             return;
         }
         ctx.send(Command::Install(request));
@@ -3383,10 +3382,25 @@ impl Library {
 
     /// Can `branch` be downloaded? Steam doesn't say what files are in one
     /// behind a code, which Aurora can't unlock yet: asking for it would get
-    /// the public version's.
+    /// the public version's. The same goes for one Steam doesn't list, which
+    /// may be hidden or taken down. Only the player may leave either.
     fn branch_available(ctx: &Ctx, id: AppId, branch: &str) -> bool {
         let Some(o) = ctx.state.apps.as_ref().and_then(|a| a.get(&id)) else { return true };
-        !o.branches.iter().any(|b| b.name == branch && b.password) || o.depots.iter().any(|d| d.manifests.iter().any(|m| m.0 == branch))
+        o.branches.iter().find(|b| b.name == branch).map_or(branch == "public", |b| !b.password) || o.depots.iter().any(|d| d.manifests.iter().any(|m| m.0 == branch))
+    }
+
+    /// What to tell the player when `branch` can't be downloaded.
+    fn branch_refusal(ctx: &Ctx, id: AppId, branch: &str) -> Option<String> {
+        if Self::branch_available(ctx, id, branch) {
+            return None;
+        }
+        let name = ctx.state.app_name(id).unwrap_or_default();
+        let listed = ctx.state.apps.as_ref().and_then(|a| a.get(&id)).is_some_and(|o| o.branches.iter().any(|b| b.name == branch));
+        Some(if listed {
+            t!("{name}: version {branch} needs a code, and Aurora can't download it yet. Use Steam for it, or pick another one in Properties, Versions & betas.", name = name, branch = branch)
+        } else {
+            t!("{name}: Steam doesn't list version {branch}, so Aurora can't download it. Use Steam for it, or pick another one in Properties, Versions & betas.", name = name, branch = branch)
+        })
     }
 
     /// What installing or updating `id` sends: the game's own settings
@@ -3397,16 +3411,11 @@ impl Library {
         let steam_root = if ctx.local.steam_root.as_os_str().is_empty() { library.clone() } else { ctx.local.steam_root.clone() };
         let language = if s.language.is_empty() { i18n::language().steam_name().to_string() } else { s.language.clone() };
         let installed = ctx.local.games.iter().find(|g| g.app_id == id);
-        let mut branch = self.branch_for(id, installed);
-        // The developer took it down: there's only the default version now.
-        if ctx.state.apps.as_ref().and_then(|a| a.get(&id)).is_some_and(|o| !o.branches.is_empty() && !o.branches.iter().any(|b| b.name == branch)) {
-            branch = "public".into();
-        }
         client::download::InstallRequest {
             app_id: id,
             library,
             steam_root,
-            branch,
+            branch: self.branch_for(id, installed),
             language,
             skip_dlc: s.disabled_dlc.iter().copied().collect(),
             add_dlc: s.enabled_dlc.iter().copied().collect(),
@@ -3520,8 +3529,12 @@ impl Library {
             ctx.toast(t!("{name}: all {n} files are OK.", name = name, n = report.ok));
         } else {
             let bad = report.missing.len() + report.corrupt.len();
-            ctx.toast(t!("{name}: {n} files failed to validate and will be downloaded again.", name = name, n = bad));
-            if let Some(g) = ctx.local.games.iter().find(|g| g.app_id == id).cloned() {
+            let installed = ctx.local.games.iter().find(|g| g.app_id == id).cloned();
+            // Otherwise queue_download says why they won't be.
+            if Self::branch_available(ctx, id, &self.branch_for(id, installed.as_ref())) {
+                ctx.toast(t!("{name}: {n} files failed to validate and will be downloaded again.", name = name, n = bad));
+            }
+            if let Some(g) = installed {
                 self.queue_download(ctx, id, Some(g.library.clone()), String::new(), true);
             }
         }
@@ -6020,14 +6033,22 @@ mod themed_library_tests {
         write(beta);
         assert_eq!(run(&mut library, &app, update), ["legacy"]);
 
-        // A version behind a code is never replaced with the public one.
+        // A version behind a code is never replaced with the public one, and
+        // neither is one Steam doesn't list (hidden, or taken down).
         write(r#""BetaKey" "private""#);
-        assert!(run(&mut library, &app, update).is_empty());
-        library.auto_queued.clear();
-        assert!(run(&mut library, &app, &mut |l, ctx| l.auto_update(ctx)).is_empty());
-        run(&mut library, &app, &mut |l, ctx| assert!(!l.needs_update(ctx, &ctx.local.games[0])));
-        // One the developer took down is.
-        app.branches.retain(|b| b.name != "private");
+        for hidden in [false, true] {
+            if hidden {
+                app.branches.retain(|b| b.name != "private");
+            }
+            assert!(run(&mut library, &app, update).is_empty());
+            library.auto_queued.clear();
+            assert!(run(&mut library, &app, &mut |l, ctx| l.auto_update(ctx)).is_empty());
+            assert!(run(&mut library, &app, &mut |l, ctx| l.verify_finished(ctx, 620, &Ok(damaged.clone()))).is_empty());
+            assert!(run(&mut library, &app, &mut |l, ctx| l.apply_game_changes(ctx, 620, root.clone())).is_empty());
+            run(&mut library, &app, &mut |l, ctx| assert!(!l.needs_update(ctx, &ctx.local.games[0])));
+        }
+        // Until the player picks another one.
+        library.set_game_branch(620, "public".into());
         assert_eq!(run(&mut library, &app, update), ["public"]);
         std::fs::remove_dir_all(root).unwrap();
     }

@@ -473,6 +473,7 @@
 "{name} is ready to play" = "{name} est prêt à être joué"
 "Download failed: {error}" = "Échec du téléchargement : {error}"
 "{name}: version {branch} needs a code, and Aurora can't download it yet. Use Steam for it, or pick another one in Properties, Versions & betas." = "{name} : la version « {branch} » demande un code et Aurora ne peut pas encore la télécharger. Utilisez Steam pour celle-ci, ou choisissez-en une autre dans Propriétés, Versions et bêtas."
+"{name}: Steam doesn't list version {branch}, so Aurora can't download it. Use Steam for it, or pick another one in Properties, Versions & betas." = "{name} : Steam ne propose pas la version « {branch} », Aurora ne peut donc pas la télécharger. Utilisez Steam pour celle-ci, ou choisissez-en une autre dans Propriétés, Versions et bêtas."
 "Added to downloads" = "Ajouté aux téléchargements"
 "Add desktop shortcut" = "Ajouter un raccourci sur le bureau"
 "Shortcut added to your desktop" = "Raccourci ajouté à votre bureau"

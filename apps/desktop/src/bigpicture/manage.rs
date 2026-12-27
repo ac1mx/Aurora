@@ -407,14 +407,15 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
     // Public / passwordless betas.
     if let Some(o) = &owned {
         let public_branches: Vec<&model::Branch> = o.branches.iter().filter(|b| !b.password).collect();
-        if public_branches.len() > 1 {
+        let installed_branch = if bp.manage.installed_build.1.is_empty() {
+            "public".to_string()
+        } else {
+            bp.manage.installed_build.1.clone()
+        };
+        // Also when the only one listed isn't the one in use: it's the way out.
+        if public_branches.iter().any(|b| b.name != installed_branch || b.name != snap.branch) {
             y += 14.0 * s;
             heading(ui, f, &mut y, t!("Versions & betas"));
-            let installed_branch = if bp.manage.installed_build.1.is_empty() {
-                "public".to_string()
-            } else {
-                bp.manage.installed_build.1.clone()
-            };
             let chosen = if snap.branch.is_empty() {
                 installed_branch.clone()
             } else {

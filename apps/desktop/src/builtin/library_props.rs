@@ -707,6 +707,8 @@ impl Library {
                     if w::button(ui, t, Some(icons::DOWNLOAD), t!("Update now"), w::Kind::Primary, w::Size::Sm).clicked() {
                         self.queue_install(ctx, app, Some(g.library.clone()));
                     }
+                } else if let Some(why) = Self::branch_refusal(ctx, app, &branch) {
+                    ui.label(w::text(format!("{}  {why}", icons::WARNING), 14.0, t.away));
                 } else if latest.is_some() {
                     ui.label(w::text(format!("{}  {}", icons::CHECK, t!("Up to date")), 14.0, t.play));
                 }
