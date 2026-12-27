@@ -59,6 +59,7 @@ mod pics;
 mod session;
 pub mod state;
 pub mod store;
+pub mod update_policy;
 
 pub use auth::Guard;
 pub use input_config::{
@@ -334,12 +335,24 @@ pub enum Command {
     ActivateKey { key: String },
     /// Install or update a game (queued; one download runs at a time).
     Install(download::InstallRequest),
+    /// An update found by itself: starts only when the [`DownloadPolicy`]
+    /// lets automatic updates start, and is dropped otherwise. For a game in
+    /// use it is answered with [`Event::AutoInstallRefused`].
+    ///
+    /// [`DownloadPolicy`]: update_policy::DownloadPolicy
+    AutoInstall(download::InstallRequest),
+    /// The schedule and per-game download choices. Answered with
+    /// [`Event::UpdateWindow`]; sent after sign-in and when they change.
+    DownloadPolicy(update_policy::DownloadPolicy),
     PauseDownload { app_id: AppId },
     ResumeDownload { app_id: AppId },
     CancelDownload { app_id: AppId },
     /// Put the queued downloads in this order (games left out keep their
     /// place after the ones listed). The running download isn't touched.
     ReorderDownloads(Vec<AppId>),
+    /// The player waits for this queued download: it goes before the running
+    /// one, which carries on after it.
+    DownloadFirst { app_id: AppId },
     /// Whether downloads may resume by themselves on startup ("Automatic
     /// updates"). Sent at launch and whenever the setting changes.
     SetAutoDownloads(bool),
@@ -539,10 +552,13 @@ impl std::fmt::Debug for Command {
             Command::CheckAchievementUnlocks { app_id, .. } => f.debug_struct("CheckAchievementUnlocks").field("app_id", app_id).finish(),
             Command::ActivateKey { .. } => f.debug_struct("ActivateKey").field("key", &"[REDACTED]").finish(),
             Command::Install(req) => f.debug_tuple("Install").field(req).finish(),
+            Command::AutoInstall(req) => f.debug_tuple("AutoInstall").field(req).finish(),
+            Command::DownloadPolicy(p) => f.debug_tuple("DownloadPolicy").field(p).finish(),
             Command::PauseDownload { app_id } => f.debug_struct("PauseDownload").field("app_id", app_id).finish(),
             Command::ResumeDownload { app_id } => f.debug_struct("ResumeDownload").field("app_id", app_id).finish(),
             Command::CancelDownload { app_id } => f.debug_struct("CancelDownload").field("app_id", app_id).finish(),
             Command::ReorderDownloads(ids) => f.debug_tuple("ReorderDownloads").field(ids).finish(),
+            Command::DownloadFirst { app_id } => f.debug_struct("DownloadFirst").field("app_id", app_id).finish(),
             Command::SetAutoDownloads(on) => f.debug_tuple("SetAutoDownloads").field(on).finish(),
             Command::ProbeRegions => f.write_str("ProbeRegions"),
             Command::DownloadRegion { cell_id, host } => f.debug_struct("DownloadRegion").field("cell_id", cell_id).field("host", host).finish(),
@@ -767,6 +783,15 @@ pub enum Event {
     /// Download regions, fastest first.
     Regions(Vec<model::DownloadRegion>),
     DownloadQueue(Vec<AppId>),
+    /// The player took a download out of the queue before it started. (One
+    /// that was running ends with [`Event::DownloadFinished`].)
+    DownloadRemoved { app_id: AppId },
+    /// This automatic update can't start now: its game is running, being
+    /// verified, or having its files moved or backed up.
+    AutoInstallRefused { app_id: AppId },
+    /// Automatic updates may start now, or have to wait for the update
+    /// schedule. Sent for every new policy and when the hour changes it.
+    UpdateWindow { open: bool },
     DownloadFinished { app_id: AppId, result: Result<String, String> },
     WorkshopUnsubscribed { file_id: u64, result: Result<(), String> },
     WorkshopResults { request_id: u64, total: u64, items: Vec<model::WorkshopEntry> },

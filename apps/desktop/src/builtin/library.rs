@@ -8,6 +8,9 @@ use super::{Entry, entries};
 mod news;
 #[path = "library_props.rs"]
 mod props;
+#[cfg(test)]
+#[path = "library_update_tests.rs"]
+mod update_tests;
 use client::Command;
 use egui::containers::menu::SubMenu;
 use egui::{Align, Align2, Color32, CornerRadius, Layout, Margin, Rect, Sense, Stroke, Ui, pos2, vec2};
@@ -376,8 +379,15 @@ pub struct Library {
     /// Launch waiting on a Steam Cloud conflict choice.
     cloud_hold: Option<CloudHold>,
     flags: Option<super::settings::SharedFlags>,
-    /// Updates already queued automatically this session.
-    auto_queued: BTreeSet<AppId>,
+    /// Updates already queued, cancelled or failed (game → its newest build
+    /// then): they aren't queued by themselves again until a newer build
+    /// comes out or the update schedule's next window.
+    auto_tried: HashMap<AppId, u64>,
+    /// Updates that failed or were cancelled: launching the game doesn't try
+    /// this build again, it just starts.
+    update_failed: HashMap<AppId, u64>,
+    /// Games that start once their update is in.
+    launch_after_update: HashMap<AppId, (PathBuf, client::LaunchArgs)>,
     /// Games whose cloud usage was looked up this session.
     cloud_checked: BTreeSet<AppId>,
     /// Steam Cloud file list shown in Properties for this game.
@@ -482,7 +492,10 @@ impl Extension for Library {
             r.on_event(event, ctx);
         }
         match event {
-            client::Event::VerifyFinished { app_id, result } => self.verify_finished(ctx, *app_id, result),
+            client::Event::VerifyFinished { app_id, result } => {
+                self.verify_finished(ctx, *app_id, result);
+                self.auto_update(ctx);
+            }
             client::Event::MoveFinished { app_id, result } => {
                 let name = ctx
                     .state
@@ -544,6 +557,7 @@ impl Extension for Library {
                 ctx.send(Command::LoadPlayerGames { steam_id: *steam_id, language: i18n::language().steam_name().into() });
             }
             client::Event::LoggedOut { .. } => {
+                self.launch_after_update.clear();
                 self.family_loading = false;
                 self.preferred_copy = None;
                 self.pending_preferred_copy = None;
@@ -568,12 +582,30 @@ impl Extension for Library {
             }
             client::Event::Apps(_) => {
                 self.send_cloud_settings(ctx);
-                self.auto_update(ctx);
             }
+            // After sign-in and after each check for new builds.
             client::Event::AppsResolved { recheck } => {
                 self.license_rechecks = Some(recheck.clone());
                 self.builds.clear();
                 self.record_quiet_builds(ctx);
+                self.auto_update(ctx);
+            }
+            // Taken out of the queue: like a cancelled download.
+            client::Event::DownloadRemoved { app_id } => {
+                let build = self.newest_build(ctx, *app_id);
+                self.auto_tried.insert(*app_id, build);
+                self.update_failed.insert(*app_id, build);
+                self.launch_after_update.remove(app_id);
+            }
+            // Tried again when a game closes or at the next check.
+            client::Event::AutoInstallRefused { app_id } => {
+                self.auto_tried.remove(app_id);
+            }
+            client::Event::UpdateWindow { open } => {
+                if !open {
+                    self.auto_tried.clear();
+                }
+                self.auto_update(ctx);
             }
             client::Event::GameStopped { .. } => {
                 self.record_quiet_builds(ctx);
@@ -583,7 +615,7 @@ impl Extension for Library {
                 let Some(g) = ctx.local.games.iter().find(|g| g.app_id == *app_id).cloned() else { return };
                 ctx.toast(t!("{name} uses Steam DRM: starting it again through Steam", name = g.name.clone()));
                 let args = self.launch_args_for(*app_id);
-                self.launch_or_notice(ctx, *app_id, g.install_dir, args);
+                self.start_or_notice(ctx, *app_id, g.install_dir, args);
             }
             client::Event::SteamCollections { steam_id, result: Ok(list) } if self.account == Some(*steam_id) => self.merge_steam_collections(list),
             client::Event::SteamCollectionsSaved { steam_id, save, delete, result } if self.account == Some(*steam_id) => {
@@ -628,6 +660,8 @@ impl Extension for Library {
                 if let Some((_, e)) = report.errors.first() {
                     ctx.toast(t!("Steam Cloud: {error}", error = i18n::tr_dyn(e)));
                 }
+                // Its saves are up: the game that just closed can update.
+                self.auto_update(ctx);
             }
             _ => {}
         }
@@ -638,13 +672,26 @@ impl Extension for Library {
             }
             {
                 self.seen_finished.insert(*app_id);
+                let launch = self.launch_after_update.remove(app_id);
                 match result {
                     Ok(_) => {
-                        ctx.toast(t!("{name} is ready to play", name = ctx.state.app_name(*app_id).unwrap_or_default()));
+                        self.update_failed.remove(app_id);
                         ctx.act(extensions::Action::ReloadLocal);
                         self.shortcut_for_finished(ctx, *app_id);
+                        match launch {
+                            // Not on top of another game started meanwhile.
+                            Some((dir, args)) if ctx.state.playing.is_none() && ctx.state.launching.is_none() => {
+                                self.start_or_notice(ctx, *app_id, dir, args);
+                            }
+                            _ => ctx.toast(t!("{name} is ready to play", name = ctx.state.app_name(*app_id).unwrap_or_default())),
+                        }
                     }
-                    Err(e) => ctx.toast(t!("Download failed: {error}", error = e)),
+                    Err(e) => {
+                        let build = self.newest_build(ctx, *app_id);
+                        self.auto_tried.insert(*app_id, build);
+                        self.update_failed.insert(*app_id, build);
+                        ctx.toast(t!("Download failed: {error}", error = e));
+                    }
                 }
             }
         }
@@ -1401,32 +1448,99 @@ impl Library {
         }
     }
 
-    /// Like Steam: queue games that need an update, unless auto-updates are
-    /// off (globally, or "only when I launch it" for the game).
+    /// Like Steam: queue games that need an update (a newer build, or one
+    /// their manifest asks for), unless automatic updates are off, the game
+    /// only updates when launched, or the update schedule says not now.
     fn auto_update(&mut self, ctx: &mut Ctx) {
         let on = self.flags.as_ref().is_some_and(|f| f.lock().unwrap().auto_updates);
-        if !on || ctx.state.apps.is_none() {
+        if !on {
+            self.auto_tried.clear();
+        }
+        // Builds are compared with what Steam lists now, not the saved library.
+        if !on || ctx.state.update_window != Some(true) || ctx.state.link != client::Link::Online || self.license_rechecks.is_none() {
             return;
         }
-        let due: Vec<(AppId, std::path::PathBuf)> = ctx
-            .local
-            .games
-            .iter()
-            .filter(|g| g.state == model::InstallState::UpdateRequired)
-            .filter(|g| self.games.get(&g.app_id).is_none_or(|s| s.auto_update != 1))
-            .filter(|g| !ctx.state.downloads.contains_key(&g.app_id) && !ctx.state.download_queue.contains(&g.app_id))
-            .filter(|g| self.auto_queued.insert(g.app_id))
-            .map(|g| (g.app_id, g.library.clone()))
-            .collect();
-        for (id, lib) in due {
-            // Nothing to be done about it here, so don't bring it up either.
-            let installed = ctx.local.games.iter().find(|g| g.app_id == id);
-            if !Self::branch_available(ctx, id, &self.branch_for(id, installed)) {
-                self.auto_queued.remove(&id);
+        let mode = |lib: &Self, id: AppId| lib.games.get(&id).map_or(0, |s| s.auto_update);
+        let mut games: Vec<InstalledGame> = ctx.local.games.clone();
+        // High priority first: the first one queued starts right away.
+        games.sort_by_key(|g| mode(self, g.app_id) != 2);
+        for g in games {
+            let id = g.app_id;
+            if mode(self, id) == 1 {
+                // Turned back to automatic later, it may be tried again.
+                self.auto_tried.remove(&id);
                 continue;
             }
-            self.queue_install(ctx, id, Some(lib));
+            if self.is_app_busy(ctx, id)
+                || ctx.state.launching == Some(id)
+                || !matches!(g.state, model::InstallState::Installed | model::InstallState::UpdateRequired)
+                || !self.needs_update(ctx, &g)
+            {
+                continue;
+            }
+            let build = self.newest_build(ctx, id);
+            if self.auto_tried.insert(id, build) == Some(build) {
+                continue;
+            }
+            let request = self.install_request(ctx, id, Some(g.library.clone()), String::new(), false);
+            ctx.send(Command::AutoInstall(request));
         }
+    }
+
+    /// The newest build of an installed game's version (0: unknown).
+    fn newest_build(&self, ctx: &Ctx, id: AppId) -> u64 {
+        ctx.local.games.iter().find(|g| g.app_id == id).map_or(0, |g| Self::latest_build(ctx, id, &local::manage::installed_build(g).1))
+    }
+
+    /// The per-game "Automatic updates" and "Background downloads" choices.
+    pub(crate) fn download_choices(&self) -> client::update_policy::DownloadPolicy {
+        let mut p = client::update_policy::DownloadPolicy::default();
+        for (id, s) in &self.games {
+            match s.auto_update {
+                1 => p.on_launch.insert(*id),
+                2 => p.high_priority.insert(*id),
+                _ => false,
+            };
+            match s.background {
+                1 => p.allow.insert(*id),
+                2 => p.never.insert(*id),
+                _ => false,
+            };
+        }
+        p
+    }
+
+    /// A game about to start that has an update waiting is updated first and
+    /// starts by itself afterwards. False: start it now. (Not connected,
+    /// or this update failed or was cancelled before: it starts as it is.)
+    pub(crate) fn update_before_launch(&mut self, ctx: &mut Ctx, id: AppId, install_dir: &std::path::Path, args: &client::LaunchArgs) -> bool {
+        if ctx.state.link != client::Link::Online || ctx.state.apps.is_none() || ctx.state.playing == Some(id) {
+            return false;
+        }
+        let Some(g) = ctx.local.games.iter().find(|g| g.app_id == id).cloned() else { return false };
+        let active = ctx.state.downloads.get(&id).filter(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed));
+        if active.is_some_and(|d| d.verifying()) {
+            return false;
+        }
+        if active.is_some() || ctx.state.download_queue.contains(&id) {
+            ctx.send(Command::ResumeDownload { app_id: id });
+        } else {
+            let build = self.newest_build(ctx, id);
+            if self.is_app_busy(ctx, id) || self.update_failed.get(&id) == Some(&build) || !self.needs_update(ctx, &g) {
+                return false;
+            }
+            self.auto_tried.insert(id, build);
+            let request = self.install_request(ctx, id, Some(g.library.clone()), String::new(), false);
+            ctx.send(Command::Install(request));
+        }
+        if active.is_none() {
+            // The player waits for this one.
+            ctx.send(Command::DownloadFirst { app_id: id });
+        }
+        self.launch_after_update.insert(id, (install_dir.to_path_buf(), args.clone()));
+        let name = ctx.state.app_name(id).map(String::from).unwrap_or(g.name);
+        ctx.toast(t!("{name} is updating and starts when that's done", name = name));
+        true
     }
 
     fn filtered<'a>(&self, ctx: &'a Ctx) -> Vec<Entry<'a>> {
@@ -2955,7 +3069,7 @@ impl Library {
                                     ctx.send(Command::StopGame { app_id: id });
                                 }
                             }
-                            Some(g) if self.needs_update(ctx, g) => {
+                            Some(g) if self.offers_update(ctx, g) => {
                                 if w::button(ui, t, Some(icons::DOWNLOAD), t!("Update"), w::Kind::Primary, w::Size::Lg).clicked() {
                                     self.queue_install(ctx, id, Some(g.library.clone()));
                                 }
@@ -3372,6 +3486,9 @@ impl Library {
             ctx.toast(why);
             return;
         }
+        // Removed from the queue again, it doesn't come back by itself.
+        self.auto_tried.insert(id, self.newest_build(ctx, id));
+        self.launch_after_update.remove(&id);
         ctx.send(Command::Install(request));
         ctx.toast(t!("Added to downloads"));
     }
@@ -3957,7 +4074,7 @@ impl Library {
             Some(_) if self.uninstalling.contains_key(&id) => MainAction::Uninstalling,
             Some(_) if ctx.state.playing == Some(id) => MainAction::Running,
             Some(_) if ctx.state.launching == Some(id) => MainAction::Preparing,
-            Some(g) if self.needs_update(ctx, &g) => MainAction::Update,
+            Some(g) if self.offers_update(ctx, &g) => MainAction::Update,
             Some(_) if ctx.state.cloud_syncing.contains(&id) => MainAction::Syncing,
             Some(_) => MainAction::Play,
             None if ctx.state.apps.as_ref().is_some_and(|a| a.contains_key(&id)) => MainAction::Install,
@@ -4030,6 +4147,12 @@ impl Library {
         self.builds[&g.app_id].1
     }
 
+    /// Is the main button "Update"? A game set to "Only update when I launch
+    /// it" keeps "Play", which updates it first.
+    fn offers_update(&mut self, ctx: &Ctx, g: &InstalledGame) -> bool {
+        self.games.get(&g.app_id).is_none_or(|s| s.auto_update != 1) && self.needs_update(ctx, g)
+    }
+
     /// A newer build that changes nothing for this account needs no download:
     /// note its number in the game's manifest, like a finished update would,
     /// so Steam and the game see the build they expect. Only forward, and
@@ -4086,7 +4209,14 @@ impl Library {
     /// The game's main button, like Steam's: Play, Update, or what's running.
     /// Start a game, or — the first time a Steam-DRM game is launched — show
     /// the one-time notice about the background Steam instance first.
+    /// An update that is waiting is installed before.
     fn launch_or_notice(&mut self, ctx: &mut Ctx, id: AppId, install_dir: PathBuf, args: client::LaunchArgs) {
+        if !self.update_before_launch(ctx, id, &install_dir, &args) {
+            self.start_or_notice(ctx, id, install_dir, args);
+        }
+    }
+
+    fn start_or_notice(&mut self, ctx: &mut Ctx, id: AppId, install_dir: PathBuf, args: client::LaunchArgs) {
         let is_drm = ctx.state.apps.as_ref().and_then(|a| a.get(&id)).is_some_and(|o| is_steam_drm(&client::launch_mode_cached(o, &install_dir)));
         let acked = self.flags.as_ref().is_some_and(|f| f.lock().unwrap().drm_host_ack);
         if is_drm && !acked {
@@ -4111,7 +4241,7 @@ impl Library {
             ui.add_enabled_ui(false, |ui| w::button(ui, t, Some(icons::PLAY), t!("Running"), w::Kind::Play, w::Size::Lg));
         } else if ctx.state.launching == Some(id) {
             ui.add_enabled_ui(false, |ui| w::button(ui, t, Some(icons::CLOCK), t!("Launching…"), w::Kind::Play, w::Size::Lg));
-        } else if self.needs_update(ctx, g) {
+        } else if self.offers_update(ctx, g) {
             if w::button(ui, t, Some(icons::DOWNLOAD), t!("Update"), w::Kind::Primary, w::Size::Lg).clicked() {
                 self.queue_install(ctx, id, Some(g.library.clone()));
             }
@@ -6033,24 +6163,26 @@ mod themed_library_tests {
         let client = client::Client::from_sender(tx);
         let theme = Theme::default();
         let mut registry = extensions::Registry::default();
-        let mut state = client::State::default();
+        let mut state = client::State { update_window: Some(true), ..Default::default() };
+        state.apply(&Event::Link(client::Link::Online));
         let mut run = |library: &mut Library, app: &model::OwnedApp, act: &mut dyn FnMut(&mut Library, &mut Ctx)| {
             let mut actions = Vec::new();
             state.apply(&Event::Apps(vec![app.clone()]));
             act(library, &mut Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions));
             let mut sent = Vec::new();
             while let Ok(command) = commands.try_recv() {
-                if let Command::Install(r) = command {
+                if let Command::Install(r) | Command::AutoInstall(r) = command {
                     sent.push(r.branch);
                 }
             }
             sent
         };
-        let mut library = Library { flags: Some(Arc::new(Mutex::new(super::super::settings::AppFlags { auto_updates: true, ..Default::default() }))), ..Default::default() };
+        let mut library = Library { flags: Some(Arc::new(Mutex::new(super::super::settings::AppFlags { auto_updates: true, ..Default::default() }))), license_rechecks: Some(Default::default()), ..Default::default() };
         let update = &mut |l: &mut Library, ctx: &mut Ctx| l.queue_install(ctx, 620, None);
 
         // The Update button, automatic updates, and the repair after a check.
         assert_eq!(run(&mut library, &app, update), ["legacy"]);
+        library.auto_tried.clear();
         assert_eq!(run(&mut library, &app, &mut |l, ctx| l.auto_update(ctx)), ["legacy"]);
         let damaged = local::manage::VerifyReport { files: 2, ok: 1, missing: vec!["a".into()], ..Default::default() };
         assert_eq!(run(&mut library, &app, &mut |l, ctx| l.verify_finished(ctx, 620, &Ok(damaged.clone()))), ["legacy"]);
@@ -6075,7 +6207,7 @@ mod themed_library_tests {
                 app.branches.retain(|b| b.name != "private");
             }
             assert!(run(&mut library, &app, update).is_empty());
-            library.auto_queued.clear();
+            library.auto_tried.clear();
             assert!(run(&mut library, &app, &mut |l, ctx| l.auto_update(ctx)).is_empty());
             assert!(run(&mut library, &app, &mut |l, ctx| l.verify_finished(ctx, 620, &Ok(damaged.clone()))).is_empty());
             assert!(run(&mut library, &app, &mut |l, ctx| l.apply_game_changes(ctx, 620, root.clone())).is_empty());

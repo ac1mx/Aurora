@@ -687,6 +687,8 @@ struct Online {
     /// Automatic downloads are allowed (the "Automatic updates" setting). When
     /// off, downloads aren't resumed by themselves on startup.
     auto_downloads: bool,
+    /// The update schedule and per-game download choices.
+    gate: crate::update_policy::Gate,
     /// The offline cache needs writing; when it was last written.
     cache_dirty: bool,
     cache_saved: std::time::Instant,
@@ -815,6 +817,7 @@ async fn online(
         unconnected_play: HashMap::new(),
         auto_paused: false,
         auto_downloads: true,
+        gate: Default::default(),
         cache_dirty: false,
         cache_saved: std::time::Instant::now(),
         active_groups: Default::default(),
@@ -1012,6 +1015,7 @@ async fn online(
     }
 
     loop {
+        st.gate_downloads(sink, &dl_tx);
         let conn = st.conn.clone();
         tokio::select! {
             p = events.recv() => match p {
@@ -1816,18 +1820,33 @@ async fn online(
                     } else {
                         // A download being cancelled doesn't count: "Apply now" restarts it.
                         let running = st.active.as_ref().is_some_and(|(a, p)| *a == req.app_id && !p.cancel.load(std::sync::atomic::Ordering::Relaxed));
+                        st.start_by_hand(req.app_id);
                         if !running && !st.queue.iter().any(|q| q.app_id == req.app_id) {
-                            st.queue.push_back(req);
+                            st.enqueue(req);
                         }
                         st.pump(sink, &dl_tx);
                         st.save_downloads();
                     }
                 }
+                Some(Command::AutoInstall(req)) => {
+                    let in_storage = storage_busy(storage, req.app_id);
+                    st.auto_install(req, in_storage, sink, &dl_tx);
+                }
+                Some(Command::DownloadPolicy(policy)) => {
+                    st.gate.window_open = policy.window_open(crate::update_policy::local_hour());
+                    st.gate.policy = Some(policy);
+                    st.drop_waiting_updates(sink);
+                    sink(Event::UpdateWindow { open: st.gate.window_open });
+                }
                 Some(Command::PauseDownload { app_id }) => {
                     st.auto_paused = false;
+                    st.gate.paused_for_game = false;
                     st.with_progress(app_id, |p| p.paused.store(true, std::sync::atomic::Ordering::Relaxed));
                 }
-                Some(Command::ResumeDownload { app_id }) => st.with_progress(app_id, |p| p.paused.store(false, std::sync::atomic::Ordering::Relaxed)),
+                Some(Command::ResumeDownload { app_id }) => {
+                    st.start_by_hand(app_id);
+                    st.with_progress(app_id, |p| p.paused.store(false, std::sync::atomic::Ordering::Relaxed));
+                }
                 Some(Command::SetAutoDownloads(on)) => {
                     st.auto_downloads = on;
                     // Turned back on: pick up anything saved and get it going
@@ -1836,15 +1855,8 @@ async fn online(
                         st.restore_downloads(sink, &dl_tx);
                     }
                 }
-                Some(Command::CancelDownload { app_id }) => {
-                    st.queue.retain(|q| q.app_id != app_id);
-                    st.with_progress(app_id, |p| p.cancel.store(true, std::sync::atomic::Ordering::Relaxed));
-                    if st.active_req.as_ref().is_some_and(|r| r.app_id == app_id) {
-                        st.active_req = None;
-                    }
-                    st.save_downloads();
-                    sink(Event::DownloadQueue(st.queue.iter().map(|q| q.app_id).collect()));
-                }
+                Some(Command::CancelDownload { app_id }) => st.cancel_download(app_id, sink),
+                Some(Command::DownloadFirst { app_id }) => st.download_first(app_id, sink),
                 Some(Command::ReorderDownloads(order)) => {
                     st.queue = reorder(std::mem::take(&mut st.queue), &order);
                     st.save_downloads();
@@ -2008,10 +2020,9 @@ async fn online(
             }
             Some(()) = flush_rx.recv() => st.flush_cloud(sink),
             Some((app_id, result)) = dl_rx.recv() => {
-                st.active = None;
-                st.active_req = None;
-                st.auto_paused = false;
-                sink(Event::DownloadFinished { app_id, result });
+                if !st.back_to_queue(&result) {
+                    sink(Event::DownloadFinished { app_id, result });
+                }
                 st.pump(sink, &dl_tx);
                 st.save_downloads();
             }
@@ -2163,6 +2174,8 @@ async fn online(
                 }
             }
             _ = hb.tick() => {
+                // At least once a minute, window or no window: the schedule.
+                st.check_update_window(sink);
                 if st.link == Link::Online {
                     if conn.send(emsg::CLIENT_HEARTBEAT, &CMsgClientHeartBeat { send_reply: Some(false) }).is_err() {
                         lost!("the connection is closed");
@@ -2675,6 +2688,187 @@ impl Online {
         }
     }
 
+    /// Add to the queue: high priority games before the others.
+    fn enqueue(&mut self, req: crate::download::InstallRequest) {
+        let at = self.gate.queue_position(self.queue.iter().map(|q| q.app_id), req.app_id);
+        self.queue.insert(at, req);
+    }
+
+    /// Queue an update found by itself, if it may start.
+    fn auto_install(&mut self, req: crate::download::InstallRequest, in_storage: bool, sink: &Sink, done: &mpsc::UnboundedSender<(AppId, Result<String, String>)>) {
+        let id = req.app_id;
+        if !self.gate.may_auto_update(id, crate::update_policy::local_hour()) {
+            // The window closed in the meantime: say so.
+            self.check_update_window(sink);
+        } else if self.active.as_ref().is_some_and(|(a, _)| *a == id) || self.queue.iter().any(|q| q.app_id == id) {
+            // Already on its way.
+        } else if in_storage || self.running.contains_key(&id) || self.verifying.contains_key(&id) {
+            sink(Event::AutoInstallRefused { app_id: id });
+        } else {
+            self.enqueue(req);
+            self.gate.auto.insert(id);
+            self.pump(sink, done);
+            self.save_downloads();
+        }
+    }
+
+    fn cancel_download(&mut self, app_id: AppId, sink: &Sink) {
+        let queued = self.queue.len();
+        self.queue.retain(|q| q.app_id != app_id);
+        let removed = self.queue.len() != queued;
+        self.gate.auto.remove(&app_id);
+        self.gate.keep_paused.remove(&app_id);
+        if self.gate.first == Some(app_id) {
+            self.gate.first = None;
+        }
+        let running = self.active.as_ref().is_some_and(|(id, _)| *id == app_id);
+        self.with_progress(app_id, |p| {
+            p.keep.store(false, std::sync::atomic::Ordering::Relaxed);
+            p.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        if self.active_req.as_ref().is_some_and(|r| r.app_id == app_id) {
+            self.active_req = None;
+        }
+        self.save_downloads();
+        sink(Event::DownloadQueue(self.queue.iter().map(|q| q.app_id).collect()));
+        if removed && !running {
+            sink(Event::DownloadRemoved { app_id });
+        }
+    }
+
+    /// Run this queued download next. The running one goes back to the queue
+    /// right after it, with what it has.
+    fn download_first(&mut self, app_id: AppId, sink: &Sink) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.queue.iter().any(|q| q.app_id == app_id) {
+            return;
+        }
+        self.start_by_hand(app_id);
+        self.queue = reorder(std::mem::take(&mut self.queue), &[app_id]);
+        self.gate.first = Some(app_id);
+        if let Some((_, p)) = &self.active
+            && self.link == Link::Online
+            && self.apps_fresh
+            && !p.cancel.load(Relaxed)
+        {
+            p.keep.store(true, Relaxed);
+            p.cancel.store(true, Relaxed);
+        }
+        self.save_downloads();
+        sink(Event::DownloadQueue(self.queue.iter().map(|q| q.app_id).collect()));
+    }
+
+    /// The player asked for this download: it doesn't wait for the schedule
+    /// or for the game being played.
+    fn start_by_hand(&mut self, app_id: AppId) {
+        self.gate.auto.remove(&app_id);
+        self.gate.keep_paused.remove(&app_id);
+        if !self.running.is_empty() {
+            self.gate.forced.insert(app_id);
+        }
+        if self.active.as_ref().is_some_and(|(id, _)| *id == app_id) {
+            self.gate.paused_for_game = false;
+        }
+    }
+
+    /// Must this download wait for the game being played?
+    fn held(&self, app_id: AppId) -> bool {
+        self.gate.holds(app_id, !self.running.is_empty(), self.running.contains_key(&app_id))
+    }
+
+    /// The first queued download that may run now.
+    fn next_download(&self) -> Option<usize> {
+        self.queue.iter().position(|q| !self.held(q.app_id))
+    }
+
+    /// Follow "Allow downloads while playing" and each game's "Background
+    /// downloads": pause what must wait for the game being played, let what
+    /// may run go meanwhile, and carry on when the game closes.
+    fn gate_downloads(&mut self, sink: &Sink, done: &mpsc::UnboundedSender<(AppId, Result<String, String>)>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.running.is_empty() {
+            self.gate.forced.clear();
+        }
+        let ready = self.link == Link::Online && self.apps_fresh && self.next_download().is_some();
+        match self.active.clone() {
+            Some((id, p)) if self.held(id) => {
+                if !p.paused.swap(true, Relaxed) {
+                    self.gate.paused_for_game = true;
+                }
+                // Another one may run: this one goes back to the queue with
+                // what it has. (One the player paused keeps its place.)
+                if ready && self.gate.paused_for_game && !p.cancel.load(Relaxed) {
+                    p.keep.store(true, Relaxed);
+                    p.cancel.store(true, Relaxed);
+                }
+            }
+            Some((_, p)) if self.gate.paused_for_game => {
+                self.gate.paused_for_game = false;
+                if self.link == Link::Online {
+                    p.paused.store(false, Relaxed);
+                } else {
+                    // Still waiting, now for the connection.
+                    self.auto_paused = true;
+                }
+            }
+            None if ready => {
+                self.pump(sink, done);
+                self.save_downloads();
+            }
+            _ => {}
+        }
+    }
+
+    /// The running download ended. True when it only made way for another
+    /// (while a game runs, or for one the player waits for): it is first in
+    /// the queue again, or right after the one the player waits for.
+    fn back_to_queue(&mut self, result: &Result<String, String>) -> bool {
+        let (made_way, paused) = self.active.take().map_or((false, false), |(_, p)| {
+            (p.keep.load(std::sync::atomic::Ordering::Relaxed), p.paused.load(std::sync::atomic::Ordering::Relaxed))
+        });
+        let by_player = paused && !self.auto_paused && !self.gate.paused_for_game;
+        let req = self.active_req.take();
+        self.auto_paused = false;
+        self.gate.paused_for_game = false;
+        match req {
+            Some(req) if made_way && result.is_err() => {
+                if !self.queue.iter().any(|q| q.app_id == req.app_id) {
+                    if by_player {
+                        self.gate.keep_paused.insert(req.app_id);
+                    }
+                    let after = self.queue.front().is_some_and(|q| self.gate.first == Some(q.app_id));
+                    self.queue.insert(usize::from(after), req);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Report when the update schedule's window opens or closes.
+    fn check_update_window(&mut self, sink: &Sink) {
+        let Some(open) = self.gate.policy.as_ref().map(|p| p.window_open(crate::update_policy::local_hour())) else { return };
+        if open != self.gate.window_open {
+            self.gate.window_open = open;
+            self.drop_waiting_updates(sink);
+            sink(Event::UpdateWindow { open });
+        }
+    }
+
+    /// Automatic updates that haven't started leave the queue when they may
+    /// not start any more; the app queues them again when they may.
+    fn drop_waiting_updates(&mut self, sink: &Sink) {
+        let hour = crate::update_policy::local_hour();
+        let drop: Vec<AppId> = self.gate.auto.iter().copied().filter(|id| !self.gate.may_auto_update(*id, hour)).collect();
+        if drop.is_empty() {
+            return;
+        }
+        self.gate.auto.retain(|id| !drop.contains(id));
+        self.queue.retain(|q| !drop.contains(&q.app_id));
+        self.save_downloads();
+        sink(Event::DownloadQueue(self.queue.iter().map(|q| q.app_id).collect()));
+    }
+
     /// Start the next queued download if nothing is running.
     fn pump(&mut self, sink: &Sink, done: &mpsc::UnboundedSender<(AppId, Result<String, String>)>) {
         // The queue is reported after the next game leaves it, so the one
@@ -2683,10 +2877,16 @@ impl Online {
             sink(Event::DownloadQueue(self.queue.iter().map(|q| q.app_id).collect()));
             return;
         }
-        let next = self.queue.pop_front();
+        let next = self.next_download().and_then(|i| self.queue.remove(i));
         sink(Event::DownloadQueue(self.queue.iter().map(|q| q.app_id).collect()));
         let Some(req) = next else { return };
         let app_id = req.app_id;
+        // Under way: it carries on when the update window closes, like Steam.
+        self.gate.auto.remove(&app_id);
+        self.gate.paused_for_game = false;
+        if self.gate.first == Some(app_id) {
+            self.gate.first = None;
+        }
         let Some(app) = self.apps.get(&app_id).cloned() else {
             let _ = done.send((app_id, Err("Your library is still loading. Try again in a moment.".into())));
             return;
@@ -2697,6 +2897,7 @@ impl Online {
         let progress = std::sync::Arc::new(depot::Progress::default());
         progress.limit_kbps.store(self.limit_kbps, std::sync::atomic::Ordering::Relaxed);
         progress.concurrency.store(self.concurrency, std::sync::atomic::Ordering::Relaxed);
+        progress.paused.store(self.gate.keep_paused.remove(&app_id), std::sync::atomic::Ordering::Relaxed);
         self.active = Some((app_id, progress.clone()));
         let owned: std::collections::HashSet<AppId> = self.apps.keys().copied().collect();
         let (conn, cell, me, done, sink2) = (self.conn.clone(), self.download_cell.unwrap_or(self.cell_id), self.me, done.clone(), sink.clone());
@@ -2764,7 +2965,8 @@ impl Online {
     }
 
     fn save_downloads(&self) {
-        let list: Vec<&crate::download::InstallRequest> = self.active_req.iter().chain(self.queue.iter()).collect();
+        let list: Vec<SavedDownload<&crate::download::InstallRequest>> =
+            self.active_req.iter().chain(self.queue.iter()).map(|req| SavedDownload { auto: self.gate.auto.contains(&req.app_id), req }).collect();
         let path = self.downloads_path();
         if list.is_empty() {
             let _ = std::fs::remove_file(&path);
@@ -2784,11 +2986,20 @@ impl Online {
             return;
         }
         let Ok(text) = std::fs::read_to_string(self.downloads_path()) else { return };
-        let Ok(list) = serde_json::from_str::<Vec<crate::download::InstallRequest>>(&text) else { return };
-        for req in list {
+        let Ok(list) = serde_json::from_str::<Vec<SavedDownload<crate::download::InstallRequest>>>(&text) else { return };
+        let hour = crate::update_policy::local_hour();
+        for SavedDownload { req, auto } in list {
+            // An automatic update that hadn't started is found again when
+            // updates may start.
+            if auto && !self.gate.may_auto_update(req.app_id, hour) {
+                continue;
+            }
             let busy = self.active.as_ref().is_some_and(|a| a.0 == req.app_id) || self.queue.iter().any(|q| q.app_id == req.app_id);
             if !busy && self.apps.contains_key(&req.app_id) {
                 tracing::info!("resuming the download of {}", req.app_id);
+                if auto {
+                    self.gate.auto.insert(req.app_id);
+                }
                 self.queue.push_back(req);
             }
         }
@@ -4953,6 +5164,16 @@ fn validate_support_ticket_url(url: &str) -> Result<reqwest::Url, String> {
     crate::market::validate_steam_url(url, "help.steampowered.com").map_err(|_| "not a Steam Support link".to_string())
 }
 
+/// An unfinished download in `downloads-<account>.json`.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedDownload<R> {
+    #[serde(flatten)]
+    req: R,
+    /// An automatic update that hadn't started.
+    #[serde(default)]
+    auto: bool,
+}
+
 /// The queue in the order asked for; games not in `order` follow, in the
 /// order they were, so nothing is ever dropped.
 fn reorder(queue: std::collections::VecDeque<crate::download::InstallRequest>, order: &[AppId]) -> std::collections::VecDeque<crate::download::InstallRequest> {
@@ -4971,8 +5192,11 @@ fn reorder(queue: std::collections::VecDeque<crate::download::InstallRequest>, o
 mod reorder_tests {
     use super::reorder;
 
+    pub(super) fn request(app_id: u32) -> crate::download::InstallRequest {
+        crate::download::InstallRequest { app_id, library: Default::default(), steam_root: Default::default(), branch: String::new(), language: String::new(), skip_dlc: Vec::new(), add_dlc: Vec::new(), platform: String::new(), repair: false }
+    }
     fn q(ids: &[u32]) -> std::collections::VecDeque<crate::download::InstallRequest> {
-        ids.iter().map(|&app_id| crate::download::InstallRequest { app_id, library: Default::default(), steam_root: Default::default(), branch: String::new(), language: String::new(), skip_dlc: Vec::new(), add_dlc: Vec::new(), platform: String::new(), repair: false }).collect()
+        ids.iter().map(|&id| request(id)).collect()
     }
     fn ids(q: &std::collections::VecDeque<crate::download::InstallRequest>) -> Vec<u32> {
         q.iter().map(|r| r.app_id).collect()
@@ -5075,16 +5299,9 @@ mod reorder_tests {
         assert_eq!(super::rich_presence_broadcast_targets(&friends, &personas), vec![10, 30]);
     }
 
-    #[tokio::test]
-    async fn presence_resync_and_playing_session_state_unblock() {
+    fn online(me: model::SteamId, friend: model::SteamId, conn: &net::Connection, ipc: crate::ipc::Server) -> super::Online {
         use std::collections::HashMap;
-        let me: model::SteamId = 76561198000000123;
-        let friend: model::SteamId = 76561198000000999;
-        let (conn, mut rx) = net::Connection::loopback();
-        conn.set_session(me, 77);
-        let (ipc, _ipc_rx) = crate::ipc::Server::start();
-
-        let mut st = super::Online {
+        super::Online {
             conn: conn.clone(),
             me,
             account: "tester".into(),
@@ -5140,12 +5357,251 @@ mod reorder_tests {
             unconnected_play: HashMap::new(),
             auto_paused: false,
             auto_downloads: true,
+            gate: Default::default(),
             cache_dirty: false,
             cache_saved: std::time::Instant::now(),
             active_groups: Default::default(),
             shader_jobs: Default::default(),
             prefix_setups: Default::default(),
-        };
+        }
+    }
+
+    /// Downloads against a connection that never answers: they stay active.
+    struct Downloads {
+        st: super::Online,
+        tx: tokio::sync::mpsc::UnboundedSender<(model::AppId, Result<String, String>)>,
+        events: std::sync::Arc<std::sync::Mutex<Vec<crate::Event>>>,
+        sink: crate::Sink,
+        _conn: Box<dyn std::any::Any>,
+    }
+
+    impl Downloads {
+        /// `me` also names the file unfinished downloads are saved in.
+        fn new(me: model::SteamId) -> Self {
+            let (conn, rx) = net::Connection::loopback();
+            let (ipc, ipc_rx) = crate::ipc::Server::start();
+            let mut st = online(me, 1, &conn, ipc);
+            st.running.clear();
+            st.playing.clear();
+            st.apps_fresh = true;
+            for id in 1..=9 {
+                st.apps.insert(id, model::OwnedApp { app_id: id, name: format!("Game {id}"), ..Default::default() });
+            }
+            let events: std::sync::Arc<std::sync::Mutex<Vec<crate::Event>>> = Default::default();
+            let seen = events.clone();
+            let sink: crate::Sink = std::sync::Arc::new(move |e| seen.lock().unwrap().push(e));
+            let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+            Self { st, tx, events, sink, _conn: Box::new((rx, ipc_rx)) }
+        }
+        fn policy(&mut self, policy: crate::update_policy::DownloadPolicy) {
+            self.st.gate.policy = Some(policy);
+        }
+        fn add(&mut self, app_id: model::AppId) {
+            self.st.enqueue(super::reorder_tests::request(app_id));
+            self.st.pump(&self.sink, &self.tx);
+        }
+        fn gate(&mut self) {
+            self.st.gate_downloads(&self.sink, &self.tx);
+        }
+        /// The running download, whether it is paused and whether it is making way.
+        fn active(&self) -> Option<(model::AppId, bool, bool)> {
+            use std::sync::atomic::Ordering::Relaxed;
+            self.st.active.as_ref().map(|(id, p)| (*id, p.paused.load(Relaxed), p.keep.load(Relaxed) && p.cancel.load(Relaxed)))
+        }
+        fn queue(&self) -> Vec<model::AppId> {
+            self.st.queue.iter().map(|q| q.app_id).collect()
+        }
+        fn ended(&mut self) -> bool {
+            let requeued = self.st.back_to_queue(&Err("cancelled".into()));
+            self.st.pump(&self.sink, &self.tx);
+            requeued
+        }
+    }
+
+    impl Drop for Downloads {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(self.st.downloads_path());
+        }
+    }
+
+    #[tokio::test]
+    async fn downloads_wait_for_the_game_and_carry_on_after_it() {
+        let mut d = Downloads::new(9_000_000_001);
+        d.policy(Default::default());
+        d.add(1);
+        d.add(2);
+        d.gate();
+        assert_eq!(d.active(), Some((1, false, false)));
+        d.st.running.insert(7, 0);
+        d.gate();
+        assert_eq!((d.active(), d.queue()), (Some((1, true, false)), vec![2]));
+        // The player resumes it, then pauses it: that pause outlives the game.
+        d.st.start_by_hand(1);
+        d.st.with_progress(1, |p| p.paused.store(false, std::sync::atomic::Ordering::Relaxed));
+        d.gate();
+        assert_eq!(d.active(), Some((1, false, false)));
+        d.st.gate.forced.clear();
+        d.gate();
+        assert_eq!(d.active(), Some((1, true, false)));
+        d.st.running.clear();
+        d.gate();
+        assert_eq!(d.active(), Some((1, false, false)));
+        d.st.with_progress(1, |p| p.paused.store(true, std::sync::atomic::Ordering::Relaxed));
+        d.st.running.insert(7, 0);
+        d.gate();
+        d.st.running.clear();
+        d.gate();
+        assert_eq!(d.active(), Some((1, true, false)));
+    }
+
+    #[tokio::test]
+    async fn a_game_always_allowed_downloads_while_the_others_wait() {
+        let mut d = Downloads::new(9_000_000_002);
+        d.policy(crate::update_policy::DownloadPolicy { allow: [3].into(), ..Default::default() });
+        for id in [1, 2, 3] {
+            d.add(id);
+        }
+        d.st.running.insert(7, 0);
+        d.gate();
+        assert_eq!(d.active(), Some((1, true, true)));
+        assert!(d.ended(), "not reported as a failed download");
+        assert_eq!((d.active(), d.queue()), (Some((3, false, false)), vec![1, 2]));
+        // "Always allow" done, the game still on: the others keep waiting.
+        assert!(!d.ended());
+        d.gate();
+        assert_eq!((d.active(), d.queue()), (None, vec![1, 2]));
+        d.st.running.clear();
+        d.gate();
+        assert_eq!((d.active(), d.queue()), (Some((1, false, false)), vec![2]));
+    }
+
+    #[tokio::test]
+    async fn a_download_the_player_waits_for_goes_before_the_running_one() {
+        let mut d = Downloads::new(9_000_000_007);
+        for id in [1, 2, 3] {
+            d.add(id);
+        }
+        d.st.download_first(3, &d.sink);
+        assert_eq!((d.active(), d.queue()), (Some((1, false, true)), vec![3, 2]));
+        assert!(d.ended(), "not reported as a failed download");
+        assert_eq!((d.active(), d.queue()), (Some((3, false, false)), vec![1, 2]));
+        assert!(!d.ended());
+        assert_eq!((d.active(), d.queue()), (Some((1, false, false)), vec![2]));
+        // One the player paused makes way too, and is still paused after it.
+        d.st.with_progress(1, |p| p.paused.store(true, std::sync::atomic::Ordering::Relaxed));
+        d.st.download_first(2, &d.sink);
+        assert!(d.ended());
+        assert_eq!((d.active(), d.queue()), (Some((2, false, false)), vec![1]));
+        assert!(!d.ended());
+        assert_eq!(d.active(), Some((1, true, false)));
+        // Running already: nothing to do.
+        d.st.download_first(1, &d.sink);
+        assert_eq!(d.active(), Some((1, true, false)));
+    }
+
+    #[tokio::test]
+    async fn only_a_download_that_hadnt_started_is_reported_as_removed() {
+        let mut d = Downloads::new(9_000_000_008);
+        d.add(1);
+        d.add(2);
+        let removed = |d: &Downloads| d.events.lock().unwrap().iter().filter_map(|e| if let crate::Event::DownloadRemoved { app_id } = e { Some(*app_id) } else { None }).collect::<Vec<_>>();
+        d.st.cancel_download(1, &d.sink);
+        assert!(!d.ended(), "ends as cancelled");
+        assert_eq!(d.active().map(|a| a.0), Some(2));
+        d.add(3);
+        assert!(removed(&d).is_empty());
+        d.st.cancel_download(3, &d.sink);
+        assert_eq!(removed(&d), [3]);
+    }
+
+    #[tokio::test]
+    async fn an_automatic_update_of_a_game_in_use_is_refused_out_loud() {
+        let mut d = Downloads::new(9_000_000_009);
+        d.policy(crate::update_policy::DownloadPolicy { auto_updates: true, while_playing: true, ..Default::default() });
+        d.st.running.insert(1, 0);
+        for (id, in_storage) in [(1, false), (2, true), (3, false), (3, false)] {
+            d.st.auto_install(super::reorder_tests::request(id), in_storage, &d.sink, &d.tx);
+        }
+        let refused: Vec<_> = d.events.lock().unwrap().iter().filter_map(|e| if let crate::Event::AutoInstallRefused { app_id } = e { Some(*app_id) } else { None }).collect();
+        assert_eq!(refused, [1, 2], "not the one already on its way");
+        assert_eq!((d.active().map(|a| a.0), d.queue()), (Some(3), vec![]));
+    }
+
+    #[tokio::test]
+    async fn never_allowed_waits_even_when_downloads_may_run_while_playing() {
+        let mut d = Downloads::new(9_000_000_003);
+        d.policy(crate::update_policy::DownloadPolicy { while_playing: true, never: [1].into(), ..Default::default() });
+        d.st.running.insert(7, 0);
+        d.add(1);
+        assert_eq!((d.active(), d.queue()), (None, vec![1]));
+        d.add(2);
+        assert_eq!((d.active(), d.queue()), (Some((2, false, false)), vec![1]));
+    }
+
+    #[tokio::test]
+    async fn a_dropped_connection_and_a_game_dont_undo_each_others_pause() {
+        let mut d = Downloads::new(9_000_000_004);
+        d.policy(Default::default());
+        d.add(1);
+        d.st.running.insert(7, 0);
+        d.gate();
+        d.st.link = crate::Link::Offline;
+        d.st.running.clear();
+        d.gate();
+        assert_eq!(d.active(), Some((1, true, false)));
+        assert!(d.st.auto_paused, "waits for the connection now");
+    }
+
+    #[tokio::test]
+    async fn the_window_closing_drops_only_updates_that_havent_started() {
+        let mut d = Downloads::new(9_000_000_005);
+        let hour = crate::update_policy::local_hour();
+        let later = (hour + 2) % 24;
+        d.policy(crate::update_policy::DownloadPolicy { auto_updates: true, ..Default::default() });
+        for id in [1, 2, 3] {
+            d.add(id);
+        }
+        d.st.gate.auto = [2].into(); // 1 runs, 3 was asked for by the player
+        d.st.gate.window_open = true;
+        d.st.save_downloads();
+        d.policy(crate::update_policy::DownloadPolicy { auto_updates: true, window: Some((later, (later + 1) % 24)), ..Default::default() });
+        d.st.check_update_window(&d.sink);
+        assert_eq!((d.active(), d.queue()), (Some((1, false, false)), vec![3]));
+        assert!(matches!(d.events.lock().unwrap().last(), Some(crate::Event::UpdateWindow { open: false })));
+        let n = d.events.lock().unwrap().len();
+        d.st.check_update_window(&d.sink);
+        assert_eq!(d.events.lock().unwrap().len(), n, "reported once");
+    }
+
+    #[tokio::test]
+    async fn a_restart_keeps_started_downloads_and_leaves_automatic_ones_to_the_schedule() {
+        let me = 9_000_000_006;
+        let mut d = Downloads::new(me);
+        for id in [1, 2, 3] {
+            d.add(id);
+        }
+        d.st.gate.auto = [2].into();
+        d.st.save_downloads();
+        let mut again = Downloads::new(me);
+        again.st.restore_downloads(&again.sink.clone(), &again.tx.clone());
+        assert_eq!((again.active().map(|a| a.0), again.queue()), (Some(1), vec![3]));
+        // Lists saved before this version have no mark.
+        std::fs::write(again.st.downloads_path(), serde_json::to_string(&[super::reorder_tests::request(4)]).unwrap()).unwrap();
+        let mut old = Downloads::new(me);
+        old.st.restore_downloads(&old.sink.clone(), &old.tx.clone());
+        assert_eq!(old.active().map(|a| a.0), Some(4));
+    }
+
+    #[tokio::test]
+    async fn presence_resync_and_playing_session_state_unblock() {
+        use std::collections::HashMap;
+        let me: model::SteamId = 76561198000000123;
+        let friend: model::SteamId = 76561198000000999;
+        let (conn, mut rx) = net::Connection::loopback();
+        conn.set_session(me, 77);
+        let (ipc, _ipc_rx) = crate::ipc::Server::start();
+
+        let mut st = online(me, friend, &conn, ipc);
 
         // While blocked by another playing session, nothing is sent.
         st.sync_playing_presence();

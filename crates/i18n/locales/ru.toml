@@ -507,6 +507,10 @@
 
 # --- Downloads ---
 "Downloads paused while you play" = "Загрузки приостановлены, пока вы играете"
+"Updates when you launch it" = "Обновится при запуске"
+"Waiting for the update schedule: starts at {time}" = "Ждёт времени обновлений: начнётся в {time}"
+"Waiting until you stop playing" = "Ожидает, пока вы закончите играть"
+"{name} is updating and starts when that's done" = "{name} обновляется и запустится после этого"
 "Preparing…" = "Подготовка…"
 "Checking files…" = "Проверка файлов…"
 "Finishing…" = "Завершение…"

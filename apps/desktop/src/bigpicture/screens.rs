@@ -2119,7 +2119,9 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             }
             let name = f.app.state.app_name(*id).unwrap_or_default().to_string();
             paint::line(&p, pos2(art_r.right() + 24.0 * s, row.center().y - 4.0 * s), Align2::LEFT_BOTTOM, &name, w::font_semibold(24.0 * s), f.t.text, (width - 660.0 * s).max(160.0 * s));
-            p.text(pos2(art_r.right() + 24.0 * s, row.center().y + 4.0 * s), Align2::LEFT_TOP, t!("Queued · position {n}", n = n + 1), w::font(18.0 * s), f.t.text_dim);
+            let waits = with_downloads(f.app, f.actions, |dl, cx| dl.waits_for_game(cx.state, *id)).unwrap_or(false);
+            let status = if waits { t!("Waiting until you stop playing").to_string() } else { t!("Queued · position {n}", n = n + 1) };
+            p.text(pos2(art_r.right() + 24.0 * s, row.center().y + 4.0 * s), Align2::LEFT_TOP, status, w::font(18.0 * s), f.t.text_dim);
 
             let mut bx = row.right() - 20.0 * s;
             let rm_label = t!("Remove");
@@ -2128,6 +2130,15 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             let (_, rm_hit) = button(bp, ui, f, Id::unique(("bp-q-remove", *id)), pos2(bx, row.center().y - 36.0 * s), rm_w, Some(icons::TRASH), rm_label, Kind::Secondary, None);
             if rm_hit.activated {
                 f.app.client.send(Command::CancelDownload { app_id: *id });
+            }
+            if waits && active.is_empty() {
+                let go_label = t!("Resume");
+                let go_w = paint::pill_width(ui, true, go_label, s);
+                bx -= go_w + 10.0 * s;
+                let (_, go_hit) = button(bp, ui, f, Id::unique(("bp-q-go", *id)), pos2(bx, row.center().y - 36.0 * s), go_w, Some(icons::PLAY), go_label, Kind::Secondary, None);
+                if go_hit.activated {
+                    f.app.client.send(Command::ResumeDownload { app_id: *id });
+                }
             }
             if n + 1 < queue.len() {
                 let dn_w = paint::pill_width(ui, true, "", s).max(84.0 * s);
@@ -2175,7 +2186,9 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                 paint::skeleton(ui, &f.t, art_r, paint::radius(10.0 * s));
             }
             paint::line(&p, pos2(art_r.right() + 24.0 * s, row.center().y - 4.0 * s), Align2::LEFT_BOTTOM, name, w::font_semibold(23.0 * s), f.t.text, (width - 520.0 * s).max(160.0 * s));
-            p.text(pos2(art_r.right() + 24.0 * s, row.center().y + 4.0 * s), Align2::LEFT_TOP, t!("Update required · {size}", size = ui::bytes(*size)), w::font(18.0 * s), f.t.away);
+            let note = with_downloads(f.app, f.actions, |dl, cx| dl.update_note(cx.state, *uid)).flatten();
+            let status = note.map_or_else(|| t!("Update required · {size}", size = ui::bytes(*size)), |n| format!("{n} · {}", ui::bytes(*size)));
+            p.text(pos2(art_r.right() + 24.0 * s, row.center().y + 4.0 * s), Align2::LEFT_TOP, status, w::font(18.0 * s), f.t.away);
             let upd_label = t!("Update");
             let upd_w = paint::pill_width(ui, true, upd_label, s);
             let (_, hit) = button(bp, ui, f, Id::unique(("bp-upd-go", *uid)), pos2(row.right() - 22.0 * s - upd_w, row.center().y - 36.0 * s), upd_w, Some(icons::DOWNLOAD), upd_label, Kind::Primary, None);
