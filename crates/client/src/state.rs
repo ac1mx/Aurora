@@ -109,6 +109,8 @@ pub struct State {
     pub downloads: HashMap<AppId, model::DownloadStatus>,
     pub download_queue: Vec<AppId>,
     pub wishlist: Option<Vec<(AppId, u64)>>,
+    /// Games marked private on the account (`None` until Steam sent them).
+    pub private_apps: Option<std::collections::BTreeSet<AppId>>,
     pub cart: Option<Vec<model::CartLine>>,
     pub license_count: usize,
     /// `None` until PICS has answered.
@@ -827,6 +829,7 @@ impl State {
                 }
             }
             Event::Wishlist(w) => self.wishlist = Some(w.clone()),
+            Event::PrivateApps(p) => self.private_apps = Some(p.clone()),
             Event::Cart(c) => self.cart = Some(c.clone()),
             Event::Unhandled { .. } => {}
             Event::LaunchMode { app_id, mode } => {

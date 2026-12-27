@@ -43,6 +43,7 @@ struct GameSettings {
     controller: u8,
     #[serde(default = "yes")]
     overlay_on: bool,
+    /// Marked as private, until Steam's own list has it.
     private: bool,
     /// Download language ("" = interface language).
     language: String,
@@ -369,6 +370,8 @@ pub struct Library {
     /// "Change Preferred Copy" open for a family game, with the picked lender.
     preferred_copy: Option<(AppId, Option<SteamId>)>,
     pending_preferred_copy: Option<u64>,
+    /// Games whose "Mark as private" change Steam hasn't answered yet.
+    private_changing: HashMap<AppId, bool>,
     preferred_copy_request_id: u64,
     /// A Family load initiated by the game page is still pending.
     family_loading: bool,
@@ -458,6 +461,8 @@ impl Extension for Library {
             r.on_event(event, ctx);
         }
         match event {
+            client::Event::PrivateApps(list) => self.private_apps_arrived(list),
+            client::Event::Link(_) => self.private_changing.clear(),
             client::Event::VerifyFinished { app_id, result } => self.verify_finished(ctx, *app_id, result),
             client::Event::MoveFinished { app_id, result } => {
                 let name = ctx
@@ -778,6 +783,7 @@ impl Extension for Library {
         self.through_steam = saved.through_steam;
         client::launch_through_steam(self.through_steam);
         self.sync_controller_overrides();
+        self.sync_private_apps();
         client::set_app_launch_entries(self.games.iter().filter(|(_, s)| !s.launch_entry.is_empty()).map(|(id, s)| (*id, s.launch_entry.clone())).collect());
         self.sync_overlay_overrides();
         self.sync_launch_routes();

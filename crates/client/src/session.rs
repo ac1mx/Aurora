@@ -5,7 +5,7 @@ use auth::{Device, Guard, PendingAuth};
 use model::{AppId, OwnedApp, Persona, PersonaState, Relationship, SteamId};
 use net::{Connection, Packet, emsg, eresult};
 use proto::*;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -527,6 +527,9 @@ struct Online {
     rich_presence: HashMap<AppId, Vec<(String, String)>>,
     /// Steam told us another session holds the playing lock (`ClientPlayingSessionState`).
     playing_blocked: bool,
+    /// The account's private games, as Steam last sent them.
+    private_apps: BTreeSet<AppId>,
+    private_tx: mpsc::UnboundedSender<crate::privacy::Update>,
     /// Process ids of games we started.
     running: HashMap<AppId, u32>,
     /// Per-game stop flags to cancel launch waits or post-exit grace immediately.
@@ -686,6 +689,7 @@ async fn online(
     // Publish family snapshots and accepted preferences in order.
     let family_gate = std::sync::Arc::new(tokio::sync::Mutex::new(()));
     let me = info.steam_id;
+    let (private_tx, mut private_rx) = mpsc::unbounded_channel::<crate::privacy::Update>();
     let mut st = Online {
         conn: conn.clone(),
         me,
@@ -697,6 +701,8 @@ async fn online(
         playing: Vec::new(),
         rich_presence: HashMap::new(),
         playing_blocked: false,
+        private_apps: Default::default(),
+        private_tx,
         running: HashMap::new(),
         stop_flags: HashMap::new(),
         cell_id: info.cell_id,
@@ -1801,6 +1807,13 @@ async fn online(
                         sink(Event::WorkshopTags { app_id, result });
                     });
                 }
+                Some(Command::SetAppPrivate { app_id, private }) => {
+                    st.set_private(app_id, private, sink);
+                    // Hidden (or shown) at once if it's running.
+                    if st.is_playing(app_id) {
+                        st.report_playing();
+                    }
+                }
                 Some(Command::LoadWishlist) => st.load_wishlist(sink),
                 Some(Command::WishlistAdd { app_id }) => st.wishlist_change(app_id, true, sink),
                 Some(Command::WishlistRemove { app_id }) => st.wishlist_change(app_id, false, sink),
@@ -1951,6 +1964,7 @@ async fn online(
                 sink(Event::VerifyFinished { app_id, result: Ok(report) });
             }
             Some(call) = ipc_rx.recv() => st.ipc_call(call, sink),
+            Some(update) = private_rx.recv() => st.private_update(update, sink),
             Some((app_id, host_cloud_dir)) = exit_rx.recv() => {
                 st.running.remove(&app_id);
                 st.stop_flags.remove(&app_id);
@@ -1992,7 +2006,7 @@ async fn online(
                         let broadcast = rich_presence_broadcast_targets(&st.friends, &st.personas);
                         crate::ipc::rich_presence(&conn, app_id, &[], &broadcast);
                     }
-                    let _ = games_played(&conn, st.me, &st.playing);
+                    let _ = games_played(&conn, st.me, &st.visible_playing());
                 }
                 sink(Event::GameStopped { app_id });
                 if st.drm_relaunch.remove(&app_id) {
@@ -2453,6 +2467,10 @@ impl Online {
                         sink(Event::NotificationsArrived(items));
                     }
                     self.load_notifications(sink);
+                } else if name.starts_with("AccountPrivateAppsClient.NotifyPrivateAppListChanged") {
+                    let n: proto::webui::CAccountPrivateApsClientNotifyPrivateAppListChangedNotification = p.body()?;
+                    let list = Some(crate::privacy::app_list(n.private_apps.as_ref()));
+                    self.private_update(crate::privacy::Update { generation: self.generation, list, change: None, signed_in: false }, sink);
                 } else if name.starts_with("FriendMessagesClient.IncomingMessage") {
                     let n: CFriendMessagesIncomingMessageNotification = p.body()?;
                     match n.chat_entry_type() {
@@ -3500,6 +3518,12 @@ impl Online {
             sink(Event::AntiCheatWarning { app_id, install_dir: dir.to_path_buf(), args: args.clone(), skip_cloud: true });
             return Ok(());
         }
+        // Steam reports these itself, so a private game waits for its list.
+        if matches!(mode, crate::LaunchMode::OfficialSteam { .. } | crate::LaunchMode::HeadlessHost { .. }) && self.unconfirmed_private(app_id) {
+            sink(Event::Error("This game is marked as private, but Steam hasn't confirmed it yet, so friends would see you play. Try again in a moment, or turn off “Mark as private” in its properties.".into()));
+            self.set_private(app_id, true, sink);
+            return Ok(());
+        }
         tracing::info!("{} starts as {mode:?}", app.name);
         sink(Event::LaunchMode { app_id, mode: mode.clone() });
         sink(Event::GameLaunching { app_id });
@@ -3725,9 +3749,7 @@ impl Online {
         self.launched_dirs.insert(app_id, dir.to_path_buf());
         self.add_playing(app_id, pid);
         if self.link == Link::Online {
-            if !self.playing_blocked {
-                let _ = games_played(&self.conn, self.me, &self.playing);
-            }
+            self.report_playing();
         } else {
             // Steam won't see this; keep the time here.
             self.unconnected_play.insert(app_id, (unix_now(), self.link == Link::Offline));
@@ -3864,7 +3886,7 @@ impl Online {
                 } else {
                     self.rich_presence.insert(app_id, pairs.clone());
                 }
-                if self.link == Link::Online && !self.playing_blocked {
+                if self.link == Link::Online && !self.playing_blocked && !self.unconfirmed_private(app_id) {
                     let broadcast = rich_presence_broadcast_targets(&self.friends, &self.personas);
                     crate::ipc::rich_presence(&conn, app_id, &pairs, &broadcast);
                 }
@@ -4389,15 +4411,90 @@ impl Online {
         self.playing.len() != before
     }
 
+    /// Marked private in Aurora, but not (yet) on Steam's list, so Steam
+    /// would show it to friends.
+    fn unconfirmed_private(&self, app_id: AppId) -> bool {
+        !self.private_apps.contains(&app_id) && crate::privacy::wanted().contains(&app_id)
+    }
+
+    /// The games Steam may be told about. Confirmed private ones are
+    /// included: Steam hides those itself and still counts their play time.
+    fn visible_playing(&self) -> Vec<(AppId, u32)> {
+        self.playing.iter().copied().filter(|&(id, _)| !self.unconfirmed_private(id)).collect()
+    }
+
+    fn report_playing(&self) {
+        if self.link == Link::Online && !self.playing_blocked {
+            let _ = games_played(&self.conn, self.me, &self.visible_playing());
+        }
+    }
+
+    fn load_private_apps(&self) {
+        let (conn, tx, generation) = (self.conn.clone(), self.private_tx.clone(), self.generation);
+        tokio::spawn(async move {
+            match crate::privacy::list(&conn).await {
+                Ok(list) => drop(tx.send(crate::privacy::Update { generation, list: Some(list), change: None, signed_in: true })),
+                Err(e) => tracing::warn!("private games: {e}"),
+            }
+        });
+    }
+
+    fn set_private(&self, app_id: AppId, private: bool, sink: &Sink) {
+        // Turning it on offline is sent at the next sign-in.
+        if self.link != Link::Online {
+            if !private && self.private_apps.contains(&app_id) {
+                sink(Event::PrivateApps(self.private_apps.clone()));
+            }
+            return;
+        }
+        let (conn, tx, generation) = (self.conn.clone(), self.private_tx.clone(), self.generation);
+        tokio::spawn(async move {
+            let list = crate::privacy::set(&conn, app_id, private).await.inspect_err(|e| tracing::warn!("private {app_id} -> {private}: {e}")).ok();
+            let _ = tx.send(crate::privacy::Update { generation, list, change: Some((app_id, private)), signed_in: false });
+        });
+    }
+
+    fn private_update(&mut self, update: crate::privacy::Update, sink: &Sink) {
+        if update.generation != self.generation {
+            return;
+        }
+        let before = self.visible_playing();
+        if let Some(list) = update.list {
+            self.private_apps = list;
+        }
+        if let Some((app_id, private)) = update.change {
+            if self.private_apps.contains(&app_id) != private {
+                sink(Event::Error(if private {
+                    "Steam didn't mark the game as private. Aurora tries again at the next sign-in.".into()
+                } else {
+                    "Steam still has the game marked as private. Try again in a moment.".into()
+                }));
+            }
+        }
+        if update.signed_in {
+            // Marked while offline, or before Aurora could tell Steam.
+            for app_id in crate::privacy::wanted() {
+                if !self.private_apps.contains(&app_id) && self.apps.contains_key(&app_id) {
+                    self.set_private(app_id, true, sink);
+                }
+            }
+        }
+        if self.visible_playing() != before {
+            self.sync_playing_presence();
+        }
+        sink(Event::PrivateApps(self.private_apps.clone()));
+    }
+
     /// Report all Aurora-tracked playing games and re-upload their cached
     /// rich presence KV pairs when online and not blocked by another session.
     fn sync_playing_presence(&self) {
         if self.link != Link::Online || self.playing_blocked || self.playing.is_empty() {
             return;
         }
-        let _ = games_played(&self.conn, self.me, &self.playing);
+        let visible = self.visible_playing();
+        let _ = games_played(&self.conn, self.me, &visible);
         let broadcast = rich_presence_broadcast_targets(&self.friends, &self.personas);
-        for &(app_id, _) in &self.playing {
+        for &(app_id, _) in &visible {
             if let Some(pairs) = self.rich_presence.get(&app_id).filter(|p| !p.is_empty()) {
                 crate::ipc::rich_presence(&self.conn, app_id, pairs, &broadcast);
             }
@@ -4416,6 +4513,7 @@ impl Online {
                 sink2(Event::Level(r.player_level()));
             }
         });
+        self.load_private_apps();
         self.load_notifications(sink);
         crate::chat_groups::load_my_groups(self.conn.clone(), self.me, self.active_groups.clone(), sink.clone());
     }
@@ -4540,8 +4638,11 @@ impl Online {
     /// Back online: send play time and game stats recorded while offline.
     fn flush_offline(&self, sink: &Sink) {
         let (conn, sink, me) = (self.conn.clone(), sink.clone(), self.me);
+        let hold = crate::privacy::wanted();
         tokio::spawn(async move {
-            let sessions = offline::play_sessions(me);
+            let mut sessions = offline::play_sessions(me);
+            // Not yet private on Steam: sent at a later sign-in.
+            sessions.retain(|s| !hold.contains(&s.app_id));
             if offline::SEND_TO_STEAM {
                 if let Some((req, unsent)) = build_disconnected_playtime_request(me, &sessions) {
                     // What Steam's own client sends for time played while disconnected.
@@ -5017,6 +5118,8 @@ mod reorder_tests {
             playing: vec![(730, 1234)],
             rich_presence: HashMap::from([(730, vec![("steam_display".into(), "#Status_Playing".into())])]),
             playing_blocked: true,
+            private_apps: Default::default(),
+            private_tx: tokio::sync::mpsc::unbounded_channel().0,
             running: HashMap::from([(730, 1234)]),
             stop_flags: HashMap::new(),
             cell_id: 0,
@@ -5108,6 +5211,53 @@ mod reorder_tests {
         assert!(st.remove_playing(440));
         assert!(st.is_playing(730));
         assert!(!st.is_playing(440));
+
+        // "Mark as private": kept from Steam until its own list has the game.
+        // One test, since the marks are process-wide.
+        let next = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>| net::Packet::decode(&rx.try_recv().expect("a packet")).unwrap().unwrap();
+        let reported = |p: &net::Packet| {
+            assert_eq!(p.emsg, net::emsg::CLIENT_GAMES_PLAYED_WITH_DATA_BLOB);
+            p.body::<proto::CMsgClientGamesPlayed>().unwrap().games_played.iter().filter_map(|g| g.game_id).collect::<Vec<_>>()
+        };
+        while rx.try_recv().is_ok() {}
+        st.add_playing(440, 5678);
+        crate::privacy::set_private_apps([730].into());
+        st.report_playing();
+        assert_eq!(reported(&next(&mut rx)), [440], "an unconfirmed private game isn't reported");
+        st.sync_playing_presence();
+        assert_eq!(reported(&next(&mut rx)), [440]);
+        assert!(rx.try_recv().is_err(), "nor is its rich presence");
+
+        // Steam's list arrives with the game: reported again (Steam hides it).
+        let raw = net::Packet::encode(
+            net::emsg::SERVICE_METHOD,
+            &proto::CMsgProtoBufHeader { target_job_name: Some("AccountPrivateAppsClient.NotifyPrivateAppListChanged#1".into()), ..Default::default() },
+            &proto::webui::CAccountPrivateApsClientNotifyPrivateAppListChangedNotification { private_apps: Some(proto::webui::CAccountPrivateAppList { appids: vec![730] }) },
+        );
+        let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = got.clone();
+        let sink: crate::Sink = std::sync::Arc::new(move |e| seen.lock().unwrap().push(e));
+        st.handle(net::Packet::decode(&raw).unwrap().unwrap(), &sink, &apps_tx).unwrap();
+        assert_eq!(reported(&next(&mut rx)), [730, 440]);
+        assert!(matches!(&got.lock().unwrap()[..], [crate::Event::PrivateApps(l)] if l.contains(&730)));
+
+        // A refused change says so, and the game stays unreported.
+        while rx.try_recv().is_ok() {}
+        got.lock().unwrap().clear();
+        st.private_update(crate::privacy::Update { generation: st.generation, list: Some(Default::default()), change: Some((730, true)), signed_in: false }, &sink);
+        assert_eq!(reported(&next(&mut rx)), [440]);
+        assert!(matches!(&got.lock().unwrap()[..], [crate::Event::Error(_), crate::Event::PrivateApps(l)] if l.is_empty()));
+
+        // At sign-in, a mark Steam doesn't have yet is sent to it.
+        while rx.try_recv().is_ok() {}
+        st.apps.insert(730, model::OwnedApp { app_id: 730, ..Default::default() });
+        st.private_update(crate::privacy::Update { generation: st.generation, list: Some(Default::default()), change: None, signed_in: true }, &sink);
+        tokio::task::yield_now().await;
+        let p = next(&mut rx);
+        assert_eq!(p.header.target_job_name(), "AccountPrivateApps.ToggleAppPrivacy#1");
+        let req: proto::webui::CAccountPrivateAppsToggleAppPrivacyRequest = p.body().unwrap();
+        assert_eq!((req.appids, req.private), (vec![730], Some(true)));
+        crate::privacy::set_private_apps(Default::default());
     }
 }
 
