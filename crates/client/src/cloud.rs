@@ -232,12 +232,13 @@ impl Target {
 
     /// Files on this PC that belong in the cloud: everything in the API
     /// folder plus files matching the Auto-Cloud rules. Cloud name -> path.
-    /// Folders that can't be looked into are added to `blocked`: their files
+    /// Folders that can't be looked into, and links, which aren't followed,
+    /// are added to `blocked`: their files
     /// are unknown, not gone.
     fn scan_local(&self, blocked: &mut BTreeSet<PathBuf>) -> BTreeMap<String, PathBuf> {
         let mut out = BTreeMap::new();
         let remote = self.remote_dir();
-        for file in walk(&remote, true, blocked) {
+        for file in walk(&remote, true, "*", blocked) {
             if let Ok(rel) = file.strip_prefix(&remote) {
                 out.insert(slashes(rel), file);
             }
@@ -246,11 +247,7 @@ impl Target {
             let sub = self.expand(&rule_dir(&rule.path));
             let Some((base, disk_sub)) = self.effective_root_and_sub(&rule.root, &sub) else { continue };
             let dir = join(&base, &disk_sub);
-            for file in walk(&dir, rule.recursive, blocked) {
-                let Some(fname) = file.file_name().and_then(|n| n.to_str()) else { continue };
-                if !glob(&rule.pattern, fname) {
-                    continue;
-                }
+            for file in walk(&dir, rule.recursive, &rule.pattern, blocked) {
                 let Ok(rel) = file.strip_prefix(&dir) else { continue };
                 let mut name = format!("%{}%", canonical_root(&rule.root));
                 if !sub.is_empty() {
@@ -506,7 +503,8 @@ fn canonical_root(root: &str) -> String {
     }
 }
 
-fn walk(dir: &Path, recursive: bool, blocked: &mut BTreeSet<PathBuf>) -> Vec<PathBuf> {
+/// The files under `dir` whose name matches `pattern`.
+fn walk(dir: &Path, recursive: bool, pattern: &str, blocked: &mut BTreeSet<PathBuf>) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let entries = match std::fs::symlink_metadata(dir) {
         Ok(m) if is_link(&m) => {
@@ -530,14 +528,25 @@ fn walk(dir: &Path, recursive: bool, blocked: &mut BTreeSet<PathBuf>) -> Vec<Pat
     for e in entries.flatten() {
         let p = e.path();
         let Ok(em) = std::fs::symlink_metadata(&p) else { continue };
+        let matches = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| glob(pattern, n));
         if is_link(&em) {
+            // Only what would have been synced; a target that is gone (a disk
+            // that isn't connected) can have been either.
+            let missed = match std::fs::metadata(&p) {
+                Ok(target) if target.is_dir() => recursive,
+                Ok(_) => matches,
+                Err(_) => recursive || matches,
+            };
+            if missed {
+                blocked.insert(p);
+            }
             continue;
         }
         if em.is_dir() {
             if recursive {
-                out.extend(walk(&p, true, blocked));
+                out.extend(walk(&p, true, pattern, blocked));
             }
-        } else if em.is_file() {
+        } else if em.is_file() && matches {
             out.push(p);
         }
     }
@@ -1681,8 +1690,27 @@ mod tests {
         assert!(matches!(t.locate(NAME), Place::Blocked(p) if p == documents.join("Game")));
         assert!(matches!(t.locate("%MacAppSupport%x"), Place::Elsewhere));
 
-        // A folder that isn't there yet is fine, and not reported.
+        // Links inside the folder: only those that hide something the rule covers.
         std::fs::remove_file(documents.join("Game")).unwrap();
+        std::fs::create_dir(documents.join("Game")).unwrap();
+        std::fs::write(documents.join("Game/b.sav"), b"save").unwrap();
+        for (target, link) in [(elsewhere.clone(), "profile1"), (elsewhere.join("a.sav"), "a.sav"), (elsewhere.join("a.sav"), "a.log")] {
+            std::os::unix::fs::symlink(target, documents.join("Game").join(link)).unwrap();
+        }
+        for recursive in [false, true] {
+            let mut t = docs_game(root.path());
+            t.config.as_mut().unwrap().save_files[0].recursive = recursive;
+            let mut blocked = BTreeSet::new();
+            assert_eq!(t.scan_local(&mut blocked).into_keys().collect::<Vec<_>>(), ["%WinMyDocuments%Game/b.sav"]);
+            let mut expected = vec![documents.join("Game/a.sav")];
+            if recursive {
+                expected.push(documents.join("Game/profile1"));
+            }
+            assert_eq!(blocked.into_iter().collect::<Vec<_>>(), expected);
+        }
+        std::fs::remove_dir_all(documents.join("Game")).unwrap();
+
+        // A folder that isn't there yet is fine, and not reported.
         let mut blocked = BTreeSet::new();
         assert!(t.scan_local(&mut blocked).is_empty());
         assert!(blocked.is_empty());
