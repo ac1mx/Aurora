@@ -355,7 +355,9 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
                 // launcher replaced it (NetEase swaps in its PGO executable).
                 let untouched = !job.repair && same_as_old && meta.is_some();
                 let size_ok = meta.as_ref().is_some_and(|m| m.len() == f.size);
-                if untouched || (size_ok && (same_as_old || sha1_file_with_buf(&path, &mut hash_buf).is_some_and(|h| f.sha.len() == 20 && h == f.sha))) {
+                // Anything else is judged by what is on disk. That `old` and the
+                // new version agree says nothing about a damaged file.
+                if untouched || (size_ok && f.sha.len() == 20 && sha1_file_with_buf(&path, &mut hash_buf).is_some_and(|h| h == f.sha)) {
                     report.skipped += 1;
                     progress_plan.disk_done.fetch_add(f.size, Ordering::Relaxed);
                     continue;
@@ -960,6 +962,47 @@ mod security_tests {
         let job = DepotJob { depot: 1, manifest: m, key: vec![0; 32], old: None, repair: false };
         let res = install(Arc::new(Cdn::new(vec![])), &dir, vec![job], Arc::new(Progress::default())).await;
         assert!(res.is_err(), "empty SHA must not skip verification");
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod repair_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn repair_replaces_a_damaged_file_that_kept_its_size() {
+        let root = std::env::temp_dir().join(format!("depot-repair-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("game");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.bin"), b"BAD!").unwrap();
+        fs::write(dir.join("copy.bin"), b"good").unwrap();
+        let entry = |name: &str| FileEntry {
+            name: name.into(),
+            size: 4,
+            sha: Sha1::digest(b"good").to_vec(),
+            chunks: vec![Chunk { sha: Sha1::digest(b"good").to_vec(), offset: 0, size: 4, compressed: 4 }],
+            directory: false,
+            executable: false,
+            link: None,
+        };
+        // Verify leaves the same manifest as both the old and the new one.
+        let manifest = |files: &[&str]| Manifest { depot: 1, gid: 1, files: files.iter().map(|n| entry(n)).collect(), ..Default::default() };
+        let job = |files: &[&str]| DepotJob { depot: 1, manifest: manifest(files), key: vec![0; 32], old: Some(manifest(files)), repair: true };
+        let cdn = Arc::new(Cdn::new(vec![]));
+
+        // The same chunk sits undamaged in another file: copied from there.
+        let report = install(cdn.clone(), &dir, vec![job(&["copy.bin", "a.bin"])], Arc::new(Progress::default())).await.unwrap();
+        assert_eq!(fs::read(dir.join("a.bin")).unwrap(), b"good");
+        assert_eq!((report.skipped, report.reused_bytes), (1, 4));
+
+        // Only the damaged file has it: the bad chunk is not copied back but
+        // asked for from the network (which this test doesn't have).
+        fs::write(dir.join("a.bin"), b"BAD!").unwrap();
+        let progress = Arc::new(Progress::default());
+        assert!(install(cdn, &dir, vec![job(&["a.bin"])], progress.clone()).await.is_err());
+        assert_eq!(progress.download_total.load(Ordering::Relaxed), 4);
         let _ = fs::remove_dir_all(&root);
     }
 }
