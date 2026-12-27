@@ -197,6 +197,8 @@ Either may be left out: Aurora then uses its own shell or library. A `[[shell]]`
 - **`page_content`** with room to show it (at least 100×100 px in the default 1440×900 window). Put it in a center `panel` that comes after all other panels: a center panel takes all the remaining space, and panels after it aren't visible. A `row` without a `height` is at most 48 px high, too little for a page.
 - **A way to open Settings** that is always there: a `button` or `menu` item with `action = "navigate:settings"`, or an `account` node without an `action` (its menu has Settings). Nodes with a zero `width` or `height`, or inside a container with one, don't count.
 
+`page_content` takes all the room its container has left, so nodes after it in the same container aren't visible: put bars and controls before it, or in panels of their own. Controls that a large `spacer` or another fixed size pushes out of the default window don't count either.
+
 Every node is a table with `type = "<node_type>"`, node-specific properties, an optional `style = { ... }` table, and (for containers) a `children = [...]` array (typically written with TOML `[[...children]]` array-of-tables syntax).
 
 ### Style Primitives

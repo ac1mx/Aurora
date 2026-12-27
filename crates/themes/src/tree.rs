@@ -958,6 +958,52 @@ fn limit_room(room: (f32, f32), style: &NodeStyle) -> (f32, f32) {
     (room.0.min(width), room.1.min(height))
 }
 
+/// Pixels `style` keeps for its node along `axis`, whatever is in it.
+fn fixed_extent(style: &NodeStyle, axis: Direction) -> f32 {
+    let (size, min) = match axis {
+        Direction::Horizontal => (style.width, style.min_width),
+        Direction::Vertical => (style.height, style.min_height),
+    };
+    let min = min.unwrap_or(0.0);
+    match size {
+        Some(SizeVal::Px(v)) => v.max(min),
+        _ => min,
+    }
+}
+
+/// Take `amount` pixels along `axis`. Either may be infinite.
+fn use_room(room: &mut (f32, f32), axis: Direction, amount: f32) {
+    let left = match axis {
+        Direction::Horizontal => &mut room.0,
+        Direction::Vertical => &mut room.1,
+    };
+    *left = if amount < *left { *left - amount } else { 0.0 };
+}
+
+/// Children of a row that doesn't wrap, in the order the renderer gives them room.
+fn row_order(justify: Justify, children: &[Node]) -> Vec<&Node> {
+    let is_flex = |n: &Node| matches!(n, Node::Spacer { flex: true, .. });
+    let fills = |n: &Node| match n {
+        Node::Button { style, .. } | Node::Box { style, .. } | Node::Row { style, .. } | Node::Col { style, .. } | Node::Text { style, .. } => {
+            style.width == Some(SizeVal::Fill)
+        }
+        _ => false,
+    };
+    if let (Some(first), Some(last)) = (children.iter().position(is_flex), children.iter().rposition(is_flex)) {
+        // Both ends first, then what is between the flexible spacers.
+        return children[..first].iter().chain(children[last..].iter().rev()).chain(&children[first..last]).collect();
+    }
+    match justify {
+        Justify::End => children.iter().rev().collect(),
+        Justify::SpaceBetween => children.iter().take(1).chain(children.iter().skip(1).rev()).collect(),
+        // A single child that fills the row leaves room for the others.
+        Justify::Start if children.iter().filter(|c| fills(c)).count() == 1 => {
+            children.iter().filter(|c| !fills(c)).chain(children.iter().filter(|c| fills(c))).collect()
+        }
+        _ => children.iter().collect(),
+    }
+}
+
 /// What the user can't do without in a custom shell.
 #[derive(Default)]
 struct Essentials {
@@ -977,41 +1023,77 @@ impl Essentials {
 
     /// Nodes that are only shown at times (notifications, wallet, the friends
     /// drawer) don't count as a way to Settings.
-    fn find(&mut self, nodes: &[Node], mut room: (f32, f32)) {
+    ///
+    /// Nodes follow each other along `axis`; without one they wrap. Returns
+    /// whether `page_content` is among them: it takes all the room it is given.
+    fn find<'a>(&mut self, nodes: impl IntoIterator<Item = &'a Node>, axis: Option<Direction>, mut room: (f32, f32)) -> bool {
+        let mut has_page = false;
         for node in nodes {
             match node {
                 Node::Panel { side, size, children, .. } => {
                     let sized = |avail: f32| size.map_or(avail, |s| s.min(avail));
                     match side {
                         PanelSide::Top | PanelSide::Bottom => {
-                            self.find(children, (room.0, sized(room.1)));
+                            has_page |= self.find(children, Some(Direction::Vertical), (room.0, sized(room.1)));
                             room.1 -= size.unwrap_or(0.0).min(room.1);
                         }
                         PanelSide::Left | PanelSide::Right => {
-                            self.find(children, (sized(room.0), room.1));
+                            has_page |= self.find(children, Some(Direction::Vertical), (sized(room.0), room.1));
                             room.0 -= size.unwrap_or(0.0).min(room.0);
                         }
                         // Takes everything: panels after it get nothing.
                         PanelSide::Center => {
-                            self.find(children, room);
+                            has_page |= self.find(children, Some(Direction::Vertical), room);
                             room = (0.0, 0.0);
                         }
                     }
                 }
-                Node::Row { wrap, style, children, .. } => {
+                Node::Row { justify, wrap, style, children, .. } => {
                     let mut inner = limit_room(room, style);
                     if !wrap && !matches!(style.height, Some(SizeVal::Px(_))) {
                         inner.1 = inner.1.min(AUTO_ROW_HEIGHT.max(style.min_height.unwrap_or(0.0)));
                     }
-                    self.find(children, inner);
+                    let page = if *wrap {
+                        self.find(children, None, inner)
+                    } else {
+                        self.find(row_order(*justify, children), Some(Direction::Horizontal), inner)
+                    };
+                    has_page |= page;
+                    use_container_room(&mut room, axis, style, page.then_some(inner));
                 }
-                Node::Col { style, children, .. } | Node::Box { style, children } | Node::Scroll { style, children, .. } => {
-                    self.find(children, limit_room(room, style));
+                Node::Col { style, children, .. } | Node::Box { style, children } => {
+                    let inner = limit_room(room, style);
+                    let page = self.find(children, Some(Direction::Vertical), inner);
+                    has_page |= page;
+                    use_container_room(&mut room, axis, style, page.then_some(inner));
                 }
+                Node::Scroll { direction, style, children } => {
+                    let mut inner = limit_room(room, style);
+                    // What doesn't fit can be scrolled to.
+                    let along = match direction {
+                        Direction::Horizontal => &mut inner.0,
+                        Direction::Vertical => &mut inner.1,
+                    };
+                    if *along >= MIN_PAGE_SIZE {
+                        *along = f32::INFINITY;
+                    }
+                    if self.find(children, Some(*direction), inner) {
+                        has_page = true;
+                        room = (0.0, 0.0);
+                    }
+                }
+                Node::Spacer { size, flex: false, .. } => {
+                    if let Some(axis) = axis {
+                        use_room(&mut room, axis, size.unwrap_or(8.0));
+                    }
+                }
+                // Takes everything: nodes after it get nothing.
                 Node::PageContent { .. } => {
                     let visible = room.0 >= MIN_PAGE_SIZE && room.1 >= MIN_PAGE_SIZE;
                     self.page |= visible;
                     self.page_hidden |= !visible;
+                    has_page = true;
+                    room = (0.0, 0.0);
                 }
                 Node::Button { action, style, .. } if opens_settings(action) => self.found_settings(limit_room(room, style)),
                 Node::Menu { items, style, .. } if menu_opens_settings(items) => self.found_settings(limit_room(room, style)),
@@ -1023,6 +1105,19 @@ impl Essentials {
                 _ => {}
             }
         }
+        has_page
+    }
+}
+
+/// Take the room of a container: all it was given (`filled`) if it holds
+/// `page_content`, else its explicit size.
+fn use_container_room(room: &mut (f32, f32), axis: Option<Direction>, style: &NodeStyle, filled: Option<(f32, f32)>) {
+    match (axis, filled) {
+        (Some(Direction::Horizontal), Some(filled)) => use_room(room, Direction::Horizontal, filled.0),
+        (Some(Direction::Vertical), Some(filled)) => use_room(room, Direction::Vertical, filled.1),
+        (Some(axis), None) => use_room(room, axis, fixed_extent(style, axis)),
+        (None, Some(_)) => *room = (0.0, 0.0),
+        (None, None) => {}
     }
 }
 
@@ -1033,7 +1128,7 @@ fn check_essentials(shell: &[Node]) -> Result<(), String> {
         return Ok(()); // Aurora's own shell.
     }
     let mut found = Essentials::default();
-    found.find(shell, WINDOW_SIZE);
+    found.find(shell, Some(Direction::Vertical), WINDOW_SIZE);
     if !found.page {
         return Err(if found.page_hidden {
             "the page_content node in [[shell]] has no room: put it in a center panel, after all other panels".into()
@@ -1042,7 +1137,7 @@ fn check_essentials(shell: &[Node]) -> Result<(), String> {
         });
     }
     if !found.settings {
-        let problem = if found.settings_hidden { "the way to open Settings in [[shell]] has no room" } else { "[[shell]] has no way to open Settings" };
+        let problem = if found.settings_hidden { "the way to open Settings in [[shell]] has no room (nodes after page_content get none)" } else { "[[shell]] has no way to open Settings" };
         return Err(format!(
             "{problem}: add a visible button or menu item with action = \"navigate:settings\", or an account node without an action"
         ));
@@ -1192,5 +1287,56 @@ items = [{ label = "1", items = [{ label = "2", items = [{ label = "3", items = 
         assert!(err(format!("{CENTER}{TOP}{SETTINGS}")).contains("Settings in [[shell]] has no room"));
         let in_row = "[[shell]]\ntype = 'row'\n[[shell.children]]\ntype = 'page_content'\n";
         assert!(err(format!("{TOP}{SETTINGS}{in_row}")).contains("no room"));
+    }
+
+    #[test]
+    fn settings_pushed_off_screen_is_rejected() {
+        // Children of a center panel, written inline.
+        let parse = |children: &str| {
+            LayoutTree::parse(&format!("[[shell]]\ntype = 'panel'\nside = 'center'\nchildren = [{children}]\n")).err().unwrap_or_default()
+        };
+        let page = "{ type = 'page_content' }";
+        let account = "{ type = 'account' }";
+        let node = |kind: &str, props: &str, children: &str| format!("{{ type = '{kind}', {props}, children = [{children}] }}");
+        let gap = |size: u32| format!("{{ type = 'spacer', size = {size} }}");
+        let flex = "{ type = 'spacer', flex = true }";
+        let tall = "style = { height = 800 }";
+        let plain = "style = {}";
+
+        let bar = node("row", plain, account);
+        for (ok, children) in [
+            (true, format!("{bar}, {page}")),
+            // page_content takes all the room there is.
+            (false, format!("{page}, {bar}")),
+            (false, format!("{}, {account}", node("col", plain, page))),
+            (false, format!("{}, {account}", node("box", plain, page))),
+            (false, format!("{}, {account}", node("scroll", plain, page))),
+            (false, format!("{}, {account}", node("box", plain, &node("col", plain, page)))),
+            (false, node("row", tall, &format!("{page}, {account}"))),
+            // ...but no more than its container has.
+            (true, format!("{}, {account}", node("box", tall, page))),
+            (true, node("row", tall, &format!("{}, {account}", node("col", "style = { width = 900 }", page)))),
+            (true, node("row", tall, &format!("{}, {account}", node("col", "style = { width = 'fill' }", page)))),
+            (true, node("row", &format!("justify = 'end', {tall}"), &format!("{page}, {account}"))),
+            (false, node("row", &format!("justify = 'end', {tall}"), &format!("{account}, {page}"))),
+            // Fixed sizes in front of it.
+            (false, format!("{}, {page}", node("row", plain, &format!("{}, {account}", gap(3000))))),
+            (true, format!("{}, {page}", node("row", plain, &format!("{}, {account}", gap(300))))),
+            (true, format!("{}, {page}", node("row", plain, &format!("{account}, {}", gap(3000))))),
+            (true, format!("{}, {page}", node("row", plain, &format!("{}, {flex}, {account}", gap(300))))),
+            (true, format!("{}, {page}", node("row", plain, &format!("{flex}, {account}")))),
+            (true, format!("{}, {page}", node("row", "wrap = true", &format!("{}, {account}", gap(3000))))),
+            (false, format!("{}, {account}, {page}", gap(3000))),
+            (false, format!("{}, {account}, {page}", node("box", "style = { height = 3000 }", ""))),
+        ] {
+            let e = parse(&children);
+            assert_eq!(e.is_empty(), ok, "{children}: {e}");
+            assert!(ok || e.contains("no room"), "{children}: {e}");
+        }
+
+        // Can be scrolled to.
+        let menu = node("scroll", plain, &format!("{}, {account}", gap(3000)));
+        let src = format!("[[shell]]\ntype = 'panel'\nside = 'left'\nsize = 200\nchildren = [{menu}]\n[[shell]]\ntype = 'page_content'\n");
+        assert_eq!(LayoutTree::parse(&src).err().unwrap_or_default(), "");
     }
 }
