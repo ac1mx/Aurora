@@ -831,6 +831,8 @@
 "Steam is limiting price requests. Try again in a minute." = "Steam está limitando las consultas de precios. Inténtalo de nuevo dentro de un minuto."
 "Steam didn't accept the listing" = "Steam no ha aceptado el anuncio"
 "Steam didn't cancel the order" = "Steam no ha cancelado la orden"
+"Steam didn't return the reviews page" = "Steam no ha devuelto la página de reseñas"
+"Steam didn't return all of your reviews" = "Steam no ha devuelto todas tus reseñas"
 "Steam didn't return your listings" = "Steam no ha devuelto tus anuncios"
 "Couldn't read your listings. Is the market available on your account?" = "No se han podido leer tus anuncios. ¿Está disponible el Mercado en tu cuenta?"
 "Steam didn't give a web sign-in" = "Steam no ha dado un inicio de sesión web"

@@ -411,19 +411,30 @@ pub fn parse_card_set(body: &str) -> model::CardSet {
 
 /// One page (1-based, 10 a page) of a profile's reviews.
 pub async fn reviews(web: Option<&Web>, steam_id: SteamId, page: u32) -> Result<model::UserReviews, String> {
-    let body = http(web)
+    let resp = http(web)
         .get(format!("{COMMUNITY}/profiles/{steam_id}/recommended/"))
         .query(&[("p", page.max(1).to_string())])
         .send()
         .await
-        .map_err(|e| e.to_string())?
-        .text()
-        .await
         .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("Steam said {}", resp.status()));
+    }
+    read_reviews(&resp.text().await.map_err(|e| e.to_string())?)
+}
+
+/// A reviews page, or why it isn't one. Steam sends its error and sign-in
+/// pages with status 200 too: those must not read as "no reviews".
+fn read_reviews(body: &str) -> Result<model::UserReviews, String> {
     if !body.contains("review_box") && body.contains("profile_private_info") {
         return Err("private".into());
     }
-    Ok(parse_reviews(&body))
+    // The list is there even when it's empty. Without any reviews Steam
+    // redirects to the profile itself, which has `g_rgProfileData`.
+    if !body.contains("class=\"review_list\"") && !body.contains("class=\"review_box\"") && !body.contains("g_rgProfileData") {
+        return Err("Steam didn't return the reviews page".into());
+    }
+    Ok(parse_reviews(body))
 }
 
 pub fn parse_reviews(body: &str) -> model::UserReviews {
@@ -638,6 +649,24 @@ mod tests {
         let names: Vec<(&str, u32, &str)> = s.cards.iter().map(|c| (c.name.as_str(), c.count, c.series.as_str())).collect();
         assert_eq!(names, vec![("The Ancient Dead", 5, "1 of 2, Series 1"), ("Solo", 1, "2 of 3, Series 1"), ("Iorweth", 0, "3 of 3, Series 1")]);
         assert_eq!(s.cards[2].image, "https://x/c.png");
+    }
+
+    #[test]
+    fn only_a_reviews_page_says_there_are_no_reviews() {
+        for body in [
+            "",
+            "Too many requests",
+            r#"<title>Steam Community :: Error</title><script>g_steamID = false;</script><div class="error_ctn"><h3>An error was encountered while processing your request:</h3></div>"#,
+            r#"<title>Sign In</title><div data-featuretarget="login"></div>"#,
+        ] {
+            assert!(super::read_reviews(body).is_err(), "{body}");
+        }
+        assert_eq!(super::read_reviews(r#"<script>g_rgProfileData = {};</script><div class="profile_private_info">"#), Err("private".into()));
+        // No reviews: Steam shows the profile instead.
+        assert_eq!(super::read_reviews(r#"<script>g_rgProfileData = {};</script><div class="profile_header">"#), Ok(Default::default()));
+        // Past the last page.
+        let past = r#"<div class="review_list"><div class="workshopBrowsePagingInfo">Showing 981-1 of 1 entries</div></div>"#;
+        assert_eq!(super::read_reviews(past), Ok(model::UserReviews { items: vec![], total: 1 }));
     }
 
     #[test]

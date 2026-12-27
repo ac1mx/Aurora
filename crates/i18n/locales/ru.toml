@@ -897,6 +897,8 @@
 "Steam is limiting price requests. Try again in a minute." = "Steam ограничивает запросы цен. Попробуйте через минуту."
 "Steam didn't accept the listing" = "Steam не принял лот"
 "Steam didn't cancel the order" = "Steam не отменил запрос"
+"Steam didn't return the reviews page" = "Steam не вернул страницу обзоров"
+"Steam didn't return all of your reviews" = "Steam вернул не все ваши обзоры"
 "Steam didn't return your listings" = "Steam не вернул ваши лоты"
 "Couldn't read your listings. Is the market available on your account?" = "Не удалось прочитать ваши лоты. Доступна ли площадка на вашем аккаунте?"
 "Steam didn't give a web sign-in" = "Steam не выдал веб-вход"
