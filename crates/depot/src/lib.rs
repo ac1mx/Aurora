@@ -15,7 +15,7 @@ pub mod install;
 pub mod manifest;
 
 pub use cdn::{Cdn, Server};
-pub use install::{DepotJob, Phase, Progress, Report, install};
+pub use install::{DepotJob, Phase, Progress, Report, install, install_beside};
 pub use manifest::Manifest;
 
 #[derive(Debug, thiserror::Error)]

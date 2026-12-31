@@ -487,9 +487,10 @@ pub async fn run(
         }
     }
     installed.extend(kept.iter().copied());
+    let others: Vec<depot::Manifest> = kept.iter().filter_map(|(d, m, ..)| cached_manifest(&req, *d, *m)).collect();
     // A new install creates its folder; an update writes into the game's.
     let fresh = !dir.exists();
-    let report = match depot::install(cdn, &dir, jobs, progress.clone()).await {
+    let report = match depot::install_beside(cdn, &dir, jobs, &others, progress.clone()).await {
         Ok(r) => r,
         Err(depot::Error::Cancelled) if progress.keep.load(Ordering::Relaxed) => return Err(depot::Error::Cancelled.to_string()),
         Err(depot::Error::Cancelled) => {
@@ -509,7 +510,8 @@ pub async fn run(
     // Leftovers of earlier interrupted attempts are junk once it's complete.
     remove_unfinished(&req, &dir, false);
     if !dropped.is_empty() {
-        remove_dropped(&req, &dir, &dropped, &manifests);
+        let still: Vec<&depot::Manifest> = manifests.iter().chain(&others).collect();
+        remove_dropped(&req, &dir, &dropped, &still);
     }
     // Leave the same records Steam does, so both clients agree.
     let cache = req.steam_root.join("depotcache");
@@ -525,14 +527,19 @@ pub async fn run(
     Ok(report)
 }
 
+/// The file list of an installed depot, as the last update left it.
+fn cached_manifest(req: &InstallRequest, depot: u32, gid: u64) -> Option<depot::Manifest> {
+    let path = req.steam_root.join("depotcache").join(format!("{depot}_{gid}.manifest"));
+    std::fs::read(path).ok().and_then(|b| depot::Manifest::parse(&b).ok())
+}
+
 /// Delete the files of depots that are no longer installed (a DLC turned
 /// off), except files another installed depot still has.
-fn remove_dropped(req: &InstallRequest, dir: &Path, dropped: &[(u32, u64)], kept: &[depot::Manifest]) {
+fn remove_dropped(req: &InstallRequest, dir: &Path, dropped: &[(u32, u64)], kept: &[&depot::Manifest]) {
     let norm = |s: &str| s.replace('\\', "/").to_lowercase();
     let keep: HashSet<String> = kept.iter().flat_map(|m| m.files.iter().map(|f| norm(&f.name))).collect();
-    let cache = req.steam_root.join("depotcache");
     for (depot, gid) in dropped {
-        let Some(m) = std::fs::read(cache.join(format!("{depot}_{gid}.manifest"))).ok().and_then(|b| depot::Manifest::parse(&b).ok()) else {
+        let Some(m) = cached_manifest(req, *depot, *gid) else {
             tracing::warn!("depot {depot} dropped but its manifest isn't cached; its files stay");
             continue;
         };
@@ -555,10 +562,9 @@ fn remove_dropped(req: &InstallRequest, dir: &Path, dropped: &[(u32, u64)], kept
 /// except files the depots installed before also have.
 fn remove_added(req: &InstallRequest, dir: &Path, added: &[&depot::Manifest], before: &[(u32, u64)]) {
     let norm = |s: &str| s.replace('\\', "/").to_lowercase();
-    let cache = req.steam_root.join("depotcache");
     let keep: HashSet<String> = before
         .iter()
-        .filter_map(|(d, g)| std::fs::read(cache.join(format!("{d}_{g}.manifest"))).ok().and_then(|b| depot::Manifest::parse(&b).ok()))
+        .filter_map(|(d, g)| cached_manifest(req, *d, *g))
         .flat_map(|m| m.files.into_iter().map(|f| norm(&f.name)))
         .collect();
     let mut removed = 0;

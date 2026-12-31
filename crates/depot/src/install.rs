@@ -12,7 +12,7 @@ use crate::manifest::{Chunk, FileEntry, Manifest};
 use crate::{Error, Result, chunk, crypto};
 use futures_util::StreamExt;
 use sha1::{Digest, Sha1};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
@@ -306,6 +306,13 @@ pub fn resolve_inside(dir: &Path, rel: &str) -> Result<PathBuf> {
 }
 
 pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: Arc<Progress>) -> Result<Report> {
+    install_beside(cdn, dir, jobs, &[], progress).await
+}
+
+/// Like [`install`], next to depots that stay in `dir` as they are (`others`):
+/// their files are never cleaned up as leftovers of a depot in `jobs`.
+pub async fn install_beside(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, others: &[Manifest], progress: Arc<Progress>) -> Result<Report> {
+    let mut keep: HashSet<String> = others.iter().flat_map(|m| &m.files).map(|f| f.name.replace('\\', "/").to_lowercase()).collect();
     progress.set_phase(Phase::Checking);
     let dir_buf = dir.to_path_buf();
     let progress_plan = progress.clone();
@@ -562,9 +569,11 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
         let dir = dir_finish.as_path();
         let key_of = |name: &str| name.replace('\\', "/").to_lowercase();
         let mut removed = 0usize;
+        // A file can move to another depot (Marvel Rivals' PGO build went from
+        // its DLC to the base game), so look for it in all of them.
+        keep.extend(jobs.iter().flat_map(|j| &j.manifest.files).map(|f| key_of(&f.name)));
         for job in &jobs {
             if let Some(old) = &job.old {
-                let keep: std::collections::HashSet<String> = job.manifest.files.iter().map(|f| key_of(&f.name)).collect();
                 for f in old.files.iter().filter(|f| !f.directory && !keep.contains(&key_of(&f.name))) {
                     if let Ok(path) = resolve_inside(dir, &f.name)
                         && fs::remove_file(path).is_ok()
@@ -902,6 +911,39 @@ mod security_tests {
 
         install(Arc::new(Cdn::new(vec![])), &dir, vec![job(true)], Arc::new(Progress::default())).await.unwrap();
         assert_eq!(fs::read(dir.join("game.exe")).unwrap(), b"", "a repair restores Steam's copy");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn update_keeps_files_that_moved_to_another_depot() {
+        let root = std::env::temp_dir().join(format!("depot-moved-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("game");
+        fs::create_dir_all(&dir).unwrap();
+        for name in ["base.exe", "Moved.dll", "skipped.dll", "gone.dll"] {
+            fs::write(dir.join(name), b"").unwrap();
+        }
+        let manifest = |depot, gid, names: &[&str]| Manifest { depot, gid, files: names.iter().map(|n| empty_file(n)).collect(), ..Default::default() };
+        let job = |depot, new: &[&str], old: &[&str]| DepotJob {
+            depot,
+            manifest: manifest(depot, 2, new),
+            key: vec![0; 32],
+            old: Some(manifest(depot, 1, old)),
+            repair: false,
+        };
+        // The DLC hands one file to the base game, one to a depot this update
+        // leaves alone, and drops the last for good.
+        let jobs = vec![
+            job(1, &["base.exe", "moved.dll"], &["base.exe"]),
+            job(2, &["tag"], &["Moved.dll", "skipped.dll", "gone.dll"]),
+        ];
+        let others = [manifest(3, 1, &["Skipped.dll"])];
+
+        let report = install_beside(Arc::new(Cdn::new(vec![])), &dir, jobs, &others, Arc::new(Progress::default())).await.unwrap();
+        assert!(dir.join("Moved.dll").exists(), "the base game has this file now");
+        assert!(dir.join("skipped.dll").exists(), "a depot outside this update has this file");
+        assert!(!dir.join("gone.dll").exists(), "no depot has this file any more");
+        assert_eq!(report.removed, 1);
         let _ = fs::remove_dir_all(&root);
     }
 
